@@ -375,3 +375,88 @@ func TestCLIDaemonStartWrongPassphraseFailsImmediatelyWithExitSecurity(t *testin
 		t.Fatalf("daemon start wrong passphrase: code=%d stdout=%q stderr=%q, want ExitSecurity (4)", code, out.String(), errBuf.String())
 	}
 }
+
+func TestCLIKeyManagementAndUsageJSON(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{
+		"key", "create", "dev-team",
+		"--role", "user",
+		"--allow-model", "group/*",
+		"--alias", "fast=group/daily",
+		"--max-concurrency", "3",
+		"--day-tokens", "100000",
+		"--day-usd", "2.5",
+		"--json",
+	}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("key create exit=%d stderr=%s", code, errBuf.String())
+	}
+	var created struct {
+		Key struct {
+			ID string `json:"id"`
+		} `json:"key"`
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &created); err != nil || created.Key.ID == "" || !strings.HasPrefix(created.APIKey, "tea_sk_") {
+		t.Fatalf("unexpected key create output: %s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"key", "list", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK || !strings.Contains(out.String(), created.Key.ID) || strings.Contains(out.String(), created.APIKey) {
+		t.Fatalf("key list invalid or leaked secret: code=%d out=%s", code, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"key", "limit", created.Key.ID, "--day-tokens", "5000", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("key limit failed: code=%d out=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var limOut struct {
+		Limits struct {
+			MaxConcurrency int     `json:"max_concurrency"`
+			DayTokens      int64   `json:"day_tokens"`
+			DayUSD         float64 `json:"day_usd"`
+		} `json:"limits"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &limOut); err != nil || limOut.Limits.DayTokens != 5000 || limOut.Limits.MaxConcurrency != 3 || limOut.Limits.DayUSD != 2.5 {
+		t.Fatalf("key limit did not preserve unvisited caps: err=%v out=%s", err, out.String())
+	}
+
+	// Reject NaN USD and trailing positional arguments.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"key", "limit", created.Key.ID, "--day-usd", "NaN", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitUsage {
+		t.Fatalf("key limit NaN exit=%d, want ExitUsage", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"key", "limit", created.Key.ID, "--day-tokens", "100", "extra-arg", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitUsage {
+		t.Fatalf("key limit trailing arg exit=%d, want ExitUsage", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"key", "revoke", created.Key.ID, "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK || !strings.Contains(out.String(), created.Key.ID) {
+		t.Fatalf("key revoke failed: code=%d out=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"usage", "--range", "24h", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK || !strings.Contains(out.String(), `"range": "24h"`) {
+		t.Fatalf("usage --json failed: code=%d out=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+}

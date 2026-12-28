@@ -157,19 +157,22 @@ func (s *UsageSniffer) observeGemini(data []byte) {
 	s.reasoning = maxInt64(s.reasoning, u.ThoughtsTokenCount)
 }
 
-// Usage returns the reconciled token counts (subtracting cached reads from
-// inclusive prompt totals on OpenAI/Gemini to avoid double counting).
+// Usage returns the reconciled token counts:
+// - InputTokens excludes cached reads across all 4 protocols.
+// - OutputTokens is always inclusive of ReasoningTokens (Gemini thoughtsTokenCount
+//   is added to candidatesTokenCount to align with OpenAI and Anthropic billing).
 func (s *UsageSniffer) Usage() Usage {
 	in := s.inputDirect
 	if !s.hasDirectIn {
-		in = s.promptTotal - s.cacheRead
-		if in < 0 {
-			in = 0
-		}
+		in = max(s.promptTotal-s.cacheRead, 0)
+	}
+	out := s.outputTokens
+	if s.proto == ProtoGemini {
+		out += s.reasoning
 	}
 	return Usage{
 		InputTokens:      in,
-		OutputTokens:     s.outputTokens,
+		OutputTokens:     out,
 		CacheReadTokens:  s.cacheRead,
 		CacheWriteTokens: s.cacheWrite,
 		ReasoningTokens:  s.reasoning,

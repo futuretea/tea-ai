@@ -1,10 +1,13 @@
 package daemon
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -116,4 +119,51 @@ func baseURLFromAddr(addr string) string {
 		return fmt.Sprintf("http://[%s]:%s", host, port)
 	}
 	return fmt.Sprintf("http://%s:%s", host, port)
+}
+
+func resolveLoopbackControlListener(boundAddr string) (string, net.Listener, error) {
+	if IsLoopbackListenAddr(boundAddr) {
+		return boundAddr, nil, nil
+	}
+	host, port, err := net.SplitHostPort(boundAddr)
+	if err == nil {
+		cleanHost := strings.Trim(host, "[]")
+		if cleanHost == "0.0.0.0" || cleanHost == "" {
+			return net.JoinHostPort("127.0.0.1", port), nil, nil
+		}
+		if cleanHost == "::" {
+			return net.JoinHostPort("::1", port), nil, nil
+		}
+	}
+	// Specific non-loopback NIC bind: open a companion loopback control socket.
+	ctrlLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	return ctrlLn.Addr().String(), ctrlLn, nil
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) <= 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(auth[7:])
+}
+
+func resolveOrGenerateToken(explicit string) (string, error) {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed, nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", foundation.NewError(foundation.ExitInternal, foundation.CategoryDaemon, fmt.Sprintf("generate daemon token: %v", err))
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func writeStatusJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }

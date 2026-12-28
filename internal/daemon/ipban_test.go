@@ -1,0 +1,214 @@
+package daemon_test
+
+import (
+	"bufio"
+	"context"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/futuretea/tea-ai/internal/daemon"
+	"github.com/futuretea/tea-ai/internal/foundation"
+)
+
+func TestDaemonRemoteOptInIPBanAndSafeMode(t *testing.T) {
+	// 1. Non-loopback without AllowRemote must fail with ExitSecurity.
+	if _, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:    t.TempDir(),
+		ListenAddr: "0.0.0.0:3435",
+		Version:    "test",
+	}); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("expected ExitSecurity without AllowRemote, got %v", err)
+	}
+
+	// 2. Start with SafeMode + ManagementSecret; test 5-failure 30m IP ban & Safe Mode block.
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:          t.TempDir(),
+		ListenAddr:       "127.0.0.1:0",
+		Version:          "test",
+		ManagementSecret: "mgmt-remote-secret-999",
+		SafeMode:         true,
+		Now:              clock,
+		OnReload:         func(context.Context) (bool, error) { return true, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	// Safe mode blocks mutation via remote management secret (403) while allowing read-only health (200).
+	healthReq, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+	healthReq.Header.Set("Authorization", "Bearer mgmt-remote-secret-999")
+	resp, err := http.DefaultClient.Do(healthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health with mgmt secret in safe mode = %d, want 200", resp.StatusCode)
+	}
+
+	reloadReq, _ := http.NewRequest(http.MethodPost, "http://"+srv.Meta().Addr+"/_internal/reload", nil)
+	reloadReq.Header.Set("Authorization", "Bearer mgmt-remote-secret-999")
+	resp, err = http.DefaultClient.Do(reloadReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("remote mutation in safe mode = %d, want 403", resp.StatusCode)
+	}
+
+	// 5 failed auth attempts trigger 30-minute IP ban (429 with Retry-After).
+	for i := range 5 {
+		badReq, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+		badReq.Header.Set("Authorization", "Bearer wrong-guess")
+		r, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i < 4 && r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, r.StatusCode)
+		}
+		if i == 4 && (r.StatusCode != http.StatusTooManyRequests || r.Header.Get("Retry-After") == "") {
+			t.Fatalf("5th failure status = %d retry-after=%q, want 429 with Retry-After", r.StatusCode, r.Header.Get("Retry-After"))
+		}
+	}
+
+	// Even a valid secret is blocked while banned, and unblocked after 31 minutes.
+	validBlocked, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+	validBlocked.Header.Set("Authorization", "Bearer mgmt-remote-secret-999")
+	r, err := http.DefaultClient.Do(validBlocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("banned IP allowed valid token: status=%d, want 429", r.StatusCode)
+	}
+
+	mu.Lock()
+	now = now.Add(31 * time.Minute)
+	mu.Unlock()
+	validAfter, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+	validAfter.Header.Set("Authorization", "Bearer mgmt-remote-secret-999")
+	r, err = http.DefaultClient.Do(validAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("IP still blocked after ban expiry: status=%d, want 200", r.StatusCode)
+	}
+
+	// P1-6: UpdateManagementConfig rotates secret and disables safe mode live.
+	srv.UpdateManagementConfig("rotated-secret-2026", false)
+	rotReq, _ := http.NewRequest(http.MethodPost, "http://"+srv.Meta().Addr+"/_internal/reload", nil)
+	rotReq.Header.Set("Authorization", "Bearer rotated-secret-2026")
+	r, err = http.DefaultClient.Do(rotReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("rotated secret mutation after disabling safe mode = %d, want 200", r.StatusCode)
+	}
+}
+
+func TestDaemonAllowRemoteLoopbackControlAndFastSSEShutdown(t *testing.T) {
+	home := t.TempDir()
+	sseCloseCh := make(chan struct{})
+	sseReady := make(chan struct{})
+
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:         home,
+		ListenAddr:      "0.0.0.0:0",
+		AllowRemote:     true,
+		Version:         "0.4.0-remote",
+		ShutdownTimeout: 5 * time.Second,
+		OnReload:        func(context.Context) (bool, error) { return true, nil },
+		OnCooldownReset: func(string, string, string) int { return 2 },
+		OnBeforeShutdown: func() {
+			select {
+			case <-sseCloseCh:
+			default:
+				close(sseCloseCh)
+			}
+		},
+		BuildHandler: func(string) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/tea-ai/events" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("event: snapshot\ndata: {}\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					select {
+					case <-sseReady:
+					default:
+						close(sseReady)
+					}
+					select {
+					case <-sseCloseCh:
+					case <-r.Context().Done():
+					}
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start with AllowRemote 0.0.0.0:0 failed: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	// P0-2: daemon.json must keep loopback invariant so Probe, ReloadRunning, ResetCooldown, StopRunning all work.
+	if !daemon.IsLoopbackListenAddr(srv.Meta().Addr) {
+		t.Fatalf("daemon.json addr %q is not loopback", srv.Meta().Addr)
+	}
+	health, meta, err := daemon.Probe(context.Background(), home)
+	if err != nil || health == nil || meta == nil || health.Version != "0.4.0-remote" {
+		t.Fatalf("Probe failed in remote mode: health=%+v meta=%+v err=%v", health, meta, err)
+	}
+	reloaded, err := daemon.ReloadRunning(context.Background(), home)
+	if err != nil || !reloaded {
+		t.Fatalf("ReloadRunning failed in remote mode: reloaded=%v err=%v", reloaded, err)
+	}
+	cleared, err := daemon.ResetCooldown(context.Background(), home, "", "", "")
+	if err != nil || cleared != 2 {
+		t.Fatalf("ResetCooldown failed in remote mode: cleared=%d err=%v", cleared, err)
+	}
+
+	// P1-4: active SSE connection must close promptly on Shutdown via OnBeforeShutdown (<< 5s ShutdownTimeout).
+	sseReq, _ := http.NewRequest(http.MethodGet, "http://"+meta.Addr+"/v1/tea-ai/events", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	line, err := bufio.NewReader(sseResp.Body).ReadString('\n')
+	if err != nil || !strings.Contains(line, "event: snapshot") {
+		t.Fatalf("unexpected SSE first line: %q err=%v", line, err)
+	}
+	<-sseReady
+
+	start := time.Now()
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown with active SSE failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Shutdown blocked on active SSE for %v (want < 1.5s)", elapsed)
+	}
+}

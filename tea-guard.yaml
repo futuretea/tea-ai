@@ -46,6 +46,15 @@ graph:
       why: "tea-ai guarantees a zero-CGO single binary (CONTRACT.md)."
       hint: "Use modernc.org/sqlite via internal/store instead of CGO SQLite drivers."
 
+    - name: sqlite-import-only-in-store
+      from: ["internal/**/*.go", "cmd/**/*.go"]
+      except_from:
+        - "internal/store/**"
+        - "**/*_test.go"
+      to: ["modernc.org/sqlite"]
+      why: "All SQLite connections must go through internal/store.Open (CONTRACT.md)."
+      hint: "Import internal/store instead of modernc.org/sqlite directly."
+
     - name: foundation-is-leaf
       from:
         - "internal/foundation/**"
@@ -62,6 +71,7 @@ graph:
         - "internal/config/**"
         - "internal/vault/**"
         - "internal/catalog/**"
+        - "internal/store/**"
       except_from:
         - "**/*_test.go"
       to:
@@ -157,6 +167,15 @@ primitives:
     message: "Direct OS keychain access bypasses internal/vault"
     why: "All OS keychain operations must route through internal/vault with timeout, stdin transfer, and fail-closed checks (CONTRACT.md)."
     hint: "Use vault.Open from internal/vault."
+
+  - name: sqlite-open-gate
+    entry: "internal/store/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bsql\\.Open\\s*\\(\\s*\"sqlite"
+    message: "Direct sql.Open(\"sqlite...\") bypasses internal/store.Open"
+    why: "All SQLite databases must open through internal/store.Open to enforce anti-symlink, 0600 permissions, WAL, and busy_timeout (CONTRACT.md)."
+    hint: "Use store.Open from internal/store."
 
 pattern:
   rules:

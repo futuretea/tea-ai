@@ -42,6 +42,9 @@ func configUsesVault(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
+	if isVaultKeyRef(cfg.Server.ManagementSecret) {
+		return true
+	}
 	for _, p := range cfg.Providers {
 		if isVaultKeyRef(p.APIKey) {
 			return true
@@ -90,6 +93,9 @@ func cleanupUnusedVaultSecret(ctx context.Context, home string, cfg *config.Conf
 }
 
 func vaultRefStillUsed(cfg *config.Config, secretID string) bool {
+	if keyRefMatchesVault(cfg.Server.ManagementSecret, secretID) {
+		return true
+	}
 	for _, other := range cfg.Providers {
 		if keyRefMatchesVault(other.APIKey, secretID) {
 			return true

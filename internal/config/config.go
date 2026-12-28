@@ -42,7 +42,10 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen string `yaml:"listen,omitempty"`
+	Listen           string `yaml:"listen,omitempty"`
+	AllowRemote      bool   `yaml:"allow_remote,omitempty"`
+	ManagementSecret string `yaml:"management_secret,omitempty"`
+	SafeMode         bool   `yaml:"safe_mode,omitempty"`
 }
 
 type RoutingConfig struct {

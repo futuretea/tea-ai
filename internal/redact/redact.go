@@ -18,7 +18,7 @@ var (
 	urlUserinfoRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+:[^@/\s]+)@`)
 
 	jsonSecretRe = regexp.MustCompile(`(?i)("(?:api[_-]?key|token|secret|password|passphrase|access[_-]?token|refresh[_-]?token)"\s*:\s*")([^"]+)(")`)
-	vendorKeyRe  = regexp.MustCompile(`\b(?:sk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})|AIza[0-9A-Za-z_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
+	vendorKeyRe   = regexp.MustCompile(`\b(?:sk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})|tea_sk_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
 )
 
 // SecretString wraps sensitive text so fmt verbs never print raw values.

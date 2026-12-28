@@ -6,7 +6,7 @@
 
 ## 付过代价的坑
 
-以下条目均源自本仓库 Slice 1–2 真实开发与独立审查中拦截到的缺陷，改相关代码时必须逐项核对：
+以下条目均源自本仓库 Slice 1–4 真实开发与独立审查中拦截到的缺陷，改相关代码时必须逐项核对：
 
 1. **流式/暂扣超时与响应提交的 TOCTOU 竞态**：`HoldWriter` 的 bootstrap 计时器与提交响应头必须共用单个 `atomic.Int32`（`pending → committed | timedOut`）通过 `CompareAndSwap` 互斥抢占；禁止分开用两个 `atomic.Bool` 判断，否则计时器可能在提交后误取消 `attemptCtx`，导致健康长流触发 `http.ErrAbortHandler` 中断；缓冲读取分支（非 2xx 与 2xx JSON）出错时也必须检查 `timedOut` 状态以免把超时误判为 502。
 2. **多优先级桶共享策略状态导致饥饿**：`Router` 对 `rotate` / `weight` 的游标与信用表必须按 `(scope, priority)` 分桶隔离，禁止不同 priority 桶覆写同一 `lastID[scope]`；当 `affinityTarget` 命中健康候选时不得白消耗主桶轮询/加权状态，也不得在低优先级备桶上提前调用 `MarkProbed`。
@@ -15,6 +15,7 @@
 5. **非健康响应误刷冷却与健康态误推 `recoveredSeq`**：`ExecutionSeq` 的 `recoveredSeq` 仅在退出冷却态时推进，避免健康请求间的快慢竞态压掉真实失败；终选候选的 3xx/HTTP 200 流内错误不得触发 `RecordSuccess` 或写入亲和表。
 6. **共享配置快照的 Payload 并发深拷贝**：`ApplyPayloadRules` 注入来自共享 `*config.Config` 快照的 `default`/`override` 值前必须递归深拷贝 `map[string]any`/`[]any` 并排序键序，严禁把快照内嵌套 map 直接写入请求对象后被后续 `override`/`filter` 原地篡改引发并发 map crash。
 7. **跨协议流式错误与发行方签名隔离**：全部 4 个流式解码器（含 OpenAI Chat 与 Gemini）必须在 `EventStart` 前检查 `error` 字段并产出 `EventError`，全部 4 个编码器收到 `EventError` 后置 `done=true` 禁止 `handleEOF` 追加虚假成功尾帧；Anthropic 出站请求必须省略无合法 Anthropic 签名的跨协议 `thinking` 块，Gemini 仅在 `thought: true`（或纯签名无文本）时判为思考块以免吞掉带 `thoughtSignature` 的正文。
+8. **预算 Reserve-Settle、远端控制面与停机排空**：USD 预算 `Reserve` 必须按候选最高价估算非零预占并在 `estUSD==0` 时严守 `>= cap` 防满额绕过；冷加载/跨日重载必须先 `store.Flush()`；客户端流中取消/断连仍须按已观测或预估消耗结算预算；`netip.ParseAddr` 判定 loopback 或 IP Ban 必须 `.Unmap()`；非 loopback 监听须将通配地址映射为 loopback（或开伴随 loopback 控制端口）以守住 `daemon.json` 本机不变量；停机前必须先关闭长驻 `/v1/tea-ai/events` SSE 再 `httpSrv.Shutdown`。
 
 ## 本仓库强制审查 Pass
 

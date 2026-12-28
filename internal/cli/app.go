@@ -82,6 +82,8 @@ func commandTable() map[string]commandHandler {
 		"init":     func(_ context.Context, args []string, jsonMode bool, ioCfg IO) error { return runInit(args, jsonMode, ioCfg) },
 		"provider": runProvider,
 		"group":    runGroup,
+		"key":      runKey,
+		"usage":    runUsage,
 		"cooldown": runCooldown,
 		"serve":    func(ctx context.Context, args []string, _ bool, ioCfg IO) error { return runServe(ctx, args, ioCfg) },
 		"__daemon": func(ctx context.Context, args []string, _ bool, ioCfg IO) error { return runDetachedDaemon(ctx, args, ioCfg) },
@@ -127,9 +129,11 @@ Commands:
   init        Initialize $TEA_AI_HOME/config.yaml
   provider    Manage API key providers & key pools (add, list, remove, test, key)
   group       Manage strategy route groups (add, list, show, remove)
+  key         Manage shared client API keys & budgets (create, list, revoke, limit)
+  usage       Query local SQLite usage ledger & costs
   cooldown    Manage runtime cooldown state (reset)
-  serve       Run the loopback gateway in the foreground
-  daemon      Manage background loopback daemon (start, stop, restart, reload, status)
+  serve       Run the gateway in the foreground
+  daemon      Manage background daemon (start, stop, restart, reload, status)
   models      List or refresh unified /v1/models catalog
   doctor      Verify home directory, config, vault, and daemon health
   version     Print tea-ai version

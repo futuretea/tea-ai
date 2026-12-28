@@ -313,19 +313,17 @@ func decodeGeminiUsage(raw any) Usage {
 	out := int64(intFromAny(u["candidatesTokenCount"]))
 	cached := int64(intFromAny(u["cachedContentTokenCount"]))
 	thoughts := int64(intFromAny(u["thoughtsTokenCount"]))
-	inDirect := prompt - cached
-	if inDirect < 0 {
-		inDirect = 0
-	}
-	return Usage{InputTokens: inDirect, OutputTokens: out, CacheReadTokens: cached, ReasoningTokens: thoughts}
+	inDirect := max(prompt-cached, 0)
+	return Usage{InputTokens: inDirect, OutputTokens: out + thoughts, CacheReadTokens: cached, ReasoningTokens: thoughts}
 }
 
 func encodeGeminiUsage(u Usage) map[string]any {
 	promptTotal := u.InputTokens + u.CacheReadTokens
+	candTokens := max(u.OutputTokens-u.ReasoningTokens, 0)
 	out := map[string]any{
 		"promptTokenCount":     promptTotal,
-		"candidatesTokenCount": u.OutputTokens,
-		"totalTokenCount":      promptTotal + u.OutputTokens + u.ReasoningTokens,
+		"candidatesTokenCount": candTokens,
+		"totalTokenCount":      promptTotal + u.OutputTokens,
 	}
 	if u.CacheReadTokens > 0 {
 		out["cachedContentTokenCount"] = u.CacheReadTokens

@@ -58,15 +58,45 @@ func IsLoopbackEndpoint(rawURL string) bool {
 	return addr.IsLoopback()
 }
 
+// IsLoopbackHost reports whether host is localhost or a loopback IP.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.IsLoopback()
+}
+
+func validateServerConfig(sc ServerConfig) error {
+	if listen := strings.TrimSpace(sc.Listen); listen != "" {
+		host, _, err := net.SplitHostPort(listen)
+		if err != nil {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.listen %q: %v", listen, err))
+		}
+		if !IsLoopbackHost(host) && !sc.AllowRemote {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "non-loopback server.listen requires explicit server.allow_remote: true")
+		}
+	}
+	if sc.ManagementSecret != "" {
+		ref, err := ParseKeyRef(sc.ManagementSecret)
+		if err != nil {
+			return err
+		}
+		if ref.Kind == KeyRefNone {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "server.management_secret cannot be 'none' (use ${ENV_VAR} or vault:<id>)")
+		}
+	}
+	return nil
+}
+
 // Validate checks schema version, server listen syntax, routing rules, providers, and groups.
 func (c *Config) Validate() error {
 	if c.Version != CurrentVersion {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("unsupported config version %d (expected %d)", c.Version, CurrentVersion))
 	}
-	if listen := strings.TrimSpace(c.Server.Listen); listen != "" {
-		if _, _, err := net.SplitHostPort(listen); err != nil {
-			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.listen %q: %v", listen, err))
-		}
+	if err := validateServerConfig(c.Server); err != nil {
+		return err
 	}
 	if err := validateRoutingConfig(c.Routing); err != nil {
 		return err

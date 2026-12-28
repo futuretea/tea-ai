@@ -325,7 +325,8 @@ func TestUsageSnifferResponsesAndGemini(t *testing.T) {
 	gemSniff := NewUsageSniffer(ProtoGemini)
 	gemSniff.ObserveJSON([]byte(`{"usageMetadata":{"promptTokenCount":200,"candidatesTokenCount":50,"cachedContentTokenCount":120,"thoughtsTokenCount":20}}`))
 	gu := gemSniff.Usage()
-	if gu.InputTokens != 80 || gu.CacheReadTokens != 120 || gu.OutputTokens != 50 || gu.ReasoningTokens != 20 {
+	// OutputTokens is inclusive of thoughtsTokenCount (50 + 20 = 70) to match OpenAI/Anthropic billing.
+	if gu.InputTokens != 80 || gu.CacheReadTokens != 120 || gu.OutputTokens != 70 || gu.ReasoningTokens != 20 {
 		t.Fatalf("gemini usage = %+v", gu)
 	}
 }
