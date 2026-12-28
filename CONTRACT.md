@@ -1,0 +1,58 @@
+# `tea-ai` 仓库架构与原语契约
+
+本文件定义 `github.com/futuretea/tea-ai` 的规范性模块边界、唯一原语闸口与跨切面不变量。任何变更若修改模块分层边界、持久化格式或安全原语，**MUST** 在同一次改动内同步更新本文件。
+
+> **当前状态**：Slice 1 已完整落地（`foundation`、`storage`、`protocol`、`gateway`、`interface` 五层及 `cmd/tea-ai` 薄入口均已就位并由 [tea-guard.yaml](./tea-guard.yaml) 与 `.tea-guard/tests/` 静态门禁强制校验）。后续切片（Slice 2–6）改动边界或新增原语时须同次更新本文件。
+
+## 模块边界与依赖方向
+
+`tea-ai` 采用严格 5 层单向依赖架构（仅允许高向低导入：`interface` → `gateway` → `protocol` → `storage` → `foundation`），由 [tea-guard.yaml](./tea-guard.yaml) 与 `go list` 静态门禁强制校验。禁止任何向上导入或目录级循环依赖。
+
+```mermaid
+flowchart TD
+    CMD["cmd/tea-ai<br/>薄 CLI 入口（无业务逻辑）"]
+    IFACE["interface 层<br/>internal/cli · internal/daemon<br/>命令分发 · 本地单实例守护进程"]
+    GW["gateway 层<br/>internal/gateway<br/>恒定时间鉴权 · Provider/模型解析 · /v1/models 聚合"]
+    PROTO["protocol 层<br/>internal/protocol<br/>四协议原生直通 · 字节级 model 改写 · UsageSniffer"]
+    STORE["storage 层<br/>internal/config · internal/vault · internal/catalog<br/>YAML 配置 · 加密密钥库 · 模型目录与定价"]
+    FOUND["foundation 层<br/>internal/foundation · internal/paths · internal/redact<br/>错误与退出码 · 私有目录/ACL · 全局 Secret 脱敏"]
+
+    CMD --> IFACE & GW & PROTO & STORE & FOUND
+    IFACE --> GW & PROTO & STORE & FOUND
+    GW --> PROTO & STORE & FOUND
+    PROTO --> STORE & FOUND
+    STORE --> FOUND
+```
+
+### 允许的包导入规则
+
+- **`foundation` 层**（已落地：`internal/foundation`, `internal/paths`, `internal/redact`）：叶子包，**禁止**导入任何其他 `internal/**` 包。
+- **`storage` 层**（已落地：`internal/config`, `internal/vault`, `internal/catalog`）：仅允许导入 `foundation` 层与同层声明的无环包（如 `catalog` 读 `config` DTO），禁止导入 `protocol`、`gateway`、`interface` 或 `cmd`。
+- **`protocol` 层**（已落地：`internal/protocol`）：仅允许导入 `foundation` 层（及后续需要时的 `storage` 层）；负责 HTTP 协议原生直通、字节级改写、入站凭据剥离与流式旁路嗅探，不持有守护进程生命周期或 CLI 状态。
+- **`gateway` 层**（已落地：`internal/gateway`）：仅允许导入 `protocol`、`storage` 与 `foundation` 层；负责恒定时间入站鉴权、多级模型解析、无串 Key 路由与 `/v1/models` 聚合，禁止导入 `interface` 或 `cmd`。
+- **`interface` 层**（已落地：`internal/cli`, `internal/daemon`）：允许导入 `gateway`、`protocol`、`storage`、`foundation`，**禁止**导入 `cmd/**`；HTTP 处理器不得绕过 `storage`/`gateway` 抽象直接操作底层存储或密钥文件。
+- **`cmd/tea-ai`**：仅做参数解析与顶层装配，不承载核心业务逻辑。
+
+## 既有原语与唯一闸口
+
+| 原语 | 唯一入口路径 | 守住的不变量 | 禁止绕过方式与门禁规则 |
+| --- | --- | --- | --- |
+| `private-dirs` | `internal/paths/paths.go` (`EnsurePrivateDir`, `RefuseSymlink`), `internal/paths/fs_unix.go`, `internal/paths/fs_windows.go` | 拒绝目标与新建子目录中的符号链接/reparse point，强制 Unix `0700` 与当前有效 UID 校验（注：Windows 当前执行 reparse-point 校验，owner DACL 加固留作后续增强）。 | 在 `internal/paths/**` 之外直接调用 `os.Mkdir` / `os.MkdirAll`（`tea-guard.yaml`: `primitives: private-dirs`）。 |
+| `atomic-write` | `internal/paths/paths.go` (`AtomicWriteFile`), `internal/paths/fs_unix.go`, `internal/paths/fs_windows.go` | 拒绝 symlink 目标与父目录，同目录 `0600` 临时文件写入 + `Sync` + 权限加固 + 跨平台原子替换（Unix `os.Rename` / Windows `MoveFileEx`）。 | 在 `internal/paths/**` 之外直接调用 `os.WriteFile`（`tea-guard.yaml`: `primitives: atomic-write`）。 |
+| `file-lock` | `internal/paths/lock_unix.go`, `internal/paths/lock_windows.go` (`AcquireFileLock`, `(*FileLock).Unlock`) | 跨平台排他内核锁（Unix `unix.Flock` / Windows `windows.LockFileEx`），拒绝 symlink，幂等释放并关闭句柄。 | 在 `internal/paths/**` 之外直接调用 `unix.Flock` 或 `windows.LockFileEx`（`tea-guard.yaml`: `primitives: file-lock`）。 |
+| `subprocess-env-scrub` | `internal/paths/paths.go` (`SensitiveEnvVars`, `ScrubSensitiveEnv`) | 启动子进程前大小写不敏感剥离 `TEA_AI_VAULT_PASSPHRASE`、`TEA_AI_VAULT_PASSPHRASE_FILE`、`TEA_AI_API_KEY`。 | 直接继承 `os.Environ()` 启动后台子进程而不经 `ScrubSensitiveEnv` 过滤。 |
+| `secret-redaction` | `internal/redact/redact.go` (`Text`, `Registry`, `SecretString`) | 脱敏 PEM 私钥、`Authorization`/`x-api-key`/`x-goog-api-key`、`?key=`、JSON 密钥字段、常见厂商 token 前缀及注册字面量（`>= 6` 字节）；`SecretString` 屏蔽 `fmt` 格式化输出。 | 将原始密钥直接写入 stderr、日志或错误文本而不经 `redact.Text` / `Registry`。 |
+| `config-store` | `internal/config/config.go` (`LoadFile`, `SaveFile`, `ResolveProviderKey`), `internal/config/validate.go` (`ParseKeyRef`) | `KnownFields(true)` 严格校验 `config.yaml`；`KeyRef` 白名单禁止任意明文密钥入盘；非 loopback `none` 需显式 `allow_unauthenticated_remote: true`；禁用 Provider 立即拒绝且绝不跨厂商借用内置环境变量；`SaveFile` 在排他锁下原子写入 `0600`。 | 绕过 `LoadFile`/`SaveFile` 直接持久化配置或写入明文 API Key 字面量。 |
+| `vault-access` | `internal/vault/vault.go` (`Open`, `ResolveMode`, `ResolvePassphrase`), `internal/vault/crypto.go`, `internal/vault/keychain_*.go` | 默认 OS Keychain 存单 256-bit 主密钥 + `0600` XChaCha20-Poly1305 `keychain-vault.enc`（macOS 经 `security -i` stdin + 5s 超时，Linux 经 `secret-tool`，Windows 经 `CredReadW`/`CredWriteW`）；显式 `encrypted-file` 使用 Argon2id + XChaCha20-Poly1305；主密钥丢失、钥匙串不可用或双密文库冲突均 Fail-Closed（退出码 `4`）。 | 在 `internal/vault/**` 外调用系统钥匙串或引入明文密钥回退存储（`tea-guard.yaml`: `primitives: vault-access`, `pattern: safety/no-plaintext-credential-store`）。 |
+| `inbound-cred-strip` | `internal/protocol/passthrough.go` (`CopySanitizedRequestHeaders`, `Forward`), `internal/protocol/rewrite.go` (`StripQueryAuth`) | 转发上游前无条件剥离客户端入站 `Authorization`、`x-api-key`、`x-goog-api-key`、hop-by-hop 头、`Accept-Encoding` 及 query `key=`，强制 `Accept-Encoding: identity`，并仅注入目标 Provider 解析凭据。 | 绕过 `protocol.Forward` / `CopySanitizedRequestHeaders` 直接透传原始 `r.Header` 或 `r.URL.RawQuery` 至上游。 |
+| `daemon-lifecycle` | `internal/daemon/daemon.go` (`Start`, `(*Server).Shutdown`), `internal/daemon/client.go` (`Probe`, `StopRunning`, `EnsureDetached`), `internal/daemon/meta.go` (`IsLoopbackListenAddr`) | 强制 loopback 监听；跨平台排他锁 `daemon.lock` 单实例；先 `net.Listen` 再原子写 `0600` `daemon.json`；只读 `Probe` 不抢锁；后台脱离经匿名 stdin `BootstrapFrame` 传递凭据并剥离敏感 env；不设切断长 SSE 的全局 `WriteTimeout`。 | 直接绑定非 loopback 端口、在 `Probe` 中抢占 `daemon.lock`、或将随机生成 bearer token 输出至 stdout/stderr/日志。 |
+
+## 跨切面架构不变量
+
+以下红线适用于仓库内所有已落地及后续新增代码：
+
+1. **零 CGO 静态单二进制**：`CGO_ENABLED=0 go build ./cmd/tea-ai` 必须可在无 C 编译器环境下跨平台编译通过；禁止引入 `github.com/mattn/go-sqlite3` 等 CGO 依赖（SQLite 仅允许零 CGO 的 `modernc.org/sqlite`）。
+2. **零明文密钥落盘与 Fail-Closed**：`config.yaml` 的密钥字段仅允许白名单引用语法（`${ENV_VAR}`、`vault:<id>` 或显式 `none`，其中非 loopback 上游使用 `none` 须显式声明 `allow_unauthenticated_remote: true`），严禁写入明文 API Key 或客户端 Secret；默认加密 Vault 依赖 OS Keychain 存储 256-bit 主密钥 + 本地 `0600` ChaCha20-Poly1305 密文库，无头环境仅允许显式 opt-in `encrypted-file`（Argon2id + ChaCha20-Poly1305）或环境变量，严禁静默明文回退或在检测到其他后端密文库时静默分裂建库。
+3. **上游边界纯净化**：核心网关仅对接标准 API Key 与兼容 HTTP 端点（含多 Key 池化与 Coding Plan），不内置第三方订阅 OAuth/CLI 逆向、不引入外部 JS/Bun 插件运行时、不改写第三方 Agent 配置文件。
+4. **默认本机安全边界与凭证隔离**：守护进程默认仅绑定 loopback（`127.0.0.1` / `::1`）；所有管理与代理路由对未鉴权请求 Fail-Closed，生成的本机 bearer token 仅写入 `0600` 元数据文件，绝不输出至 stdout、stderr 或日志；代理转发至上游前必须无条件剥离客户端入站鉴权头（`Authorization`、`x-api-key`、`x-goog-api-key`）与入站 query `key`，绝不将客户端/本机网关 token 泄漏给上游。
+5. **`@futuretea/tea` 集成卫生**：后续落地的 `@futuretea/tea` 扩展必须零 npm 运行时依赖、子进程调用严格 `shell: false`、禁止在 `before_agent_start` 中改写 `systemPrompt` 以避免破坏 Prompt Cache。

@@ -1,0 +1,11 @@
+# Built binaries & test outputs
+/tea-ai
+/tea-ai.exe
+/dist/
+*.test
+*.out
+coverage.*
+
+# Local OS/editor artifacts
+.DS_Store
+Thumbs.db

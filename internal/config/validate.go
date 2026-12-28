@@ -1,0 +1,201 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/futuretea/tea-ai/internal/foundation"
+)
+
+var (
+	providerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	envRefRe     = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+	vaultRefRe   = regexp.MustCompile(`^vault:([a-z0-9][a-z0-9._/-]{0,127})$`)
+)
+
+// ParseKeyRef strictly validates an api_key field using an allowlist syntax:
+// ${ENV_VAR}, vault:<id>, or literal "none" (no leading/trailing whitespace).
+// All plaintext literals are rejected.
+func ParseKeyRef(raw string) (ParsedKeyRef, error) {
+	if raw == "none" {
+		return ParsedKeyRef{Kind: KeyRefNone}, nil
+	}
+	if m := envRefRe.FindStringSubmatch(raw); len(m) == 2 {
+		return ParsedKeyRef{Kind: KeyRefEnv, Name: m[1]}, nil
+	}
+	if m := vaultRefRe.FindStringSubmatch(raw); len(m) == 2 {
+		if strings.Contains(m[1], "..") {
+			return ParsedKeyRef{}, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "vault reference must not contain '..'")
+		}
+		return ParsedKeyRef{Kind: KeyRefVault, Name: m[1]}, nil
+	}
+	return ParsedKeyRef{}, foundation.NewError(
+		foundation.ExitSecurity,
+		foundation.CategorySecurity,
+		"api_key must use ${ENV_VAR}, vault:<id>, or none (plaintext keys are forbidden in config.yaml)",
+	).WithHint("Store the key via `tea-ai provider add` (vault) or reference an environment variable like `${OPENAI_API_KEY}`.")
+}
+
+// IsLoopbackEndpoint reports whether rawURL targets a loopback host.
+func IsLoopbackEndpoint(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.IsLoopback()
+}
+
+// Validate checks schema version, server listen syntax, and all providers.
+func (c *Config) Validate() error {
+	if c.Version != CurrentVersion {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("unsupported config version %d (expected %d)", c.Version, CurrentVersion))
+	}
+	if listen := strings.TrimSpace(c.Server.Listen); listen != "" {
+		if _, _, err := net.SplitHostPort(listen); err != nil {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.listen %q: %v", listen, err))
+		}
+	}
+	for id, p := range c.Providers {
+		if err := validateProvider(id, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateProvider(id string, p ProviderConfig) error {
+	if !providerIDRe.MatchString(id) {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid provider id %q", id))
+	}
+	ref, err := ParseKeyRef(p.APIKey)
+	if err != nil {
+		return err
+	}
+	if err := validateAuthHeaderMode(id, p.AuthHeader); err != nil {
+		return err
+	}
+	if err := validateProviderEndpoints(id, p, ref.Kind); err != nil {
+		return err
+	}
+	if err := validateHeaders(id, p.Headers); err != nil {
+		return err
+	}
+	return validateModelOverrides(id, p.Models)
+}
+
+func validateAuthHeaderMode(id, mode string) error {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto", "bearer", "x-api-key", "x-goog-api-key":
+		return nil
+	default:
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has unsupported auth_header %q", id, mode))
+	}
+}
+
+func validateProviderEndpoints(id string, p ProviderConfig, keyKind KeyRefKind) error {
+	urls := []string{p.Endpoints.Chat, p.Endpoints.Responses, p.Endpoints.Anthropic, p.Endpoints.Gemini}
+	for _, raw := range urls {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if err := validateEndpointURL(id, trimmed); err != nil {
+			return err
+		}
+		if keyKind == KeyRefNone && !IsLoopbackEndpoint(trimmed) && !p.AllowUnauthenticatedRemote {
+			return foundation.NewError(
+				foundation.ExitSecurity,
+				foundation.CategorySecurity,
+				fmt.Sprintf("provider %q uses api_key: none with non-loopback endpoint %q without allow_unauthenticated_remote: true", id, trimmed),
+			)
+		}
+	}
+	return nil
+}
+
+func validateEndpointURL(id, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid endpoint URL %q", id, raw))
+	}
+	if u.User != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
+	}
+	for qk := range u.Query() {
+		if strings.EqualFold(qk, "key") {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed query credential ?key=", id))
+		}
+	}
+	return nil
+}
+
+var forbiddenConfigHeaders = map[string]struct{}{
+	"authorization":       {},
+	"x-api-key":           {},
+	"x-goog-api-key":      {},
+	"proxy-authorization": {},
+	"host":                {},
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"accept-encoding":     {},
+	"content-encoding":    {},
+}
+
+func validateHeaders(id string, headers map[string]string) error {
+	for k, v := range headers {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || hasControlChars(k) || hasControlChars(v) {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategoryConfig, fmt.Sprintf("provider %q contains invalid header key or control characters", id))
+		}
+		if _, banned := forbiddenConfigHeaders[strings.ToLower(trimmed)]; banned {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q header %q is forbidden in config.yaml (use api_key reference instead)", id, k))
+		}
+	}
+	return nil
+}
+
+func validateModelOverrides(id string, models map[string]ModelOverride) error {
+	for modelID, ov := range models {
+		if strings.TrimSpace(modelID) == "" || hasControlChars(modelID) {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid model override id %q", id, modelID))
+		}
+		if ov.ContextLength < 0 || ov.MaxOutputTokens < 0 {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q model %q has negative token limits", id, modelID))
+		}
+		if ov.Pricing != nil && hasNegativePricing(ov.Pricing) {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q model %q has negative pricing", id, modelID))
+		}
+	}
+	return nil
+}
+
+func hasNegativePricing(p *ModelPricingOverride) bool {
+	for _, ptr := range []*float64{p.Input, p.Output, p.CacheRead, p.CacheWrite} {
+		if ptr != nil && *ptr < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}

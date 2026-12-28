@@ -1,0 +1,160 @@
+version: 1
+extends_defaults: true
+
+exclude:
+  - ".tea-guard/**"
+
+governance:
+  on_empty_rule: error
+  on_stale_ignore: error
+  on_stale_override: error
+  fixtures_dir: ".tea-guard/tests"
+
+docs:
+  paths:
+    - "README.md"
+    - "AGENTS.md"
+    - "CONTRACT.md"
+    - "REVIEW.md"
+
+structure:
+  paths: ["internal/**", "cmd/**"]
+  forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
+  max_files_per_dir: 15
+  max_depth: 4
+
+size:
+  enabled: true
+  exclude_tests: true
+  warn_file_lines: 400
+  max_file_lines: 600
+  warn_func_lines: 60
+  max_func_lines: 80
+  warn_cyclomatic: 10
+  max_cyclomatic: 15
+
+graph:
+  no_cycles:
+    - name: acyclic-packages
+      paths: ["internal/**", "cmd/**"]
+      granularity: dir
+
+  forbid_imports:
+    - name: no-cgo-sqlite-driver
+      from: ["**/*.go"]
+      to: ["github.com/mattn/go-sqlite3"]
+      why: "tea-ai guarantees a zero-CGO single binary (CONTRACT.md)."
+      hint: "Use modernc.org/sqlite via internal/store instead of CGO SQLite drivers."
+
+    - name: foundation-is-leaf
+      from:
+        - "internal/foundation/**"
+        - "internal/paths/**"
+        - "internal/redact/**"
+      except_from:
+        - "**/*_test.go"
+      to: ["internal/**"]
+      why: "Foundation packages must remain dependency-free inside internal/ (CONTRACT.md)."
+      hint: "Keep foundation helpers self-contained and pass higher-level data as parameters."
+
+    - name: storage-no-upper-layers
+      from:
+        - "internal/config/**"
+        - "internal/vault/**"
+        - "internal/catalog/**"
+      except_from:
+        - "**/*_test.go"
+      to:
+        - "internal/protocol/**"
+        - "internal/gateway/**"
+        - "internal/cli/**"
+        - "internal/daemon/**"
+        - "internal/webui/**"
+        - "cmd/**"
+      why: "Storage packages must not depend on protocol, gateway, interface, or cmd layers (CONTRACT.md)."
+      hint: "Keep config and vault independent of higher layers."
+
+    - name: protocol-no-upper-layers
+      from:
+        - "internal/protocol/**"
+      except_from:
+        - "**/*_test.go"
+      to:
+        - "internal/gateway/**"
+        - "internal/cli/**"
+        - "internal/daemon/**"
+        - "internal/webui/**"
+        - "cmd/**"
+      why: "Protocol layer must remain decoupled from gateway, daemon, CLI, and UI layers (CONTRACT.md)."
+      hint: "Pass resolved TargetSpec DTOs into internal/protocol from gateway."
+
+    - name: gateway-no-interface-layers
+      from:
+        - "internal/gateway/**"
+      except_from:
+        - "**/*_test.go"
+      to:
+        - "internal/cli/**"
+        - "internal/daemon/**"
+        - "internal/webui/**"
+        - "cmd/**"
+      why: "Gateway orchestration must not depend on CLI, daemon lifecycle, or Web UI layers (CONTRACT.md)."
+      hint: "Inject lifecycle or presentation hooks from interface layer into gateway."
+
+    - name: interface-no-cmd
+      from:
+        - "internal/cli/**"
+        - "internal/daemon/**"
+      except_from:
+        - "**/*_test.go"
+      to:
+        - "cmd/**"
+      why: "Interface packages must not import cmd/ entrypoints (CONTRACT.md)."
+      hint: "Keep cmd/tea-ai as the top-level wiring entrypoint only."
+
+primitives:
+  - name: private-dirs
+    entry: "internal/paths/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bos\\.Mkdir(?:All)?\\s*\\("
+    message: "Direct os.Mkdir/os.MkdirAll bypasses paths.EnsurePrivateDir"
+    why: "All private directories must be created through paths.EnsurePrivateDir to enforce anti-symlink and 0700/owner checks (CONTRACT.md)."
+    hint: "Use paths.EnsurePrivateDir from internal/paths."
+
+  - name: atomic-write
+    entry: "internal/paths/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bos\\.WriteFile\\s*\\("
+    message: "Direct os.WriteFile bypasses paths.AtomicWriteFile"
+    why: "All state/config writes must use paths.AtomicWriteFile to enforce anti-symlink, fsync, and atomic replacement (CONTRACT.md)."
+    hint: "Use paths.AtomicWriteFile from internal/paths."
+
+  - name: file-lock
+    entry: "internal/paths/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\b(?:unix\\.Flock|syscall\\.Flock|windows\\.LockFileEx)\\s*\\("
+    message: "Direct kernel file locking bypasses paths.AcquireFileLock"
+    why: "Cross-platform exclusive file locks must route through paths.AcquireFileLock (CONTRACT.md)."
+    hint: "Use paths.AcquireFileLock from internal/paths."
+
+  - name: vault-access
+    entry: "internal/vault/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\b(?:find-generic-password|add-generic-password|secret-tool|CredReadW|CredWriteW)\\b"
+    message: "Direct OS keychain access bypasses internal/vault"
+    why: "All OS keychain operations must route through internal/vault with timeout, stdin transfer, and fail-closed checks (CONTRACT.md)."
+    hint: "Use vault.Open from internal/vault."
+
+pattern:
+  rules:
+    - id: safety/no-plaintext-credential-store
+      paths: ["internal/**/*.go", "cmd/**/*.go"]
+      exclude: ["**/*_test.go"]
+      regex: "\\binsecure[-_]file\\b"
+      message: "Plaintext credential fallback store is forbidden (CONTRACT.md)."
+      why: "Vault must fail closed when OS Keychain is unavailable and never fall back to plaintext storage."
+      hint: "Use OS Keychain or explicit encrypted-file (Argon2id + XChaCha20-Poly1305)."

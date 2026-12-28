@@ -1,0 +1,300 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/futuretea/tea-ai/internal/cli"
+	"github.com/futuretea/tea-ai/internal/daemon"
+	"github.com/futuretea/tea-ai/internal/foundation"
+)
+
+func TestCLIProviderAddEncryptedFileVaultAndDoctorJSON(t *testing.T) {
+	home := t.TempDir()
+	passFile := filepath.Join(t.TempDir(), "vault.pass")
+	if err := os.WriteFile(passFile, []byte("e2e-test-passphrase\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{
+		"TEA_AI_HOME":                home,
+		"TEA_AI_CREDENTIAL_STORE":    "encrypted-file",
+		"TEA_AI_VAULT_PASSPHRASE_FILE": passFile,
+	}
+	getenv := func(k string) string { return envMap[k] }
+
+	// S1: provider add --api-key-stdin --json stores vault ref, never leaks key.
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"provider", "add", "deepseek", "--api-key-stdin", "--json"}, cli.IO{
+		Stdin:  strings.NewReader("sk-super-secret-deepseek-value\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: getenv,
+	})
+	if code != foundation.ExitOK {
+		t.Fatalf("provider add exit=%d stderr=%s", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "sk-super-secret-deepseek-value") || strings.Contains(stderr.String(), "sk-super-secret-deepseek-value") {
+		t.Fatalf("plaintext secret leaked in CLI output")
+	}
+	cfgRaw, err := os.ReadFile(filepath.Join(home, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgRaw), "sk-super-secret-deepseek-value") || !strings.Contains(string(cfgRaw), "vault:deepseek/default") {
+		t.Fatalf("unexpected config.yaml:\n%s", string(cfgRaw))
+	}
+
+	// S7 (healthy): doctor --json exits 0 with pure JSON stdout.
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: getenv,
+	})
+	if code != foundation.ExitOK || stderr.Len() != 0 {
+		t.Fatalf("doctor exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var report map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("doctor stdout invalid JSON: %v (%s)", err, stdout.String())
+	}
+	if report["provider_count"] != float64(1) {
+		t.Fatalf("doctor report = %+v", report)
+	}
+
+	// S7 (corrupt config): doctor --json exits non-zero, stdout empty, stderr structured JSON.
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("version: 1\nbad_key: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: getenv,
+	})
+	if code == foundation.ExitOK || stdout.Len() != 0 {
+		t.Fatalf("corrupt doctor expected non-zero and empty stdout; code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	var errEnv struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(stderr.Bytes(), &errEnv); err != nil || errEnv.Error.Code == 0 {
+		t.Fatalf("corrupt doctor stderr invalid JSON error envelope: %q", stderr.String())
+	}
+}
+
+func TestCLIProviderTestFailsOnUpstream401AndDoctorFailsWrongPassphrase(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+	}))
+	defer upstream.Close()
+
+	home := t.TempDir()
+	passFile := filepath.Join(t.TempDir(), "pass.txt")
+	if err := os.WriteFile(passFile, []byte("good-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badPassFile := filepath.Join(t.TempDir(), "bad-pass.txt")
+	if err := os.WriteFile(badPassFile, []byte("wrong-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envGood := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		case "TEA_AI_VAULT_PASSPHRASE_FILE":
+			return passFile
+		default:
+			return ""
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"provider", "add", "openai", "--chat-url", upstream.URL + "/v1", "--api-key-stdin", "--json"}, cli.IO{
+		Stdin:  strings.NewReader("sk-bad-key-123456\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: envGood,
+	})
+	if code != foundation.ExitOK {
+		t.Fatalf("provider add failed: code=%d stderr=%s", code, stderr.String())
+	}
+
+	// provider test must NOT swallow upstream 401 and must exit with ExitUpstream (2).
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"provider", "test", "openai", "--json"}, cli.IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: envGood,
+	})
+	if code != foundation.ExitUpstream || stdout.Len() != 0 {
+		t.Fatalf("provider test on 401: code=%d stdout=%q stderr=%q, want ExitUpstream (2)", code, stdout.String(), stderr.String())
+	}
+
+	// doctor --json with wrong passphrase must fail closed with ExitSecurity (4) and empty stdout.
+	envBad := func(k string) string {
+		if k == "TEA_AI_VAULT_PASSPHRASE_FILE" {
+			return badPassFile
+		}
+		return envGood(k)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: envBad,
+	})
+	if code != foundation.ExitSecurity || stdout.Len() != 0 {
+		t.Fatalf("doctor wrong passphrase: code=%d stdout=%q stderr=%q, want ExitSecurity (4)", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestE2EBinaryDaemonStartProxyAndStop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping binary e2e in short mode")
+	}
+	binName := "tea-ai"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	build := exec.Command("go", "build", "-o", binPath, "../../cmd/tea-ai")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build binary failed: %v\n%s", err, string(out))
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat"}]}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-upstream-live-987654" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`))
+	}))
+	defer upstream.Close()
+
+	home := t.TempDir()
+	passFile := filepath.Join(t.TempDir(), "pass.txt")
+	if err := os.WriteFile(passFile, []byte("e2e-daemon-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := append(os.Environ(),
+		"TEA_AI_HOME="+home,
+		"TEA_AI_CREDENTIAL_STORE=encrypted-file",
+		"TEA_AI_VAULT_PASSPHRASE_FILE="+passFile,
+	)
+
+	runBin := func(stdin string, args ...string) (string, string) {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = baseEnv
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("tea-ai %v failed: %v\nstdout=%s\nstderr=%s", args, err, outBuf.String(), errBuf.String())
+		}
+		return outBuf.String(), errBuf.String()
+	}
+
+	runBin("", "init", "--listen", "127.0.0.1:0", "--json")
+	runBin("sk-upstream-live-987654\n", "provider", "add", "deepseek", "--chat-url", upstream.URL+"/v1", "--api-key-stdin", "--json")
+
+	// S6: daemon start -> idempotent second start -> authenticated proxy -> stop.
+	startOut1, _ := runBin("", "daemon", "start", "--json")
+	var st1 struct {
+		Running bool   `json:"running"`
+		PID     int    `json:"pid"`
+		Addr    string `json:"addr"`
+	}
+	if err := json.Unmarshal([]byte(startOut1), &st1); err != nil || !st1.Running || st1.PID == 0 {
+		t.Fatalf("daemon start #1 unexpected output: %s", startOut1)
+	}
+	defer func() { _, _ = daemon.StopRunning(context.Background(), home) }()
+
+	startOut2, _ := runBin("", "daemon", "start", "--json")
+	var st2 struct {
+		PID     int  `json:"pid"`
+		Started bool `json:"started"`
+	}
+	if err := json.Unmarshal([]byte(startOut2), &st2); err != nil || st2.PID != st1.PID || st2.Started {
+		t.Fatalf("daemon start #2 did not reuse PID: st1=%+v st2=%+v", st1, st2)
+	}
+
+	meta, err := daemon.ReadMeta(home)
+	if err != nil {
+		t.Fatalf("ReadMeta failed: %v", err)
+	}
+	if strings.Contains(startOut1, meta.Token) {
+		t.Fatalf("daemon start leaked bearer token to stdout")
+	}
+
+	// Unauthenticated request -> 401.
+	respUnauth, err := http.Get("http://" + meta.Addr + "/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth /v1/models = %d, want 401", respUnauth.StatusCode)
+	}
+
+	// Authenticated chat completions proxy through detached daemon unlocked via stdin bootstrap frame.
+	chatReq, _ := http.NewRequest(http.MethodPost, "http://"+meta.Addr+"/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-chat","messages":[]}`))
+	chatReq.Header.Set("Authorization", "Bearer "+meta.Token)
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatResp, err := http.DefaultClient.Do(chatReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = chatResp.Body.Close()
+	if chatResp.StatusCode != http.StatusOK {
+		t.Fatalf("proxied /v1/chat/completions = %d, want 200", chatResp.StatusCode)
+	}
+
+	modelsOut, _ := runBin("", "models", "--json")
+	if !strings.Contains(modelsOut, "deepseek/deepseek-chat") {
+		t.Fatalf("models --json missing deepseek/deepseek-chat: %s", modelsOut)
+	}
+
+	// P0-2: daemon restart must drain cleanly and start a fresh PID without lock contention.
+	restartOut, _ := runBin("", "daemon", "restart", "--json")
+	var st3 struct {
+		Running bool `json:"running"`
+		Started bool `json:"started"`
+		PID     int  `json:"pid"`
+	}
+	if err := json.Unmarshal([]byte(restartOut), &st3); err != nil || !st3.Running || !st3.Started || st3.PID == st1.PID {
+		t.Fatalf("daemon restart unexpected output: %s (old pid=%d)", restartOut, st1.PID)
+	}
+
+	stopOut, _ := runBin("", "daemon", "stop", "--json")
+	if !strings.Contains(stopOut, `"stopped": true`) {
+		t.Fatalf("daemon stop unexpected output: %s", stopOut)
+	}
+}
