@@ -2,7 +2,7 @@
 
 本文件定义 `github.com/futuretea/tea-ai` 的规范性模块边界、唯一原语闸口与跨切面不变量。任何变更若修改模块分层边界、持久化格式或安全原语，**MUST** 在同一次改动内同步更新本文件。
 
-> **当前状态**：Slice 1–4 已落地（`foundation`、`storage` 含零 CGO `internal/store` SQLite WAL 账本、`protocol` 含 `protocol/ir` 四协议中心 Star-IR 互转、`gateway` 含多客户端 Key 预算与 5 个观测 API、`interface` 五层及 `cmd/tea-ai` 薄入口均已就位，并由 [tea-guard.yaml](./tea-guard.yaml) 与 `.tea-guard/tests/` 静态门禁强制校验）。后续切片（Slice 5–6）改动边界或新增原语时须同次更新本文件。
+> **当前状态**：Slice 1–5 已落地（`foundation`、`storage` 含零 CGO `internal/store` SQLite WAL 账本、`protocol` 含 `protocol/ir` 四协议中心 Star-IR 互转、`gateway` 含多客户端 Key 预算与 5 个观测 API、`interface` 五层、`cmd/tea-ai` 薄入口，以及零 npm 运行时依赖的 `integrations/tea/` 原生扩展、`skills/tea-ai/SKILL.md` 与 5 平台 `npm/tea-ai/` 包装均已就位，并由 [tea-guard.yaml](./tea-guard.yaml) 与 `.tea-guard/tests/` 静态门禁强制校验）。后续切片（Slice 6）改动边界或新增原语时须同次更新本文件。
 
 ## 模块边界与依赖方向
 
@@ -50,6 +50,7 @@ flowchart TD
 | `star-ir-translation` | `internal/protocol/ir/translate.go` (`TranslateRequest`, `TranslateResponse`, `NewStreamTranslator`), `internal/protocol/ir/thinking.go`, `internal/protocol/ir/toolid.go`, `internal/protocol/ir/cache_control.go` | OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages ↔ Gemini 四协议经星型中心 IR 双向互转（`internal/protocol/ir` 为纯标准库叶子子包，零向上依赖）；无状态可逆 `tea_tid_v1_` Tool ID 编码与历史对齐修复；`thoughtSignature` 按发行方隔离；Anthropic `cache_control` 绝不挂载至 `thinking`/空文本块且总数 `<= 4`（支持 `1h→5m` HTTP 400 自动降级重试）。 | 在 `gateway` 中硬编码两两协议拼接转换绕过中心 Star-IR，或跨厂商透传未隔离的 `thoughtSignature`。 |
 | `cooldown-affinity-router` | `internal/gateway/cooldown.go`, `internal/gateway/classify.go`, `internal/gateway/router.go`, `internal/gateway/affinity.go`, `internal/gateway/execute.go` | 双层（`key` + `key/model`）单调 `ExecutionSeq` 防 ABA 与同窗口并发 429 防雪崩；`proxy_url` 连接池全量禁止跨源重定向（`ErrUseLastResponse`）；`affinity.json` LRU 封顶 `8192→4096`、60s 防抖经 `paths.AtomicWriteFile` 写 `0600` 且停机前 flush。 | 在 `gateway` 中绕过 `ProxyPool` 构造允许重定向的 `http.Client`，或每请求同步写 `affinity.json`。 |
 | `daemon-lifecycle` | `internal/daemon/daemon.go` (`Start`, `(*Server).Shutdown`), `internal/daemon/watcher.go` (`StartConfigWatcher`), `internal/daemon/client.go` (`Probe`, `StopRunning`, `ReloadRunning`, `ResetCooldown`, `EnsureDetached`), `internal/daemon/meta.go` (`IsLoopbackListenAddr`) | 默认强制 loopback 监听（非 loopback 须显式 `server.allow_remote: true`，且 `daemon.json` 恒发布本机 loopback 控制地址）；跨平台排他锁 `daemon.lock` 单实例；先 `net.Listen` 再原子写 `0600` `daemon.json`；只读 `Probe` 不抢锁；后台脱离经匿名 stdin `BootstrapFrame` 传递凭据并剥离敏感 env；无外部依赖 `os.SameFile`+SHA-256 热重载校验失败必保旧快照；`/_internal/*` 全部恒定时间鉴权并受 5 次失败/30 分钟 IP Ban 保护；不设切断长 SSE 的全局 `WriteTimeout`。 | 未经 `allow_remote: true` 绑定非 loopback 端口、在 `Probe` 中抢占 `daemon.lock`、未鉴权暴露 `/_internal/*`、或热重载校验失败覆盖活跃快照。 |
+| `tea-ext-hygiene` | `integrations/tea/tea-ai-ext.ts`, `integrations/tea/models-json.ts`, `integrations/tea/fs-atomic.ts`, `integrations/tea/daemon-client.ts`, `npm/tea-ai/index.mjs`, `npm/tea-ai/bin/tea-ai.mjs` | `@futuretea/tea` 原生扩展与 5 平台 CLI 垫片仅依赖 `node:*` 内置模块；绝不监听 `before_agent_start` 改写 `systemPrompt`；子进程严格 `shell: false`；`models.json` 经 `proper-lockfile` 兼容目录锁与防 symlink 原子写入且永不落盘明文密钥/token；`daemon.json` 强制 loopback 校验且错误消息脱敏 bearer token。 | 在 `integrations/tea/**` 或 `npm/tea-ai/**` 中引入第三方 npm 依赖、使用 `shell: true`、监听 `before_agent_start` 或将明文 token 写入 `models.json`（`tea-guard.yaml`: `tea-ext-zero-npm-deps`, `tea-ext-no-shell-true`, `tea-ext-no-before-agent-start`）。 |
 
 ## 跨切面架构不变量
 
@@ -59,4 +60,4 @@ flowchart TD
 2. **零明文密钥落盘与 Fail-Closed**：`config.yaml` 的密钥字段仅允许白名单引用语法（`${ENV_VAR}`、`vault:<id>` 或显式 `none`，其中非 loopback 上游使用 `none` 须显式声明 `allow_unauthenticated_remote: true`），严禁写入明文 API Key 或客户端 Secret；默认加密 Vault 依赖 OS Keychain 存储 256-bit 主密钥 + 本地 `0600` ChaCha20-Poly1305 密文库，无头环境仅允许显式 opt-in `encrypted-file`（Argon2id + ChaCha20-Poly1305）或环境变量，严禁静默明文回退或在检测到其他后端密文库时静默分裂建库。
 3. **上游边界纯净化**：核心网关仅对接标准 API Key 与兼容 HTTP 端点（含多 Key 池化与 Coding Plan），不内置第三方订阅 OAuth/CLI 逆向、不引入外部 JS/Bun 插件运行时、不改写第三方 Agent 配置文件。
 4. **默认本机安全边界与凭证隔离**：守护进程默认仅绑定 loopback（`127.0.0.1` / `::1`）；所有管理与代理路由对未鉴权请求 Fail-Closed，生成的本机 bearer token 仅写入 `0600` 元数据文件，绝不输出至 stdout、stderr 或日志；代理转发至上游前必须无条件剥离客户端入站鉴权头（`Authorization`、`x-api-key`、`x-goog-api-key`）与入站 query `key`，绝不将客户端/本机网关 token 泄漏给上游。
-5. **`@futuretea/tea` 集成卫生**：后续落地的 `@futuretea/tea` 扩展必须零 npm 运行时依赖、子进程调用严格 `shell: false`、禁止在 `before_agent_start` 中改写 `systemPrompt` 以避免破坏 Prompt Cache。
+5. **`@futuretea/tea` 集成卫生**：`integrations/tea/` 与 `npm/tea-ai/` 必须零 npm 运行时依赖（仅用 `node:*` 内置模块）、子进程调用严格 `shell: false`、禁止在 `before_agent_start` 中改写 `systemPrompt` 以避免破坏 Prompt Cache，且禁止向 `models.json` 写入明文密钥或本机 token。

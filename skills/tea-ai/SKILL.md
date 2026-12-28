@@ -1,0 +1,75 @@
+---
+name: tea-ai
+description: Use tea-ai as a lightweight, zero-CGO LLM API gateway natively integrated with @futuretea/tea (setup, providers, multi-key pools, route groups, client keys, usage ledger, remote sharing, and diagnostics).
+---
+
+# tea-ai Agent Skill
+
+Guide AI coding agents to set up, configure, monitor, and troubleshoot `tea-ai` — a pure-Go, zero-CGO single-binary LLM API gateway supporting OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini with native fast-path passthrough, center Star-IR cross-protocol translation, multi-key route groups, SQLite WAL usage/budget tracking, and native `@futuretea/tea` integration.
+
+## Core Rules
+
+1. **Zero plaintext secrets anywhere**: Never write raw API keys, client secrets (`tea_sk_*`), or bearer tokens into `config.yaml`, `models.json`, logs, stdout, stderr, or CLI flags (`argv`). Always store credentials via `tea-ai provider add <id> --api-key-stdin`, `vault:<id>`, or `${ENV_VAR}` references.
+2. **Diagnose read-only before mutating**: Run `tea-ai doctor --json` and `tea-ai daemon status --json` (both strictly read-only and never acquire `daemon.lock`) before modifying `config.yaml`, resetting cooldowns, or restarting the daemon.
+3. **Preserve loopback-by-default security**: Keep `server.listen` on `127.0.0.1` / `[::1]` unless the user explicitly opts into remote sharing (`server.allow_remote: true`). For remote mode, always configure `server.management_secret` (as `vault:<id>` or `${ENV_VAR}`), mint scoped `tea_sk_*` keys via `tea-ai key create`, and keep `server.safe_mode: true` unless remote management writes are explicitly required.
+4. **Stay within standard API boundaries**: `tea-ai` serves standard API keys, Coding Plans, compatible relays, and local endpoints (such as Ollama). Do not suggest OAuth/CLI subscription reverse-engineering workarounds or external plugin runtimes.
+
+## Workflows
+
+### 1. Detect Installation & First-Time Setup
+
+1. Check locally without network access: `command -v tea-ai`.
+2. If not installed, present installation options:
+   - npm (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc` prebuilt zero-CGO binaries + `@futuretea/tea` extension): `npm install -g @futuretea/tea-ai`
+   - Go source (`Go 1.26+`, zero CGO): `CGO_ENABLED=0 go install github.com/futuretea/tea-ai/cmd/tea-ai@latest`
+3. Initialize declarative YAML config (`~/.tea-ai/config.yaml`) and add providers via stdin (never argv):
+   ```bash
+   tea-ai init --json
+   printf '%s\n' "$DEEPSEEK_API_KEY" | tea-ai provider add deepseek --api-key-stdin --json
+   tea-ai provider test deepseek --json
+   tea-ai daemon start --json
+   tea-ai doctor --json
+   ```
+
+### 2. Multi-Key Pooling, Route Groups & Hot Reload
+
+Add multiple keys under a provider, assemble a route group (`order|rotate|weight|usage|cheapest|fastest|drain`), and reload live without dropping active streams:
+
+```bash
+printf '%s\n' "$BACKUP_KEY" | tea-ai provider key add deepseek backup --api-key-stdin --weight 2 --json
+tea-ai group add coding --strategy rotate \
+  --member deepseek/deepseek-chat#default \
+  --member deepseek/deepseek-chat#backup --json
+tea-ai daemon reload --json
+tea-ai cooldown reset --json
+```
+
+### 3. Client API Keys, Budgets & Usage Inspection
+
+Mint scoped `tea_sk_*` keys (only SHA-256 hashes are stored in `0600` `usage.db`; raw keys are shown once):
+
+```bash
+tea-ai key create teammate --role user \
+  --allow-model "group/*" --alias "fast=group/coding" \
+  --max-concurrency 3 --day-tokens 200000 --day-usd 5.0 --json
+tea-ai key list --json
+tea-ai key limit <key_id> --day-usd 10.0 --json
+tea-ai usage --range 24h --json
+tea-ai key revoke <key_id> --json
+```
+
+### 4. Using `tea-ai` Inside `@futuretea/tea`
+
+When the `@futuretea/tea-ai` extension is loaded in `@futuretea/tea`:
+- Use `/ai status`, `/ai models`, `/ai sync`, `/ai reload`, `/ai cooldown reset`, `/ai usage 24h`, `/ai me`, and `/ai footer compact|full|off`.
+- For remote gateways, run `/login tea-ai` to store credentials in `0600` `auth.json` (never written into `models.json`).
+- Models route directly to their native gateway endpoint (`/v1/responses`, `/v1/messages`, `/v1/chat/completions`, or `/v1beta/models`) with exact decimal pricing and `tea/<id>` virtual-route footer support.
+
+## Anti-Patterns
+
+| Anti-Pattern | What to Do Instead |
+|---|---|
+| Passing API keys on the command line or pasting them into `config.yaml` | Use `--api-key-stdin` (`vault:<id>`) or `${ENV_VAR}` references |
+| Binding `0.0.0.0` without `allow_remote: true` and scoped `tea_sk_*` keys | Keep `127.0.0.1:3435` locally, or configure `allow_remote: true`, `management_secret`, and `tea-ai key create` |
+| Restarting the daemon manually after editing `config.yaml` | Rely on automatic hot-reload or run `tea-ai daemon reload --json` |
+| Writing bearer tokens into `@futuretea/tea`'s `models.json` | Let the extension resolve tokens dynamically from `0600` `daemon.json` or `0600` `auth.json` |

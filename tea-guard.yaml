@@ -16,6 +16,8 @@ docs:
     - "AGENTS.md"
     - "CONTRACT.md"
     - "REVIEW.md"
+    - "skills/**/*.md"
+    - "npm/**/*.md"
 
 structure:
   paths: ["internal/**", "cmd/**"]
@@ -186,3 +188,40 @@ pattern:
       message: "Plaintext credential fallback store is forbidden (CONTRACT.md)."
       why: "Vault must fail closed when OS Keychain is unavailable and never fall back to plaintext storage."
       hint: "Use OS Keychain or explicit encrypted-file (Argon2id + XChaCha20-Poly1305)."
+
+    - id: tea-ext-no-before-agent-start
+      paths:
+        - "integrations/tea/**/*.{ts,mts,cts,js,mjs,cjs}"
+        - "npm/tea-ai/**/*.{ts,mts,cts,js,mjs,cjs}"
+      exclude:
+        - "integrations/tea/**/*.test.*"
+        - "npm/tea-ai/**/*.test.*"
+      regex: "\\.on\\s*\\(\\s*[\"'`]before_agent_start[\"'`]"
+      message: "Do not hook before_agent_start in the @futuretea/tea extension (CONTRACT.md)."
+      why: "Mutating systemPrompt in before_agent_start breaks prompt-cache prefixes."
+      hint: "Observe session_start, model_select, turn_end, or agent_end instead."
+
+    - id: tea-ext-no-shell-true
+      paths:
+        - "integrations/tea/**/*.{ts,mts,cts,js,mjs,cjs}"
+        - "npm/tea-ai/**/*.{ts,mts,cts,js,mjs,cjs}"
+      exclude:
+        - "integrations/tea/**/*.test.*"
+        - "npm/tea-ai/**/*.test.*"
+      regex: "(?:\\bshell\\s*:\\s*(?:true|[\"'`])|(?:^|[^.\\w$])(?:child_process\\.)?exec(?:Sync)?\\s*\\()"
+      mask_comments_and_strings: true
+      message: "Shell execution (shell: true, shell: \"...\", exec/execSync) is forbidden in integrations/tea and npm/tea-ai (CONTRACT.md)."
+      why: "Invoking a shell when spawning tea-ai introduces command-injection risk."
+      hint: "Use execFile or spawn with an explicit argument array and default shell: false."
+
+    - id: tea-ext-zero-npm-deps
+      paths:
+        - "integrations/tea/**/*.{ts,mts,cts,js,mjs,cjs}"
+        - "npm/tea-ai/**/*.{ts,mts,cts,js,mjs,cjs}"
+      exclude:
+        - "integrations/tea/**/*.test.*"
+        - "npm/tea-ai/**/*.test.*"
+      regex: "(?:(?:^|[}\\s*;])(?:from|import)\\s*|\\b(?:import|require)\\s*\\(\\s*)[\"'](?:[^.n\"'][^\"']*|n(?:[^o\"'][^\"']*)?|no(?:[^d\"'][^\"']*)?|nod(?:[^e\"'][^\"']*)?|node(?:[^:\"'\\s][^\"']*)?)[\"']"
+      message: "Third-party npm runtime imports are forbidden in integrations/tea and npm/tea-ai (CONTRACT.md)."
+      why: "The @futuretea/tea extension and CLI shim must remain zero-dependency using only Node.js built-ins (node:*) and relative modules."
+      hint: "Replace external package imports with Node.js built-in node:* modules or structural TypeScript interfaces."

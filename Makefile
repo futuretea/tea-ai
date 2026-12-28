@@ -1,4 +1,4 @@
-.PHONY: help vet lint build build-check cross-check test test-go fuzz-smoke guard secrets ci
+.PHONY: help vet lint build build-check cross-check test test-go test-ext fuzz-smoke guard secrets npm-stage ci
 
 .DEFAULT_GOAL := ci
 
@@ -32,6 +32,18 @@ cross-check: ## Verify zero-CGO cross-compilation (including tests) for Linux an
 test-go: ## Run Go unit and integration tests with race detector
 	go test -race -count=1 ./...
 
+test-ext: ## Run @futuretea/tea extension and 5-platform npm packaging tests
+	node --test integrations/tea/tea-ai-ext.test.mjs npm/tea-ai/package.test.mjs
+
+npm-stage: ## Build 5-platform zero-CGO binaries and stage npm packages into dist/npm (override VERSION=x.y.z)
+	@ver="$${VERSION:-0.1.0-dev}"; \
+	mkdir -p dist/bin; \
+	for target in darwin/arm64/darwin-arm64/ darwin/amd64/darwin-x64/ linux/amd64/linux-x64-gnu/ linux/arm64/linux-arm64-gnu/ windows/amd64/win32-x64-msvc/.exe; do \
+		goos="$${target%%/*}"; rest="$${target#*/}"; goarch="$${rest%%/*}"; rest="$${rest#*/}"; id="$${rest%%/*}"; ext="$${rest#*/}"; \
+		CGO_ENABLED=0 GOOS="$$goos" GOARCH="$$goarch" go build -trimpath -ldflags "-s -w -X main.version=$$ver" -o "dist/bin/tea-ai-$$id$$ext" ./cmd/tea-ai || exit 1; \
+	done; \
+	node scripts/stage-npm-packages.mjs --version "$$ver" --bin-dir dist/bin --out dist/npm
+
 fuzz-smoke: ## Run short fuzz smoke checks on parsers and redaction
 	@for pkg in $$(go list ./...); do \
 		fuzzes=$$(go test -list='^Fuzz' "$$pkg" 2>/dev/null | grep '^Fuzz' || true); \
@@ -50,7 +62,7 @@ secrets: ## Scan working tree for leaked secrets via gitleaks
 	@command -v gitleaks >/dev/null 2>&1 || { echo "error: gitleaks not found on PATH" >&2; exit 1; }
 	gitleaks detect --source . --no-git
 
-test: vet test-go cross-check ## Run vet, race tests, and cross-platform compile checks
+test: vet test-go test-ext cross-check ## Run vet, race tests, extension tests, and cross-platform compile checks
 
-ci: vet lint build-check cross-check test-go fuzz-smoke guard secrets ## Run full local CI gate
+ci: vet lint build-check cross-check test-go test-ext fuzz-smoke guard secrets ## Run full local CI gate
 	@echo "local CI passed"
