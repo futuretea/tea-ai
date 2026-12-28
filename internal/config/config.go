@@ -34,13 +34,42 @@ type ParsedKeyRef struct {
 }
 
 type Config struct {
-	Version   int                       `yaml:"version"`
-	Server    ServerConfig              `yaml:"server,omitempty"`
-	Providers map[string]ProviderConfig `yaml:"providers,omitempty"`
+	Version   int                         `yaml:"version"`
+	Server    ServerConfig                `yaml:"server,omitempty"`
+	Routing   RoutingConfig               `yaml:"routing,omitempty"`
+	Providers map[string]ProviderConfig   `yaml:"providers,omitempty"`
+	Groups    map[string]RouteGroupConfig `yaml:"groups,omitempty"`
 }
 
 type ServerConfig struct {
 	Listen string `yaml:"listen,omitempty"`
+}
+
+type RoutingConfig struct {
+	CooldownBaseSeconds      int               `yaml:"cooldown_base_seconds,omitempty"`
+	TransientCooldownSeconds int               `yaml:"transient_cooldown_seconds,omitempty"`
+	RequestScopedErrors      []ErrorActionRule `yaml:"request_scoped_errors,omitempty"`
+}
+
+type ErrorActionRule struct {
+	Status       int    `yaml:"status,omitempty"`
+	BodyContains string `yaml:"body_contains,omitempty"`
+	BodyRegex    string `yaml:"body_regex,omitempty"`
+	Action       string `yaml:"action"`
+}
+
+type AffinityConfig struct {
+	Mode       string `yaml:"mode,omitempty" json:"mode,omitempty"`             // auto (default) | session | turn | off
+	RebindOn   string `yaml:"rebind_on,omitempty" json:"rebind_on,omitempty"`   // quota (default) | any | never
+	TTLSeconds int    `yaml:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
+}
+
+type RouteGroupConfig struct {
+	Name                    string         `yaml:"name,omitempty" json:"name,omitempty"`
+	Strategy                string         `yaml:"strategy,omitempty" json:"strategy,omitempty"` // order | rotate | weight | usage | cheapest | fastest | drain
+	Members                 []string       `yaml:"members" json:"members"`
+	Affinity                AffinityConfig `yaml:"affinity,omitempty" json:"affinity,omitempty"`
+	BootstrapTimeoutSeconds int            `yaml:"bootstrap_timeout_seconds,omitempty" json:"bootstrap_timeout_seconds,omitempty"`
 }
 
 type EndpointsConfig struct {
@@ -67,10 +96,38 @@ type ModelOverride struct {
 	Pricing         *ModelPricingOverride `yaml:"pricing,omitempty"`
 }
 
+// KeyAccountConfig defines an individual pooled key slot under a provider,
+// supporting tri-state inheritance (nil inherits provider-level settings).
+type KeyAccountConfig struct {
+	ID             string  `yaml:"id"`
+	APIKey         string  `yaml:"api_key"`
+	Enabled        *bool   `yaml:"enabled,omitempty"`
+	Weight         int     `yaml:"weight,omitempty"`
+	Priority       *int    `yaml:"priority,omitempty"`
+	ProxyURL       *string `yaml:"proxy_url,omitempty"`
+	DisableCooling *bool   `yaml:"disable_cooling,omitempty"`
+}
+
+func (k KeyAccountConfig) IsEnabled() bool { return k.Enabled == nil || *k.Enabled }
+
+// EffectiveKey represents a resolved key slot after applying provider-level defaults.
+type EffectiveKey struct {
+	ID             string `json:"id"`
+	APIKey         string `json:"api_key"`
+	Weight         int    `json:"weight"`
+	Priority       int    `json:"priority"`
+	ProxyURL       string `json:"proxy_url,omitempty"`
+	DisableCooling bool   `json:"disable_cooling,omitempty"`
+}
+
 type ProviderConfig struct {
 	Preset                     string                   `yaml:"preset,omitempty"`
 	Enabled                    *bool                    `yaml:"enabled,omitempty"`
-	APIKey                     string                   `yaml:"api_key"`
+	APIKey                     string                   `yaml:"api_key,omitempty"`
+	Keys                       []KeyAccountConfig       `yaml:"keys,omitempty"`
+	Priority                   int                      `yaml:"priority,omitempty"`
+	ProxyURL                   string                   `yaml:"proxy_url,omitempty"`
+	DisableCooling             bool                     `yaml:"disable_cooling,omitempty"`
 	AllowUnauthenticatedRemote bool                     `yaml:"allow_unauthenticated_remote,omitempty"`
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
@@ -80,11 +137,61 @@ type ProviderConfig struct {
 
 func (p ProviderConfig) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
 
+// EffectiveKeys expands a provider into its enabled key slots (inheriting
+// provider defaults when slot-level tri-state pointers are nil).
+func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
+	if !p.IsEnabled() {
+		return nil
+	}
+	var out []EffectiveKey
+	if strings.TrimSpace(p.APIKey) != "" {
+		out = append(out, EffectiveKey{
+			ID:             "default",
+			APIKey:         p.APIKey,
+			Weight:         1,
+			Priority:       p.Priority,
+			ProxyURL:       p.ProxyURL,
+			DisableCooling: p.DisableCooling,
+		})
+	}
+	for _, k := range p.Keys {
+		if !k.IsEnabled() {
+			continue
+		}
+		weight := k.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		priority := p.Priority
+		if k.Priority != nil {
+			priority = *k.Priority
+		}
+		proxyURL := p.ProxyURL
+		if k.ProxyURL != nil {
+			proxyURL = *k.ProxyURL
+		}
+		disableCooling := p.DisableCooling
+		if k.DisableCooling != nil {
+			disableCooling = *k.DisableCooling
+		}
+		out = append(out, EffectiveKey{
+			ID:             k.ID,
+			APIKey:         k.APIKey,
+			Weight:         weight,
+			Priority:       priority,
+			ProxyURL:       proxyURL,
+			DisableCooling: disableCooling,
+		})
+	}
+	return out
+}
+
 func DefaultConfig() *Config {
 	return &Config{
 		Version:   CurrentVersion,
 		Server:    ServerConfig{Listen: DefaultListenAddr},
 		Providers: map[string]ProviderConfig{},
+		Groups:    map[string]RouteGroupConfig{},
 	}
 }
 
@@ -108,6 +215,11 @@ func LoadFile(path string) (*Config, error) {
 		}
 		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("read config file: %v", err)).WithCause(err)
 	}
+	return DecodeBytes(raw)
+}
+
+// DecodeBytes strictly decodes and validates YAML config bytes without env expansion.
+func DecodeBytes(raw []byte) (*Config, error) {
 	return decodeYAML(raw)
 }
 
@@ -124,13 +236,17 @@ func decodeYAML(raw []byte) (*Config, error) {
 	if cfg.Providers == nil {
 		cfg.Providers = map[string]ProviderConfig{}
 	}
+	if cfg.Groups == nil {
+		cfg.Groups = map[string]RouteGroupConfig{}
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
 }
 
-// SaveFile validates and atomically writes cfg to path under an exclusive lock.
+// SaveFile validates and atomically writes cfg to path under an exclusive lock,
+// preserving existing YAML comments when updating an existing file.
 func SaveFile(path string, cfg *Config) error {
 	if cfg == nil {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "config must not be nil")
@@ -141,32 +257,29 @@ func SaveFile(path string, cfg *Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	out, err := yaml.Marshal(cfg)
-	if err != nil {
-		return foundation.NewError(foundation.ExitInternal, foundation.CategoryConfig, fmt.Sprintf("marshal config.yaml: %v", err)).WithCause(err)
-	}
 	lock, err := paths.AcquireFileLock(path+".lock", false)
 	if err != nil {
 		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryConfig, fmt.Sprintf("lock config file: %v", err)).WithCause(err)
 	}
 	defer func() { _ = lock.Unlock() }()
+
+	out, err := marshalPreservingComments(path, cfg)
+	if err != nil {
+		return foundation.NewError(foundation.ExitInternal, foundation.CategoryConfig, fmt.Sprintf("marshal config.yaml: %v", err)).WithCause(err)
+	}
 	if err := paths.AtomicWriteFile(path, out, 0o600); err != nil {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("write config.yaml: %v", err)).WithCause(err)
 	}
 	return nil
 }
 
-// ResolveProviderKey resolves a provider's runtime secret strictly via its
-// explicit KeyRef without ever falling back across providers or env vars.
-func ResolveProviderKey(
-	p ProviderConfig,
+// ResolveKeyRef resolves a single KeyRef string strictly without cross-provider fallbacks.
+func ResolveKeyRef(
+	rawRef string,
 	getenv func(string) string,
 	vaultGet func(string) (string, error),
 ) (string, error) {
-	if !p.IsEnabled() {
-		return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "provider is disabled")
-	}
-	ref, err := ParseKeyRef(p.APIKey)
+	ref, err := ParseKeyRef(rawRef)
 	if err != nil {
 		return "", err
 	}
@@ -190,6 +303,23 @@ func ResolveProviderKey(
 	default:
 		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "unsupported api_key reference")
 	}
+}
+
+// ResolveProviderKey resolves a provider's first enabled runtime secret strictly via its
+// explicit KeyRef without ever falling back across providers or env vars.
+func ResolveProviderKey(
+	p ProviderConfig,
+	getenv func(string) string,
+	vaultGet func(string) (string, error),
+) (string, error) {
+	if !p.IsEnabled() {
+		return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "provider is disabled")
+	}
+	keys := p.EffectiveKeys()
+	if len(keys) == 0 {
+		return ResolveKeyRef(p.APIKey, getenv, vaultGet)
+	}
+	return ResolveKeyRef(keys[0].APIKey, getenv, vaultGet)
 }
 
 // Snapshot stores an immutable Config pointer for lock-free reads.

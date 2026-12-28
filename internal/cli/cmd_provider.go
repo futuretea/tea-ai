@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,12 +14,11 @@ import (
 	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
-	"github.com/futuretea/tea-ai/internal/vault"
 )
 
 func runProvider(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if len(args) == 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider <add|list|remove|test> [flags]")
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider <add|list|remove|test|key> [flags]")
 	}
 	switch args[0] {
 	case "add":
@@ -31,6 +29,8 @@ func runProvider(ctx context.Context, args []string, jsonMode bool, ioCfg IO) er
 		return runProviderRemove(ctx, args[1:], jsonMode, ioCfg)
 	case "test":
 		return runProviderTest(ctx, args[1:], jsonMode, ioCfg)
+	case "key":
+		return runProviderKey(ctx, args[1:], jsonMode, ioCfg)
 	default:
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown provider subcommand %q", args[0]))
 	}
@@ -266,7 +266,7 @@ func runProviderRemove(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	if err := config.SaveFile(cfgPath, cfg); err != nil {
 		return err
 	}
-	if err := cleanupUnusedVaultSecret(ctx, home, cfg, p.APIKey, ioCfg); err != nil {
+	if err := cleanupProviderVaultSecrets(ctx, home, cfg, p, ioCfg); err != nil {
 		return err
 	}
 	if jsonMode {
@@ -274,30 +274,6 @@ func runProviderRemove(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Removed provider %s\n", id)
 	return err
-}
-
-func cleanupUnusedVaultSecret(ctx context.Context, home string, cfg *config.Config, keyRef string, ioCfg IO) error {
-	ref, err := config.ParseKeyRef(keyRef)
-	if err != nil {
-		return err
-	}
-	if ref.Kind != config.KeyRefVault || vaultRefStillUsed(cfg, ref.Name) {
-		return nil
-	}
-	v, err := openVaultForCLI(ctx, home, "", ioCfg)
-	if err != nil {
-		return err
-	}
-	return v.Delete(ctx, ref.Name)
-}
-
-func vaultRefStillUsed(cfg *config.Config, secretID string) bool {
-	for _, other := range cfg.Providers {
-		if ref, err := config.ParseKeyRef(other.APIKey); err == nil && ref.Kind == config.KeyRefVault && ref.Name == secretID {
-			return true
-		}
-	}
-	return false
 }
 
 func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
@@ -342,46 +318,3 @@ func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Provider %s ok (%d models available, skipped_remote_list=%v)\n", id, count, skipped)
 	return err
 }
-
-func loadOrDefaultConfig(cfgPath string) (*config.Config, error) {
-	cfg, err := config.LoadFile(cfgPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || foundation.ExitCode(err) == foundation.ExitNotFound {
-			return config.DefaultConfig(), nil
-		}
-		return nil, err
-	}
-	return cfg, nil
-}
-
-func buildLazyVaultGetter(ctx context.Context, home string, cfg *config.Config, explicitPass string, ioCfg IO) (func(string) (string, error), error) {
-	if !configUsesVault(cfg) {
-		return nil, nil
-	}
-	v, err := openVaultForCLI(ctx, home, explicitPass, ioCfg)
-	if err != nil {
-		return nil, err
-	}
-	return func(id string) (string, error) {
-		sec, err := v.Get(ctx, id)
-		if err == nil {
-			ioCfg.Redactor.Add(sec)
-		}
-		return sec, err
-	}, nil
-}
-
-func configUsesVault(cfg *config.Config) bool {
-	if cfg == nil {
-		return false
-	}
-	for _, p := range cfg.Providers {
-		if ref, err := config.ParseKeyRef(p.APIKey); err == nil && ref.Kind == config.KeyRefVault {
-			return true
-		}
-	}
-	return false
-}
-
-// Keep explicit vault import reference clear for cross-file helpers.
-var _ = vault.ModeKeychain

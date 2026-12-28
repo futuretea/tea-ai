@@ -112,6 +112,78 @@ func waitStopped(ctx context.Context, homeDir string, budget time.Duration) erro
 	return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, "timed out waiting for daemon to drain and remove daemon.json")
 }
 
+// ReloadRunning triggers an authenticated live config.yaml reload on the running daemon.
+func ReloadRunning(ctx context.Context, homeDir string) (bool, error) {
+	_, meta, err := Probe(ctx, homeDir)
+	if err != nil {
+		return false, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURLFromAddr(meta.Addr)+"/_internal/reload", nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+meta.Token)
+	client := &http.Client{Timeout: probeTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		Reloaded bool   `json:"reloaded"`
+		Error    string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK {
+		msg := out.Error
+		if msg == "" {
+			msg = fmt.Sprintf("reload rejected with HTTP %d", resp.StatusCode)
+		}
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, msg)
+	}
+	return out.Reloaded, nil
+}
+
+// ResetCooldown clears active cooldowns on the running daemon (empty strings match all).
+func ResetCooldown(ctx context.Context, homeDir, provider, keyID, model string) (int, error) {
+	_, meta, err := Probe(ctx, homeDir)
+	if err != nil {
+		return 0, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{
+		"provider": provider,
+		"key_id":   keyID,
+		"model":    model,
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURLFromAddr(meta.Addr)+"/_internal/cooldown/reset", bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+meta.Token)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: probeTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		Cleared int    `json:"cleared"`
+		Error   string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != http.StatusOK {
+		return 0, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("cooldown reset rejected with HTTP %d", resp.StatusCode))
+	}
+	return out.Cleared, nil
+}
+
 // SpawnOptions configures detached daemon startup.
 type SpawnOptions struct {
 	Executable string

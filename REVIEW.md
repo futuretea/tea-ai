@@ -6,7 +6,13 @@
 
 ## 付过代价的坑
 
-> 本仓库处于 Bootstrap 初始态，尚未产生历史故障或返工记录。后续仅收录在真实开发、测试或审查中付过代价的缺陷模式与必守写法，不收录假设性威胁。
+以下条目均源自本仓库 Slice 1–2 真实开发与独立审查中拦截到的缺陷，改相关代码时必须逐项核对：
+
+1. **流式/暂扣超时与响应提交的 TOCTOU 竞态**：`HoldWriter` 的 bootstrap 计时器与提交响应头必须共用单个 `atomic.Int32`（`pending → committed | timedOut`）通过 `CompareAndSwap` 互斥抢占；禁止分开用两个 `atomic.Bool` 判断，否则计时器可能在提交后误取消 `attemptCtx`，导致健康长流触发 `http.ErrAbortHandler` 中断；缓冲读取分支（非 2xx 与 2xx JSON）出错时也必须检查 `timedOut` 状态以免把超时误判为 502。
+2. **多优先级桶共享策略状态导致饥饿**：`Router` 对 `rotate` / `weight` 的游标与信用表必须按 `(scope, priority)` 分桶隔离，禁止不同 priority 桶覆写同一 `lastID[scope]`；当 `affinityTarget` 命中健康候选时不得白消耗主桶轮询/加权状态，也不得在低优先级备桶上提前调用 `MarkProbed`。
+3. **热重载原子快照的完整性与空文件防御**：`ConfigWatcher` 必须只读一次原始字节同时用于 SHA-256 去重与 `config.DecodeBytes` 校验；强制重载遇到 0 字节文件必须报错而非回退为 `DefaultConfig()`；含 `vault:` 引用时必须校验所有已启用 Key 的密文均真实可读后才 `Snapshot.Store`。
+4. **URL 校验错误回显凭据与管理端点吞错**：校验 `proxy_url` / `endpoints.*` 时必须在任何字符串插值前先拦截 `@` / `u.User != nil` 防止畸形 URL 将明文密码回显到错误消息；管理端 JSON 请求体解析仅忽略 `io.EOF`，任何畸形 JSON 必须返回 `400` 禁止静默落入全量通配操作。
+5. **非健康响应误刷冷却与健康态误推 `recoveredSeq`**：`ExecutionSeq` 的 `recoveredSeq` 仅在退出冷却态时推进，避免健康请求间的快慢竞态压掉真实失败；终选候选的 3xx/HTTP 200 流内错误不得触发 `RecordSuccess` 或写入亲和表。
 
 ## 本仓库强制审查 Pass
 

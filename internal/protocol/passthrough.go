@@ -260,6 +260,18 @@ func relaySSEStream(
 	start time.Time,
 	maxLine int,
 ) (time.Duration, bool, error) {
+	ttft, written, _, err := relaySSEStreamDetail(w, resp, proto, sniffer, start, maxLine)
+	return ttft, written, err
+}
+
+func relaySSEStreamDetail(
+	w http.ResponseWriter,
+	resp *http.Response,
+	proto Protocol,
+	sniffer *UsageSniffer,
+	start time.Time,
+	maxLine int,
+) (time.Duration, bool, bool, error) {
 	copySanitizedResponseHeaders(w.Header(), resp.Header, true)
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
@@ -267,45 +279,31 @@ func relaySSEStream(
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	var ttft time.Duration
+	inlineErr := false
 	for {
 		line, eof, err := readBoundedLine(reader, maxLine)
 		if err != nil {
-			return ttft, true, err
+			return ttft, true, inlineErr, err
 		}
 		if len(line) > 0 {
-			outLine, hasData := processSSELine(proto, line, sniffer)
-			if hasData && ttft == 0 {
-				ttft = time.Since(start)
+			outLine, payload, hasData := processSSELineDetail(proto, line, sniffer)
+			if hasData {
+				if ttft == 0 {
+					ttft = time.Since(start)
+				}
+				if isInlineErrorJSON(payload) {
+					inlineErr = true
+				}
 			}
 			if _, werr := w.Write(outLine); werr != nil {
-				return ttft, true, werr
+				return ttft, true, inlineErr, werr
 			}
 			_ = rc.Flush()
 		}
 		if eof {
-			return ttft, true, nil
+			return ttft, true, inlineErr, nil
 		}
 	}
-}
-
-func processSSELine(proto Protocol, line []byte, sniffer *UsageSniffer) ([]byte, bool) {
-	prefix, payload, ending, ok := splitSSEDataLine(line)
-	if !ok {
-		return line, false
-	}
-	if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-		return line, false
-	}
-	patched, changed := PatchRelayJSON(proto, payload)
-	sniffer.ObserveJSON(patched)
-	if !changed {
-		return line, true
-	}
-	out := make([]byte, 0, len(prefix)+len(patched)+len(ending))
-	out = append(out, prefix...)
-	out = append(out, patched...)
-	out = append(out, ending...)
-	return out, true
 }
 
 func splitSSEDataLine(line []byte) (prefix, payload, ending []byte, ok bool) {

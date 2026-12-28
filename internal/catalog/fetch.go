@@ -42,13 +42,13 @@ func buildModelsRequest(ctx context.Context, id string, p config.ProviderConfig,
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	for k, v := range p.Headers {
+		req.Header.Set(k, v)
+	}
 	if resolveKey != nil {
 		if key, keyErr := resolveKey(id, p); keyErr == nil && key != "" {
 			applyCatalogAuthHeader(req, proto, p.AuthHeader, key)
 		}
-	}
-	for k, v := range p.Headers {
-		req.Header.Set(k, v)
 	}
 	return req, nil
 }

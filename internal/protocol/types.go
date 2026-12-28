@@ -38,10 +38,11 @@ type Usage struct {
 
 // Result summarizes observable metrics of a completed passthrough request.
 type Result struct {
-	StatusCode     int
-	HeadersWritten bool
-	Streamed       bool
-	Usage          Usage
-	TTFT           time.Duration
-	Duration       time.Duration
+	StatusCode      int
+	HeadersWritten  bool
+	Streamed        bool
+	InlineErrorSeen bool
+	Usage           Usage
+	TTFT            time.Duration
+	Duration        time.Duration
 }

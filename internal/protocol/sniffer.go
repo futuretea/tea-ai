@@ -3,6 +3,8 @@ package protocol
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 )
 
 // UsageSniffer tracks cumulative token counts across non-streaming responses or
@@ -197,6 +199,10 @@ func PatchRelayJSON(proto Protocol, data []byte) ([]byte, bool) {
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return data, false
+	}
+	var trailing struct{}
+	if !errors.Is(dec.Decode(&trailing), io.EOF) {
 		return data, false
 	}
 	changed := applyRelayPatches(obj, needsSig, needsNull)

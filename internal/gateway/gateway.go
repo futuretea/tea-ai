@@ -1,13 +1,9 @@
 package gateway
 
 import (
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -18,34 +14,49 @@ import (
 	"github.com/futuretea/tea-ai/internal/redact"
 )
 
+const maxClientRetryAfterSeconds = 60
+
 type Options struct {
-	Snapshot   *config.Snapshot
-	Catalog    *catalog.Service
-	AuthToken  string
-	Getenv     func(string) string
-	VaultGet   func(string) (string, error)
-	HTTPClient *http.Client
-	Redactor   *redact.Registry
-	OnResult   func(providerID, modelID string, res protocol.Result)
+	Snapshot      *config.Snapshot
+	Catalog       *catalog.Service
+	AuthToken     string
+	Getenv        func(string) string
+	VaultGet      func(string) (string, error)
+	HTTPClient    *http.Client
+	Redactor      *redact.Registry
+	AffinityPath  string
+	Now           func() time.Time
+	FlushInterval time.Duration
+	OnResult      func(providerID, modelID string, res protocol.Result)
 }
 
 type Handler struct {
 	opts      Options
 	tokenHash [32]byte
 	hasToken  bool
-	client    *http.Client
+	nowFn     func() time.Time
+	proxyPool *ProxyPool
+	cooldown  *CooldownTracker
+	router    *Router
+	stats     *RoutingStats
+	affinity  *AffinityStore
 	mux       *http.ServeMux
 }
 
 func NewHandler(opts Options) *Handler {
-	client := opts.HTTPClient
-	if client == nil {
-		client = newDefaultGatewayHTTPClient()
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	h := &Handler{
-		opts:   opts,
-		client: client,
-		mux:    http.NewServeMux(),
+		opts:      opts,
+		nowFn:     nowFn,
+		proxyPool: NewProxyPool(opts.HTTPClient),
+		cooldown:  NewCooldownTracker(nowFn),
+		router:    NewRouter(),
+		stats:     NewRoutingStats(nowFn),
+		affinity:  NewAffinityStore(opts.AffinityPath, nowFn, opts.FlushInterval),
+		mux:       http.NewServeMux(),
 	}
 	if trimmed := strings.TrimSpace(opts.AuthToken); trimmed != "" {
 		h.tokenHash = sha256.Sum256([]byte(trimmed))
@@ -56,25 +67,32 @@ func NewHandler(opts Options) *Handler {
 }
 
 func newDefaultGatewayHTTPClient() *http.Client {
-	var tr *http.Transport
-	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-		tr = def.Clone()
-	} else {
-		tr = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			ForceAttemptHTTP2:     true,
-		}
-	}
-	tr.ResponseHeaderTimeout = 120 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
 	return &http.Client{
-		Transport: tr,
+		Transport: cloneBaseTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// Cooldown returns the live cooldown tracker for operational management.
+func (h *Handler) Cooldown() *CooldownTracker { return h.cooldown }
+
+// Affinity returns the live prompt-cache session affinity store.
+func (h *Handler) Affinity() *AffinityStore { return h.affinity }
+
+// OnConfigReload drops idle connections from stale proxy clients after reload.
+func (h *Handler) OnConfigReload() {
+	h.proxyPool.CloseIdleConnections()
+}
+
+// Close flushes pending affinity state and releases idle upstream sockets.
+func (h *Handler) Close() error {
+	h.proxyPool.CloseIdleConnections()
+	if h.affinity != nil {
+		return h.affinity.Close()
+	}
+	return nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -163,12 +181,13 @@ func (h *Handler) proxyJSON(proto protocol.Protocol, suffix string) http.Handler
 			writeJSONError(w, http.StatusBadRequest, "invalid_request", "request body must include string field \"model\" in <provider>/<model> format")
 			return
 		}
-		spec, providerID, status, err := h.resolveTarget(proto, rawModel, suffix, r.URL.RawQuery, true)
+		cfg := h.currentConfig()
+		route, status, err := h.resolveRoute(cfg, proto, rawModel, suffix, r.URL.RawQuery)
 		if err != nil {
 			writeJSONError(w, status, "routing_error", h.cleanError(err))
 			return
 		}
-		h.executeForward(w, r, body, providerID, spec)
+		h.executeRoute(w, r, cfg, proto, body, suffix, r.URL.RawQuery, true, route)
 	}
 }
 
@@ -184,12 +203,13 @@ func (h *Handler) handleGemini(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid Gemini path; expected /v1beta/models/<provider>/<model>:<action>")
 		return
 	}
-	spec, providerID, status, err := h.resolveTarget(protocol.ProtoGemini, rawModel, ":"+action, r.URL.RawQuery, false)
+	cfg := h.currentConfig()
+	route, status, err := h.resolveRoute(cfg, protocol.ProtoGemini, rawModel, ":"+action, r.URL.RawQuery)
 	if err != nil {
 		writeJSONError(w, status, "routing_error", h.cleanError(err))
 		return
 	}
-	h.executeForward(w, r, body, providerID, spec)
+	h.executeRoute(w, r, cfg, protocol.ProtoGemini, body, ":"+action, r.URL.RawQuery, false, route)
 }
 
 func extractGeminiRest(r *http.Request) string {
@@ -203,37 +223,6 @@ func extractGeminiRest(r *http.Request) string {
 		}
 	}
 	return r.PathValue("rest")
-}
-
-func (h *Handler) executeForward(w http.ResponseWriter, r *http.Request, body []byte, providerID string, spec protocol.TargetSpec) {
-	res, err := protocol.Forward(r.Context(), w, r, body, spec, h.client)
-	if err != nil {
-		if !res.HeadersWritten {
-			code := http.StatusBadGateway
-			if isTimeoutError(err) {
-				code = http.StatusGatewayTimeout
-			}
-			writeJSONError(w, code, "upstream_error", fmt.Sprintf("upstream request failed: %s", h.cleanError(err)))
-			return
-		}
-		// Headers were already committed (e.g., mid-stream SSE failure or oversize line):
-		// abort the connection so the client observes an unexpected EOF rather than clean completion.
-		if r.Context().Err() == nil {
-			panic(http.ErrAbortHandler)
-		}
-		return
-	}
-	if h.opts.OnResult != nil {
-		h.opts.OnResult(providerID, spec.UpstreamModel, res)
-	}
-}
-
-func isTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (h *Handler) currentConfig() *config.Config {

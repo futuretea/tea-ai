@@ -1,0 +1,260 @@
+package gateway
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/protocol"
+)
+
+func TestRouterRotateIDSuccessorAndSmoothWRRCreditPreservation(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ct := NewCooldownTracker(func() time.Time { return now })
+	router := NewRouter()
+
+	cands := []Candidate{
+		{ID: "p/m#k1", ProviderID: "p", KeyID: "k1", ModelID: "m", Weight: 2},
+		{ID: "p/m#k2", ProviderID: "p", KeyID: "k2", ModelID: "m", Weight: 1},
+		{ID: "p/m#k3", ProviderID: "p", KeyID: "k3", ModelID: "m", Weight: 1},
+	}
+
+	// ID-successor rotate: k1 -> k2; then cool k2 -> next must be k3 (no starvation).
+	o1 := router.Order("grp:r", "rotate", cands, ct, nil, "")
+	o2 := router.Order("grp:r", "rotate", cands, ct, nil, "")
+	if o1[0].KeyID != "k1" || o2[0].KeyID != "k2" {
+		t.Fatalf("rotate sequence = %s,%s, want k1,k2", o1[0].KeyID, o2[0].KeyID)
+	}
+	ct.RecordFailure("p", "k2", "m", ct.NextSeq(), ClassifyTransportError("temp"), config.RoutingConfig{}, false)
+	o3 := router.Order("grp:r", "rotate", cands, ct, nil, "")
+	o4 := router.Order("grp:r", "rotate", cands, ct, nil, "")
+	if o3[0].KeyID != "k3" || o4[0].KeyID != "k1" {
+		t.Fatalf("rotate under shrink = %s,%s, want k3,k1", o3[0].KeyID, o4[0].KeyID)
+	}
+
+	// Smooth WRR with weights 2:1:1 over 4 calls gives k1=2, k2=1, k3=1;
+	// temporarily cooling k1 preserves k1's credit when it returns.
+	ct.Reset("", "", "")
+	counts := map[string]int{}
+	for range 4 {
+		ord := router.Order("grp:w", "weight", cands, ct, nil, "")
+		counts[ord[0].KeyID]++
+	}
+	if counts["k1"] != 2 || counts["k2"] != 1 || counts["k3"] != 1 {
+		t.Fatalf("smooth WRR counts = %+v, want k1:2 k2:1 k3:1", counts)
+	}
+	// Cool k1 while k2/k3 run; then uncool k1 and verify k1 credit wasn't wiped.
+	ct.RecordFailure("p", "k1", "m", ct.NextSeq(), ClassifyTransportError("temp"), config.RoutingConfig{}, false)
+	_ = router.Order("grp:w", "weight", cands, ct, nil, "")
+	ct.Reset("p", "k1", "m")
+	ordAfter := router.Order("grp:w", "weight", cands, ct, nil, "")
+	if ordAfter[0].KeyID != "k1" {
+		t.Fatalf("expected k1 to lead after returning with preserved credit, got %s", ordAfter[0].KeyID)
+	}
+}
+
+func TestRouterPriorityUsageCheapestFastestAndAllCoolingFallback(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	ct := NewCooldownTracker(clock)
+	stats := NewRoutingStats(clock)
+	router := NewRouter()
+
+	// Priority tiering: priority 10 beats priority 0 regardless of order.
+	tiered := []Candidate{
+		{ID: "b/m#1", ProviderID: "b", KeyID: "1", ModelID: "m", Priority: 0, CostPerMTok: 1.0},
+		{ID: "a/m#1", ProviderID: "a", KeyID: "1", ModelID: "m", Priority: 10, CostPerMTok: 5.0},
+	}
+	gotTier := router.Order("grp:p", "cheapest", tiered, ct, stats, "")
+	if gotTier[0].ID != "a/m#1" || gotTier[1].ID != "b/m#1" {
+		t.Fatalf("priority tiering broken: %+v", gotTier)
+	}
+
+	// Usage strategy with 1-hour half-life decay.
+	flat := []Candidate{
+		{ID: "p1/m#1", ProviderID: "p1", KeyID: "1", ModelID: "m", CostPerMTok: 3.0},
+		{ID: "p2/m#1", ProviderID: "p2", KeyID: "1", ModelID: "m", CostPerMTok: 1.0},
+	}
+	stats.RecordObservation("p1/m#1", 10000, 100*time.Millisecond)
+	stats.RecordObservation("p2/m#1", 1000, 300*time.Millisecond)
+	if ord := router.Order("grp:u", "usage", flat, ct, stats, ""); ord[0].ID != "p2/m#1" {
+		t.Fatalf("usage strategy picked %s, want p2/m#1", ord[0].ID)
+	}
+	if ord := router.Order("grp:c", "cheapest", flat, ct, stats, ""); ord[0].ID != "p2/m#1" {
+		t.Fatalf("cheapest strategy picked %s, want p2/m#1", ord[0].ID)
+	}
+	// Fastest picks p1 (100ms < 300ms). After probe window expires, slow p2 gets probed once.
+	if ord := router.Order("grp:f", "fastest", flat, ct, stats, ""); ord[0].ID != "p1/m#1" {
+		t.Fatalf("fastest strategy picked %s, want p1/m#1", ord[0].ID)
+	}
+	now = now.Add(6 * time.Minute)
+	stats.RecordObservation("p1/m#1", 100, 100*time.Millisecond) // p1 fresh, p2 stale -> probe p2
+	if ord := router.Order("grp:f", "fastest", flat, ct, stats, ""); ord[0].ID != "p2/m#1" {
+		t.Fatalf("fastest strategy failed to probe stale candidate: got %s", ord[0].ID)
+	}
+
+	// All candidates cooling -> return single earliest-recovering candidate.
+	ct.RecordFailure("p1", "1", "m", ct.NextSeq(), FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindRateLimit, RetryAfter: 60 * time.Second,
+	}, config.RoutingConfig{}, false)
+	ct.RecordFailure("p2", "1", "m", ct.NextSeq(), FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindRateLimit, RetryAfter: 10 * time.Second,
+	}, config.RoutingConfig{}, false)
+	allCool := router.Order("grp:all", "order", flat, ct, stats, "")
+	if len(allCool) != 1 || allCool[0].ID != "p2/m#1" {
+		t.Fatalf("all-cooling fallback = %+v, want single earliest p2/m#1", allCool)
+	}
+}
+
+func TestRouterPriorityTieredRotateNoStarvation(t *testing.T) {
+	router := NewRouter()
+	cands := []Candidate{
+		{ID: "a/m#k1", ProviderID: "a", KeyID: "k1", ModelID: "m", Priority: 10},
+		{ID: "a/m#k2", ProviderID: "a", KeyID: "k2", ModelID: "m", Priority: 10},
+		{ID: "b/m#k1", ProviderID: "b", KeyID: "k1", ModelID: "m", Priority: 0},
+		{ID: "b/m#k2", ProviderID: "b", KeyID: "k2", ModelID: "m", Priority: 0},
+	}
+	var seq []string
+	for range 4 {
+		ord := router.Order("grp:tiered-rot", "rotate", cands, nil, nil, "")
+		seq = append(seq, ord[0].ID)
+	}
+	want := "a/m#k1,a/m#k2,a/m#k1,a/m#k2"
+	if got := fmt.Sprintf("%s,%s,%s,%s", seq[0], seq[1], seq[2], seq[3]); got != want {
+		t.Fatalf("tiered rotate starved primary tier: got %s, want %s", got, want)
+	}
+}
+
+func TestAffinityZeroUsageCallPreservesHotTokens(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store := NewAffinityStore("", func() time.Time { return now }, time.Second)
+	defer func() { _ = store.Close() }()
+
+	cfg := config.AffinityConfig{Mode: "auto", RebindOn: "quota", TTLSeconds: 300}
+	store.Record("group/x", "sess-1", "cand-a", cfg, protocol.Usage{CacheWriteTokens: 2048}, false, false)
+	// Subsequent zero-usage call (e.g. count_tokens) on same target must not wipe HotTokens.
+	store.Record("group/x", "sess-1", "cand-a", cfg, protocol.Usage{}, false, false)
+	if target, ok := store.Lookup("group/x", "sess-1", cfg, false); !ok || target != "cand-a" {
+		t.Fatalf("zero-usage call wiped hot affinity: (%q, %v)", target, ok)
+	}
+}
+
+func TestAffinityWithinTurnAndRebindOnQuota(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store := NewAffinityStore("", func() time.Time { return now }, time.Second)
+	defer func() { _ = store.Close() }()
+
+	// Dynamic timestamps and UUIDs inside system prompt must produce identical LCP fingerprint.
+	body1 := []byte(`{"system":"Today is 2026-12-01T12:00:01Z req=550e8400-e29b-41d4-a716-446655440000 epoch=1733054401","messages":[{"role":"user","content":"refactor router"}]}`)
+	body2 := []byte(`{"system":"Today is 2026-12-01T12:05:59Z req=11111111-2222-3333-4444-555555555555 epoch=1733054999","messages":[{"role":"user","content":"refactor router"},{"role":"assistant","content":"calling tool"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	s1, turn1 := ExtractSessionSignal(req, body1, protocol.ProtoAnthropicMessages)
+	s2, turn2 := ExtractSessionSignal(req, body2, protocol.ProtoAnthropicMessages)
+	if s1 == "" || s1 != s2 {
+		t.Fatalf("masked LCP fingerprints diverged: s1=%q s2=%q", s1, s2)
+	}
+	if turn1 || !turn2 {
+		t.Fatalf("withinTurn mismatch: turn1=%v turn2=%v", turn1, turn2)
+	}
+
+	cfg := config.AffinityConfig{Mode: "auto", RebindOn: "quota", TTLSeconds: 300}
+	// First turn creates hot cache (>=1024 tokens) on cand-a.
+	store.Record("group/coding", s1, "cand-a", cfg, protocol.Usage{CacheWriteTokens: 2048}, false, false)
+	if target, ok := store.Lookup("group/coding", s2, cfg, turn2); !ok || target != "cand-a" {
+		t.Fatalf("expected hot affinity hit cand-a, got (%q, %v)", target, ok)
+	}
+
+	// Transient 503 failover to cand-b MUST NOT rebind when rebind_on=quota.
+	store.Record("group/coding", s2, "cand-b", cfg, protocol.Usage{CacheWriteTokens: 2048}, true, false)
+	if target, ok := store.Lookup("group/coding", s2, cfg, turn2); !ok || target != "cand-a" {
+		t.Fatalf("transient 503 improperly rebound affinity to %q", target)
+	}
+
+	// Quota/429 failover to cand-b MUST rebind when rebind_on=quota.
+	store.Record("group/coding", s2, "cand-b", cfg, protocol.Usage{CacheWriteTokens: 2048}, true, true)
+	if target, ok := store.Lookup("group/coding", s2, cfg, turn2); !ok || target != "cand-b" {
+		t.Fatalf("quota failover failed to rebind affinity: got (%q, %v)", target, ok)
+	}
+}
+
+func TestAffinityDebounceBatchingLRUAndCorruptRecovery(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affinity.json")
+
+	// Corrupt affinity.json must degrade gracefully to empty store.
+	if err := os.WriteFile(path, []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store := NewAffinityStore(path, func() time.Time { return now }, 5*time.Second)
+	cfg := config.AffinityConfig{Mode: "session", TTLSeconds: 600}
+
+	// Insert >8192 entries to trigger LRU pruning to 4096 and verify no immediate write.
+	for i := range affinityMaxEntries + 100 {
+		now = now.Add(time.Millisecond)
+		store.Record("group/x", fmt.Sprintf("sess-%05d", i), "cand-a", cfg, protocol.Usage{CacheReadTokens: 2048}, false, false)
+	}
+	store.mu.Lock()
+	count := len(store.entries)
+	store.mu.Unlock()
+	if count > affinityPruneTarget+100 {
+		t.Fatalf("LRU failed to prune entries: count=%d", count)
+	}
+
+	// Close flushes pending dirty entries atomically with mode 0600 and exits cleanly.
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("affinity.json missing after Close flush: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("affinity.json perm = %o, want 0600", perm)
+		}
+	}
+
+	// Reload from disk and verify newest session survived.
+	reloaded := NewAffinityStore(path, func() time.Time { return now }, 5*time.Second)
+	defer func() { _ = reloaded.Close() }()
+	latestID := fmt.Sprintf("sess-%05d", affinityMaxEntries+99)
+	if target, ok := reloaded.Lookup("group/x", latestID, cfg, false); !ok || target != "cand-a" {
+		t.Fatalf("reloaded affinity missing latest session: (%q, %v)", target, ok)
+	}
+	_ = reloaded.Close()
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func FuzzSessionFingerprint(f *testing.F) {
+	f.Add(`{"system":"hi 2026-12-01T12:00:00Z","messages":[{"role":"user","content":"hello"}]}`)
+	f.Add(`{"instructions":"test","input":[{"role":"user","content":[{"text":"world"}]}]}`)
+	f.Add(`{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"u"}]}]}`)
+	f.Add(`not-json`)
+	f.Fuzz(func(t *testing.T, body string) {
+		for _, proto := range []protocol.Protocol{
+			protocol.ProtoOpenAIChat,
+			protocol.ProtoOpenAIResponses,
+			protocol.ProtoAnthropicMessages,
+			protocol.ProtoGemini,
+		} {
+			fp1 := SessionFingerprint([]byte(body), proto)
+			fp2 := SessionFingerprint([]byte(body), proto)
+			if fp1 != fp2 {
+				t.Fatalf("non-deterministic SessionFingerprint for proto=%s: %q != %q", proto, fp1, fp2)
+			}
+		}
+	})
+}

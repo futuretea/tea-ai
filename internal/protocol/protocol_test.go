@@ -290,6 +290,13 @@ func TestPatchRelayJSONPreservesNullableNonCounterFields(t *testing.T) {
 			t.Fatalf("nullable field %s was corrupted to %#v", keepNull, u[keepNull])
 		}
 	}
+
+	// Trailing tokens after first JSON object must leave payload untouched.
+	trailing := `{"usage":{"output_tokens":null}} {"extra":1}`
+	out2, changed2 := PatchRelayJSON(ProtoOpenAIChat, []byte(trailing))
+	if changed2 || string(out2) != trailing {
+		t.Fatalf("PatchRelayJSON mutated trailing-token payload: changed=%v out=%q", changed2, string(out2))
+	}
 }
 
 func TestParseGeminiCallRejectsTraversalAndInjection(t *testing.T) {

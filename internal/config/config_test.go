@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -191,6 +192,162 @@ func TestConfigRejectsCredentialHeadersAndEndpointQueryKey(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
 		t.Fatalf("Validate accepted ?key= in endpoint URL: err=%v", err)
+	}
+}
+
+func TestConfigMultiKeyRejectsPlaintextAndProxyCredentials(t *testing.T) {
+	// Plaintext api_key inside keys[] must fail with ExitSecurity.
+	cfg := config.DefaultConfig()
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Endpoints: config.EndpointsConfig{Chat: "https://api.openai.com/v1"},
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "sk-plain" + "text-key-slot-999"},
+		},
+	}
+	if err := cfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("expected ExitSecurity for plaintext keys[].api_key, got %v", err)
+	}
+
+	// Proxy URL with embedded userinfo must fail with ExitSecurity (both provider & key level).
+	cfg.Providers["openai"] = config.ProviderConfig{
+		APIKey:    "${OPENAI_API_KEY}",
+		ProxyURL:  "http://user:" + "pass@proxy.example.com:8080",
+		Endpoints: config.EndpointsConfig{Chat: "https://api.openai.com/v1"},
+	}
+	if err := cfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("expected ExitSecurity for provider proxy_url credentials, got %v", err)
+	}
+
+	badKeyProxy := "socks5://alice:" + "pw@127.0.0.1:1080"
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Endpoints: config.EndpointsConfig{Chat: "https://api.openai.com/v1"},
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "${OPENAI_API_KEY}", ProxyURL: &badKeyProxy},
+		},
+	}
+	if err := cfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("expected ExitSecurity for key proxy_url credentials, got %v", err)
+	}
+
+	// Malformed credential-bearing proxy_url must reject with ExitSecurity AND never echo password.
+	cfg.Providers["openai"] = config.ProviderConfig{
+		APIKey:    "${OPENAI_API_KEY}",
+		ProxyURL:  "http://alice:supersecret" + "pass99@bad:port",
+		Endpoints: config.EndpointsConfig{Chat: "https://api.openai.com/v1"},
+	}
+	if err := cfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("expected ExitSecurity for malformed proxy_url credentials, got %v", err)
+	} else if strings.Contains(err.Error(), "supersecret"+"pass99") {
+		t.Fatalf("error echoed plaintext proxy password: %s", err.Error())
+	}
+
+	// Valid multi-key tri-state inheritance + direct proxy + groups + request_scoped_errors.
+	prioZero := 0
+	directProxy := "direct"
+	disableFalse := false
+	enabledFalse := false
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Priority:       10,
+		ProxyURL:       "http://127.0.0.1:7890",
+		DisableCooling: true,
+		Endpoints:      config.EndpointsConfig{Chat: "https://api.openai.com/v1"},
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "${OPENAI_KEY_1}", Weight: 2},
+			{ID: "k2", APIKey: "${OPENAI_KEY_2}", Priority: &prioZero, ProxyURL: &directProxy, DisableCooling: &disableFalse},
+			{ID: "k3", APIKey: "${OPENAI_KEY_3}", Enabled: &enabledFalse},
+		},
+	}
+	cfg.Groups["daily"] = config.RouteGroupConfig{
+		Name:     "Daily Pool",
+		Strategy: "weight",
+		Members:  []string{"openai/gpt-5#k1", "openai/gpt-5#k2"},
+		Affinity: config.AffinityConfig{Mode: "auto", RebindOn: "quota", TTLSeconds: 300},
+	}
+	cfg.Routing = config.RoutingConfig{
+		CooldownBaseSeconds:      10,
+		TransientCooldownSeconds: 5,
+		RequestScopedErrors: []config.ErrorActionRule{
+			{Status: 400, BodyContains: "context_length_exceeded", Action: "stop"},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid multi-key + group config rejected: %v", err)
+	}
+	eff := cfg.Providers["openai"].EffectiveKeys()
+	if len(eff) != 2 {
+		t.Fatalf("EffectiveKeys len = %d, want 2 (k3 disabled)", len(eff))
+	}
+	if eff[0].ID != "k1" || eff[0].Priority != 10 || eff[0].ProxyURL != "http://127.0.0.1:7890" || !eff[0].DisableCooling || eff[0].Weight != 2 {
+		t.Fatalf("k1 inheritance broken: %+v", eff[0])
+	}
+	if eff[1].ID != "k2" || eff[1].Priority != 0 || eff[1].ProxyURL != "direct" || eff[1].DisableCooling || eff[1].Weight != 1 {
+		t.Fatalf("k2 tri-state override broken: %+v", eff[1])
+	}
+
+	// Reject unknown key selector in group member and nested groups.
+	cfg.Groups["bad"] = config.RouteGroupConfig{Members: []string{"openai/gpt-5#missing"}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("Validate accepted unknown #key selector in group member")
+	}
+	cfg.Groups["bad"] = config.RouteGroupConfig{Members: []string{"group/daily"}}
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("Validate accepted nested group member")
+	}
+}
+
+func TestSavePreserveCommentsAtomicAnd0600(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	initial := `# top-level user comment
+version: 1
+server:
+  # keep listen comment
+  listen: 127.0.0.1:3435 # inline listen note
+providers:
+  openai:
+    # primary openai provider
+    preset: openai
+    api_key: ${OPENAI_API_KEY}
+`
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile failed: %v", err)
+	}
+	cfg.Groups["coding"] = config.RouteGroupConfig{
+		Strategy: "rotate",
+		Members:  []string{"openai/gpt-5"},
+	}
+	if err := config.SaveFile(path, cfg); err != nil {
+		t.Fatalf("SaveFile failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, wantComment := range []string{"# top-level user comment", "# keep listen comment", "# inline listen note", "# primary openai provider"} {
+		if !strings.Contains(text, wantComment) {
+			t.Fatalf("SaveFile dropped comment %q:\n%s", wantComment, text)
+		}
+	}
+	reloaded, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatalf("reloaded config invalid: %v\n%s", err, text)
+	}
+	if reloaded.Groups["coding"].Strategy != "rotate" {
+		t.Fatalf("reloaded group missing: %+v", reloaded.Groups)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("config.yaml perm = %o, want 0600", perm)
+		}
 	}
 }
 

@@ -123,3 +123,65 @@ func TestCatalogFetchFailurePreservesLastGoodCache(t *testing.T) {
 		t.Fatalf("fallback after 500 = %d models, want preserved 2", len(second))
 	}
 }
+
+func TestListModelsEmitsRouteGroupsAndAuthOverridesHeaders(t *testing.T) {
+	var seenP1Auth, seenP1Custom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/p1/v1/models" {
+			seenP1Auth = r.Header.Get("Authorization")
+			seenP1Custom = r.Header.Get("X-Custom")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5"}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"p1": {
+			APIKey: "${K1}",
+			Endpoints: config.EndpointsConfig{
+				Chat:      srv.URL + "/p1/v1",
+				Responses: srv.URL + "/p1/v1",
+			},
+			Headers: map[string]string{"X-Custom": "yes"},
+		},
+		"p2": {
+			APIKey: "${K2}",
+			Endpoints: config.EndpointsConfig{
+				Chat: srv.URL + "/p2/v1",
+			},
+		},
+	}
+	cfg.Groups["daily"] = config.RouteGroupConfig{
+		Name:     "Daily",
+		Strategy: "rotate",
+		Members:  []string{"p1/gpt-5", "p2/gpt-5"},
+	}
+
+	svc := catalog.NewService(t.TempDir(), srv.Client())
+	models := svc.ListModels(context.Background(), cfg, func(string, config.ProviderConfig) (string, error) {
+		return "resolved-token", nil
+	}, true)
+
+	if seenP1Auth != "Bearer resolved-token" || seenP1Custom != "yes" {
+		t.Fatalf("headers mismatch: auth=%q custom=%q", seenP1Auth, seenP1Custom)
+	}
+
+	var found *catalog.ModelEntry
+	for i := range models {
+		if models[i].ID == "group/daily" {
+			found = &models[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected group/daily in ListModels, got %+v", models)
+	}
+	if found.OwnedBy != "group" || found.DisplayName != "Daily" {
+		t.Fatalf("unexpected group entry metadata: %+v", found)
+	}
+	if !slices.Equal(found.NativeEndpoints, []string{"/v1/chat/completions"}) {
+		t.Fatalf("group native_endpoints = %v, want [/v1/chat/completions]", found.NativeEndpoints)
+	}
+}

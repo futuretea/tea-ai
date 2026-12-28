@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
+	"github.com/futuretea/tea-ai/internal/redact"
 )
 
 const (
@@ -32,6 +34,9 @@ type StartOptions struct {
 	Version         string
 	AuthToken       string
 	BuildHandler    func(token string) http.Handler
+	OnReload        func(ctx context.Context) (bool, error)
+	OnCooldownReset func(provider, keyID, model string) int
+	OnShutdown      func() error
 	ShutdownTimeout time.Duration
 }
 
@@ -45,6 +50,9 @@ type Server struct {
 	listener        net.Listener
 	httpSrv         *http.Server
 	shutdownTimeout time.Duration
+	onReload        func(ctx context.Context) (bool, error)
+	onCooldownReset func(provider, keyID, model string) int
+	onShutdown      func() error
 
 	rootCancel context.CancelFunc
 	serveDone  chan struct{}
@@ -60,7 +68,7 @@ func Start(ctx context.Context, opts StartOptions) (*Server, error) {
 		return nil, foundation.NewError(
 			foundation.ExitSecurity,
 			foundation.CategorySecurity,
-			fmt.Sprintf("refusing non-loopback listen address %q in Slice 1", opts.ListenAddr),
+			fmt.Sprintf("refusing non-loopback listen address %q in loopback-only mode", opts.ListenAddr),
 		)
 	}
 	if err := paths.EnsurePrivateDir(opts.HomeDir); err != nil {
@@ -121,6 +129,9 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		lock:            lock,
 		listener:        ln,
 		shutdownTimeout: timeout,
+		onReload:        opts.OnReload,
+		onCooldownReset: opts.OnCooldownReset,
+		onShutdown:      opts.OnShutdown,
 		rootCancel:      cancel,
 		serveDone:       make(chan struct{}),
 		stopped:         make(chan struct{}),
@@ -170,6 +181,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		s.rootCancel()
 		<-s.serveDone
+		if s.onShutdown != nil {
+			_ = s.onShutdown()
+		}
 		removeMeta(s.homeDir)
 		_ = s.lock.Unlock()
 		s.stopErr = err
@@ -181,6 +195,8 @@ func (s *Server) buildRootHandler(gw http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_internal/health", s.handleHealth)
 	mux.HandleFunc("POST /_internal/shutdown", s.handleShutdown)
+	mux.HandleFunc("POST /_internal/reload", s.handleReload)
+	mux.HandleFunc("POST /_internal/cooldown/reset", s.handleCooldownReset)
 	if gw != nil {
 		mux.Handle("/", gw)
 	}
@@ -210,6 +226,50 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		_ = s.Shutdown(context.Background())
 	}()
+}
+
+func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeBearer(r) {
+		writeStatusJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if s.onReload == nil {
+		writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": false})
+		return
+	}
+	changed, err := s.onReload(r.Context())
+	if err != nil {
+		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": redact.Text(err.Error())})
+		return
+	}
+	writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": changed})
+}
+
+func (s *Server) handleCooldownReset(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeBearer(r) {
+		writeStatusJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	var payload struct {
+		Provider string `json:"provider"`
+		KeyID    string `json:"key_id"`
+		Model    string `json:"model"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+			return
+		}
+	}
+	cleared := 0
+	if s.onCooldownReset != nil {
+		cleared = s.onCooldownReset(
+			strings.TrimSpace(payload.Provider),
+			strings.TrimSpace(payload.KeyID),
+			strings.TrimSpace(payload.Model),
+		)
+	}
+	writeStatusJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 func (s *Server) authorizeBearer(r *http.Request) bool {

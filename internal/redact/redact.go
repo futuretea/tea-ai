@@ -13,8 +13,9 @@ var (
 	pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 
 	headerAuthRe = regexp.MustCompile(`(?i)\b(authorization\s*:\s*bearer\s+|bearer\s+)([^\s"',;]+)`)
-	headerKeyRe  = regexp.MustCompile(`(?i)\b(x-api-key|x-goog-api-key|api-key)(\s*[:=]\s*)([^\s"',;]+)`)
-	queryKeyRe   = regexp.MustCompile(`(?i)([?&]key=)([^&\s"'#]+)`)
+	headerKeyRe   = regexp.MustCompile(`(?i)\b(x-api-key|x-goog-api-key|api-key)(\s*[:=]\s*)([^\s"',;]+)`)
+	queryKeyRe    = regexp.MustCompile(`(?i)([?&]key=)([^&\s"'#]+)`)
+	urlUserinfoRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+:[^@/\s]+)@`)
 
 	jsonSecretRe = regexp.MustCompile(`(?i)("(?:api[_-]?key|token|secret|password|passphrase|access[_-]?token|refresh[_-]?token)"\s*:\s*")([^"]+)(")`)
 	vendorKeyRe  = regexp.MustCompile(`\b(?:sk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})|AIza[0-9A-Za-z_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
@@ -37,6 +38,7 @@ func Text(s string, extraSecrets ...string) string {
 	out = headerAuthRe.ReplaceAllString(out, "${1}"+placeholder)
 	out = headerKeyRe.ReplaceAllString(out, "${1}${2}"+placeholder)
 	out = queryKeyRe.ReplaceAllString(out, "${1}"+placeholder)
+	out = urlUserinfoRe.ReplaceAllString(out, "${1}"+placeholder+"@")
 	out = jsonSecretRe.ReplaceAllString(out, "${1}"+placeholder+"${3}")
 	out = vendorKeyRe.ReplaceAllString(out, placeholder)
 	return out

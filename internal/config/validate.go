@@ -13,6 +13,7 @@ import (
 
 var (
 	providerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+	keySlotIDRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	envRefRe     = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
 	vaultRefRe   = regexp.MustCompile(`^vault:([a-z0-9][a-z0-9._/-]{0,127})$`)
 )
@@ -57,7 +58,7 @@ func IsLoopbackEndpoint(rawURL string) bool {
 	return addr.IsLoopback()
 }
 
-// Validate checks schema version, server listen syntax, and all providers.
+// Validate checks schema version, server listen syntax, routing rules, providers, and groups.
 func (c *Config) Validate() error {
 	if c.Version != CurrentVersion {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("unsupported config version %d (expected %d)", c.Version, CurrentVersion))
@@ -67,8 +68,16 @@ func (c *Config) Validate() error {
 			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.listen %q: %v", listen, err))
 		}
 	}
+	if err := validateRoutingConfig(c.Routing); err != nil {
+		return err
+	}
 	for id, p := range c.Providers {
 		if err := validateProvider(id, p); err != nil {
+			return err
+		}
+	}
+	for id, g := range c.Groups {
+		if err := validateRouteGroup(id, g, c.Providers); err != nil {
 			return err
 		}
 	}
@@ -79,20 +88,75 @@ func validateProvider(id string, p ProviderConfig) error {
 	if !providerIDRe.MatchString(id) {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid provider id %q", id))
 	}
-	ref, err := ParseKeyRef(p.APIKey)
+	hasNoneKey, err := validateProviderKeys(id, p)
 	if err != nil {
+		return err
+	}
+	if err := validateProxyURL(id, p.ProxyURL); err != nil {
 		return err
 	}
 	if err := validateAuthHeaderMode(id, p.AuthHeader); err != nil {
 		return err
 	}
-	if err := validateProviderEndpoints(id, p, ref.Kind); err != nil {
+	if err := validateProviderEndpoints(id, p, hasNoneKey); err != nil {
 		return err
 	}
 	if err := validateHeaders(id, p.Headers); err != nil {
 		return err
 	}
 	return validateModelOverrides(id, p.Models)
+}
+
+func validateProviderKeys(id string, p ProviderConfig) (bool, error) {
+	if p.APIKey == "" && len(p.Keys) == 0 {
+		_, err := ParseKeyRef("")
+		return false, err
+	}
+	hasNone := false
+	seen := map[string]struct{}{}
+	if p.APIKey != "" {
+		ref, err := ParseKeyRef(p.APIKey)
+		if err != nil {
+			return false, err
+		}
+		if ref.Kind == KeyRefNone {
+			hasNone = true
+		}
+		seen["default"] = struct{}{}
+	}
+	for _, k := range p.Keys {
+		isNone, err := validateKeySlot(id, k, seen)
+		if err != nil {
+			return false, err
+		}
+		if isNone {
+			hasNone = true
+		}
+	}
+	return hasNone, nil
+}
+
+func validateKeySlot(providerID string, k KeyAccountConfig, seen map[string]struct{}) (bool, error) {
+	if !keySlotIDRe.MatchString(k.ID) {
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid key id %q", providerID, k.ID))
+	}
+	if _, dup := seen[k.ID]; dup {
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has duplicate key id %q", providerID, k.ID))
+	}
+	seen[k.ID] = struct{}{}
+	ref, err := ParseKeyRef(k.APIKey)
+	if err != nil {
+		return false, err
+	}
+	if k.Weight < 0 {
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q weight must be non-negative", providerID, k.ID))
+	}
+	if k.ProxyURL != nil {
+		if err := validateProxyURL(providerID+"/"+k.ID, *k.ProxyURL); err != nil {
+			return false, err
+		}
+	}
+	return ref.Kind == KeyRefNone, nil
 }
 
 func validateAuthHeaderMode(id, mode string) error {
@@ -104,7 +168,7 @@ func validateAuthHeaderMode(id, mode string) error {
 	}
 }
 
-func validateProviderEndpoints(id string, p ProviderConfig, keyKind KeyRefKind) error {
+func validateProviderEndpoints(id string, p ProviderConfig, hasNoneKey bool) error {
 	urls := []string{p.Endpoints.Chat, p.Endpoints.Responses, p.Endpoints.Anthropic, p.Endpoints.Gemini}
 	for _, raw := range urls {
 		trimmed := strings.TrimSpace(raw)
@@ -114,7 +178,7 @@ func validateProviderEndpoints(id string, p ProviderConfig, keyKind KeyRefKind) 
 		if err := validateEndpointURL(id, trimmed); err != nil {
 			return err
 		}
-		if keyKind == KeyRefNone && !IsLoopbackEndpoint(trimmed) && !p.AllowUnauthenticatedRemote {
+		if hasNoneKey && !IsLoopbackEndpoint(trimmed) && !p.AllowUnauthenticatedRemote {
 			return foundation.NewError(
 				foundation.ExitSecurity,
 				foundation.CategorySecurity,
@@ -126,9 +190,12 @@ func validateProviderEndpoints(id string, p ProviderConfig, keyKind KeyRefKind) 
 }
 
 func validateEndpointURL(id, raw string) error {
+	if strings.Contains(raw, "@") {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
+	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid endpoint URL %q", id, raw))
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid endpoint URL", id))
 	}
 	if u.User != nil {
 		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))

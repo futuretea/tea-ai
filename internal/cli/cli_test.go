@@ -293,8 +293,85 @@ func TestE2EBinaryDaemonStartProxyAndStop(t *testing.T) {
 		t.Fatalf("daemon restart unexpected output: %s (old pid=%d)", restartOut, st1.PID)
 	}
 
+	// S7: provider key add -> group add -> daemon reload -> call group/<id> -> cooldown reset.
+	runBin("sk-backup-live-222222\n", "provider", "key", "add", "deepseek", "k2", "--api-key-stdin", "--weight", "2", "--json")
+	runBin("", "group", "add", "coding", "--strategy", "rotate", "--member", "deepseek/deepseek-chat#default", "--member", "deepseek/deepseek-chat#k2", "--json")
+	reloadOut, _ := runBin("", "daemon", "reload", "--json")
+	if !strings.Contains(reloadOut, `"reloaded": true`) {
+		t.Fatalf("daemon reload unexpected output: %s", reloadOut)
+	}
+	meta2, err := daemon.ReadMeta(home)
+	if err != nil {
+		t.Fatalf("ReadMeta after restart failed: %v", err)
+	}
+	// First call uses default key (200), second call tries k2 (upstream returns 401 -> fails over to default!).
+	for range 2 {
+		gReq, _ := http.NewRequest(http.MethodPost, "http://"+meta2.Addr+"/v1/chat/completions", strings.NewReader(`{"model":"group/coding","messages":[]}`))
+		gReq.Header.Set("Authorization", "Bearer "+meta2.Token)
+		gResp, err := http.DefaultClient.Do(gReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = gResp.Body.Close()
+		if gResp.StatusCode != http.StatusOK {
+			t.Fatalf("group/coding call status = %d, want 200", gResp.StatusCode)
+		}
+	}
+	resetOut, _ := runBin("", "cooldown", "reset", "--json")
+	if !strings.Contains(resetOut, `"cleared":`) {
+		t.Fatalf("cooldown reset unexpected output: %s", resetOut)
+	}
+
 	stopOut, _ := runBin("", "daemon", "stop", "--json")
 	if !strings.Contains(stopOut, `"stopped": true`) {
 		t.Fatalf("daemon stop unexpected output: %s", stopOut)
+	}
+}
+
+func TestCLIDaemonStartWrongPassphraseFailsImmediatelyWithExitSecurity(t *testing.T) {
+	home := t.TempDir()
+	goodPass := filepath.Join(t.TempDir(), "good.pass")
+	badPass := filepath.Join(t.TempDir(), "bad.pass")
+	if err := os.WriteFile(goodPass, []byte("right-secret-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badPass, []byte("wrong-secret-pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envFor := func(pf string) func(string) string {
+		return func(k string) string {
+			switch k {
+			case "TEA_AI_HOME":
+				return home
+			case "TEA_AI_CREDENTIAL_STORE":
+				return "encrypted-file"
+			case "TEA_AI_VAULT_PASSPHRASE_FILE":
+				return pf
+			default:
+				return ""
+			}
+		}
+	}
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{"provider", "add", "deepseek", "--api-key-stdin", "--json"}, cli.IO{
+		Stdin:  strings.NewReader("sk-test-key-999999\n"),
+		Stdout: &out,
+		Stderr: &errBuf,
+		Getenv: envFor(goodPass),
+	})
+	if code != foundation.ExitOK {
+		t.Fatalf("provider add failed: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// S6: daemon start with wrong passphrase must fail closed immediately with ExitSecurity (4).
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"daemon", "start", "--json"}, cli.IO{
+		Stdout: &out,
+		Stderr: &errBuf,
+		Getenv: envFor(badPass),
+	})
+	if code != foundation.ExitSecurity || out.Len() != 0 {
+		t.Fatalf("daemon start wrong passphrase: code=%d stdout=%q stderr=%q, want ExitSecurity (4)", code, out.String(), errBuf.String())
 	}
 }

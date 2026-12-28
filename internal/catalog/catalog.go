@@ -111,9 +111,9 @@ func (s *Service) ProbeProvider(ctx context.Context, id string, raw config.Provi
 	return len(fetched), false, nil
 }
 
-// ListModels aggregates decorated models across all enabled providers.
+// ListModels aggregates decorated models across all enabled providers and route groups.
 func (s *Service) ListModels(ctx context.Context, cfg *config.Config, resolveKey KeyResolver, forceRefresh bool) []ModelEntry {
-	if cfg == nil || len(cfg.Providers) == 0 {
+	if cfg == nil {
 		return []ModelEntry{}
 	}
 	ids := make([]string, 0, len(cfg.Providers))
@@ -123,13 +123,18 @@ func (s *Service) ListModels(ctx context.Context, cfg *config.Config, resolveKey
 	sort.Strings(ids)
 
 	var all []ModelEntry
+	byID := make(map[string]ModelEntry)
 	for _, id := range ids {
 		p := ApplyPresetDefaults(cfg.Providers[id])
 		if !p.IsEnabled() {
 			continue
 		}
-		all = append(all, s.providerModels(ctx, id, p, resolveKey, forceRefresh)...)
+		for _, m := range s.providerModels(ctx, id, p, resolveKey, forceRefresh) {
+			all = append(all, m)
+			byID[strings.ToLower(m.ID)] = m
+		}
 	}
+	all = append(all, buildGroupModelEntries(cfg, byID)...)
 	return all
 }
 
