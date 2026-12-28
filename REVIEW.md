@@ -13,6 +13,8 @@
 3. **热重载原子快照的完整性与空文件防御**：`ConfigWatcher` 必须只读一次原始字节同时用于 SHA-256 去重与 `config.DecodeBytes` 校验；强制重载遇到 0 字节文件必须报错而非回退为 `DefaultConfig()`；含 `vault:` 引用时必须校验所有已启用 Key 的密文均真实可读后才 `Snapshot.Store`。
 4. **URL 校验错误回显凭据与管理端点吞错**：校验 `proxy_url` / `endpoints.*` 时必须在任何字符串插值前先拦截 `@` / `u.User != nil` 防止畸形 URL 将明文密码回显到错误消息；管理端 JSON 请求体解析仅忽略 `io.EOF`，任何畸形 JSON 必须返回 `400` 禁止静默落入全量通配操作。
 5. **非健康响应误刷冷却与健康态误推 `recoveredSeq`**：`ExecutionSeq` 的 `recoveredSeq` 仅在退出冷却态时推进，避免健康请求间的快慢竞态压掉真实失败；终选候选的 3xx/HTTP 200 流内错误不得触发 `RecordSuccess` 或写入亲和表。
+6. **共享配置快照的 Payload 并发深拷贝**：`ApplyPayloadRules` 注入来自共享 `*config.Config` 快照的 `default`/`override` 值前必须递归深拷贝 `map[string]any`/`[]any` 并排序键序，严禁把快照内嵌套 map 直接写入请求对象后被后续 `override`/`filter` 原地篡改引发并发 map crash。
+7. **跨协议流式错误与发行方签名隔离**：全部 4 个流式解码器（含 OpenAI Chat 与 Gemini）必须在 `EventStart` 前检查 `error` 字段并产出 `EventError`，全部 4 个编码器收到 `EventError` 后置 `done=true` 禁止 `handleEOF` 追加虚假成功尾帧；Anthropic 出站请求必须省略无合法 Anthropic 签名的跨协议 `thinking` 块，Gemini 仅在 `thought: true`（或纯签名无文本）时判为思考块以免吞掉带 `thoughtSignature` 的正文。
 
 ## 本仓库强制审查 Pass
 

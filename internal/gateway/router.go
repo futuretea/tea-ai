@@ -8,21 +8,23 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/protocol"
 )
 
 // Candidate represents a single concrete (provider, model, key) routing target.
 type Candidate struct {
-	ID             string
-	ProviderID     string
-	KeyID          string
-	ModelID        string
-	APIKeyRef      string
-	Weight         int
-	Priority       int
-	ProxyURL       string
-	DisableCooling bool
-	CostPerMTok    float64
-	Provider       config.ProviderConfig
+	ID               string
+	ProviderID       string
+	KeyID            string
+	ModelID          string
+	APIKeyRef        string
+	Weight           int
+	Priority         int
+	ProxyURL         string
+	DisableCooling   bool
+	CostPerMTok      float64
+	UpstreamProtocol protocol.Protocol
+	Provider         config.ProviderConfig
 }
 
 // Router orders candidate lists according to priority buckets, strategy,

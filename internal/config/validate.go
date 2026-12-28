@@ -104,6 +104,9 @@ func validateProvider(id string, p ProviderConfig) error {
 	if err := validateHeaders(id, p.Headers); err != nil {
 		return err
 	}
+	if err := validatePayloadRules(id, p.Payload); err != nil {
+		return err
+	}
 	return validateModelOverrides(id, p.Models)
 }
 

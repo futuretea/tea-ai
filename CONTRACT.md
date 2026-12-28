@@ -2,7 +2,7 @@
 
 本文件定义 `github.com/futuretea/tea-ai` 的规范性模块边界、唯一原语闸口与跨切面不变量。任何变更若修改模块分层边界、持久化格式或安全原语，**MUST** 在同一次改动内同步更新本文件。
 
-> **当前状态**：Slice 1–2 已落地（`foundation`、`storage`、`protocol`、`gateway`、`interface` 五层及 `cmd/tea-ai` 薄入口均已就位，涵盖多 Key 池化、7 策略路由组、Prompt Cache Session Affinity、`HoldWriter` 流前暂扣透明 Failover、`ExecutionSeq` 双层冷却与 `config.yaml` 原子热重载，并由 [tea-guard.yaml](./tea-guard.yaml) 与 `.tea-guard/tests/` 静态门禁强制校验）。后续切片（Slice 3–6）改动边界或新增原语时须同次更新本文件。
+> **当前状态**：Slice 1–3 已落地（`foundation`、`storage`、`protocol` 含 `protocol/ir` 四协议中心 Star-IR 互转、`gateway`、`interface` 五层及 `cmd/tea-ai` 薄入口均已就位，涵盖多 Key 池化、7 策略路由组、Prompt Cache Session Affinity、`HoldWriter` 透明 Failover、`ExecutionSeq` 双层冷却、`config.yaml` 热重载、四协议 Star-IR 互转、Thinking 后缀管线与轻量 `payload` 终态规则，并由 [tea-guard.yaml](./tea-guard.yaml) 与 `.tea-guard/tests/` 静态门禁强制校验）。后续切片（Slice 4–6）改动边界或新增原语时须同次更新本文件。
 
 ## 模块边界与依赖方向
 
@@ -13,7 +13,7 @@ flowchart TD
     CMD["cmd/tea-ai<br/>薄 CLI 入口（无业务逻辑）"]
     IFACE["interface 层<br/>internal/cli · internal/daemon<br/>命令分发 · 本地单实例守护进程"]
     GW["gateway 层<br/>internal/gateway<br/>恒定时间鉴权 · Provider/模型解析 · /v1/models 聚合"]
-    PROTO["protocol 层<br/>internal/protocol<br/>四协议原生直通 · 字节级 model 改写 · UsageSniffer"]
+    PROTO["protocol 层<br/>internal/protocol · internal/protocol/ir<br/>四协议原生直通 · 中心 Star-IR 互转 · HoldWriter · UsageSniffer"]
     STORE["storage 层<br/>internal/config · internal/vault · internal/catalog<br/>YAML 配置 · 加密密钥库 · 模型目录与定价"]
     FOUND["foundation 层<br/>internal/foundation · internal/paths · internal/redact<br/>错误与退出码 · 私有目录/ACL · 全局 Secret 脱敏"]
 
@@ -28,7 +28,7 @@ flowchart TD
 
 - **`foundation` 层**（已落地：`internal/foundation`, `internal/paths`, `internal/redact`）：叶子包，**禁止**导入任何其他 `internal/**` 包。
 - **`storage` 层**（已落地：`internal/config`, `internal/vault`, `internal/catalog`）：仅允许导入 `foundation` 层与同层声明的无环包（如 `catalog` 读 `config` DTO），禁止导入 `protocol`、`gateway`、`interface` 或 `cmd`。
-- **`protocol` 层**（已落地：`internal/protocol`）：仅允许导入 `foundation` 层（及后续需要时的 `storage` 层）；负责 HTTP 协议原生直通、字节级改写、入站凭据剥离与流式旁路嗅探，不持有守护进程生命周期或 CLI 状态。
+- **`protocol` 层**（已落地：`internal/protocol`, `internal/protocol/ir`）：仅允许导入 `foundation` 层（及后续需要时的 `storage` 层），其中 `internal/protocol/ir` 为纯标准库叶子子包（零内部及第三方导入）；负责 HTTP 协议原生直通、中心 Star-IR 四协议互转、字节级改写、入站凭据剥离与流式旁路嗅探，不持有守护进程生命周期或 CLI 状态。
 - **`gateway` 层**（已落地：`internal/gateway`）：仅允许导入 `protocol`、`storage` 与 `foundation` 层；负责恒定时间入站鉴权、多级模型解析、无串 Key 路由与 `/v1/models` 聚合，禁止导入 `interface` 或 `cmd`。
 - **`interface` 层**（已落地：`internal/cli`, `internal/daemon`）：允许导入 `gateway`、`protocol`、`storage`、`foundation`，**禁止**导入 `cmd/**`；HTTP 处理器不得绕过 `storage`/`gateway` 抽象直接操作底层存储或密钥文件。
 - **`cmd/tea-ai`**：仅做参数解析与顶层装配，不承载核心业务逻辑。
@@ -44,7 +44,8 @@ flowchart TD
 | `secret-redaction` | `internal/redact/redact.go` (`Text`, `Registry`, `SecretString`) | 脱敏 PEM 私钥、`Authorization`/`x-api-key`/`x-goog-api-key`、`?key=`、JSON 密钥字段、常见厂商 token 前缀及注册字面量（`>= 6` 字节）；`SecretString` 屏蔽 `fmt` 格式化输出。 | 将原始密钥直接写入 stderr、日志或错误文本而不经 `redact.Text` / `Registry`。 |
 | `config-store` | `internal/config/config.go` (`LoadFile`, `SaveFile`, `ResolveKeyRef`, `ResolveProviderKey`), `internal/config/validate.go` (`ParseKeyRef`), `internal/config/validate_routing.go`, `internal/config/yaml_preserve.go` | `KnownFields(true)` 严格校验 `config.yaml`（含 `keys[]` 三态覆盖、`proxy_url` 禁内嵌凭据、`groups`、`routing`）；`KeyRef` 白名单禁止任意明文密钥入盘；非 loopback `none` 需显式 `allow_unauthenticated_remote: true`；`SaveFile` 在排他锁下保注释原子写入 `0600` 并经 round-trip 校验。 | 绕过 `LoadFile`/`SaveFile` 直接持久化配置、写入明文 API Key 或带凭据的 `proxy_url`。 |
 | `vault-access` | `internal/vault/vault.go` (`Open`, `ResolveMode`, `ResolvePassphrase`), `internal/vault/crypto.go`, `internal/vault/keychain_*.go` | 默认 OS Keychain 存单 256-bit 主密钥 + `0600` XChaCha20-Poly1305 `keychain-vault.enc`（macOS 经 `security -i` stdin + 5s 超时，Linux 经 `secret-tool`，Windows 经 `CredReadW`/`CredWriteW`）；显式 `encrypted-file` 使用 Argon2id + XChaCha20-Poly1305；主密钥丢失、钥匙串不可用或双密文库冲突均 Fail-Closed（退出码 `4`）。 | 在 `internal/vault/**` 外调用系统钥匙串或引入明文密钥回退存储（`tea-guard.yaml`: `primitives: vault-access`, `pattern: safety/no-plaintext-credential-store`）。 |
-| `inbound-cred-strip` | `internal/protocol/passthrough.go` (`CopySanitizedRequestHeaders`, `Forward`), `internal/protocol/hold.go` (`ForwardAttempt`), `internal/protocol/hold_sse.go`, `internal/protocol/rewrite.go` (`StripQueryAuth`) | 转发上游前无条件剥离客户端入站 `Authorization`、`x-api-key`、`x-goog-api-key`、hop-by-hop 头、`Accept-Encoding` 及 query `key=`，强制 `Accept-Encoding: identity`，并仅注入目标 Provider 解析凭据；多候选 `ForwardAttempt` 在首个实质输出或 `48 帧 / 1 MiB / bootstrap_timeout` 前向客户端写 0 字节。 | 绕过 `protocol.Forward`/`ForwardAttempt` 直接透传原始 `r.Header` 或 `r.URL.RawQuery` 至上游。 |
+| `inbound-cred-strip` | `internal/protocol/passthrough.go` (`CopySanitizedRequestHeaders`, `Forward`), `internal/protocol/hold.go` (`ForwardAttempt`), `internal/protocol/hold_sse.go`, `internal/protocol/translate_forward.go`, `internal/protocol/payload.go`, `internal/protocol/rewrite.go` (`StripQueryAuth`) | 转发上游前无条件剥离客户端入站 `Authorization`、`x-api-key`、`x-goog-api-key`、hop-by-hop 头、`Accept-Encoding` 及 query `key=`，强制 `Accept-Encoding: identity`，并仅注入目标 Provider 解析凭据；同协议走零开销原生直通，跨协议走 `internal/protocol/ir` 星型中心 IR 互转；多候选 `ForwardAttempt` 在首个实质输出或 `48 帧 / 1 MiB / bootstrap_timeout` 前向客户端写 0 字节。 | 绕过 `protocol.Forward`/`ForwardAttempt` 直接透传原始 `r.Header` 或 `r.URL.RawQuery` 至上游。 |
+| `star-ir-translation` | `internal/protocol/ir/translate.go` (`TranslateRequest`, `TranslateResponse`, `NewStreamTranslator`), `internal/protocol/ir/thinking.go`, `internal/protocol/ir/toolid.go`, `internal/protocol/ir/cache_control.go` | OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages ↔ Gemini 四协议经星型中心 IR 双向互转（`internal/protocol/ir` 为纯标准库叶子子包，零向上依赖）；无状态可逆 `tea_tid_v1_` Tool ID 编码与历史对齐修复；`thoughtSignature` 按发行方隔离；Anthropic `cache_control` 绝不挂载至 `thinking`/空文本块且总数 `<= 4`（支持 `1h→5m` HTTP 400 自动降级重试）。 | 在 `gateway` 中硬编码两两协议拼接转换绕过中心 Star-IR，或跨厂商透传未隔离的 `thoughtSignature`。 |
 | `cooldown-affinity-router` | `internal/gateway/cooldown.go`, `internal/gateway/classify.go`, `internal/gateway/router.go`, `internal/gateway/affinity.go`, `internal/gateway/proxy_pool.go` | 双层（`key` + `key/model`）单调 `ExecutionSeq` 防 ABA 与同窗口并发 429 防雪崩；`proxy_url` 连接池全量禁止跨源重定向（`ErrUseLastResponse`）；`affinity.json` LRU 封顶 `8192→4096`、60s 防抖经 `paths.AtomicWriteFile` 写 `0600` 且停机前 flush。 | 在 `gateway` 中绕过 `ProxyPool` 构造允许重定向的 `http.Client`，或每请求同步写 `affinity.json`。 |
 | `daemon-lifecycle` | `internal/daemon/daemon.go` (`Start`, `(*Server).Shutdown`), `internal/daemon/watcher.go` (`StartConfigWatcher`), `internal/daemon/client.go` (`Probe`, `StopRunning`, `ReloadRunning`, `ResetCooldown`, `EnsureDetached`), `internal/daemon/meta.go` (`IsLoopbackListenAddr`) | 强制 loopback 监听；跨平台排他锁 `daemon.lock` 单实例；先 `net.Listen` 再原子写 `0600` `daemon.json`；只读 `Probe` 不抢锁；后台脱离经匿名 stdin `BootstrapFrame` 传递凭据并剥离敏感 env；无外部依赖 `os.SameFile`+SHA-256 热重载校验失败必保旧快照；`/_internal/*` 全部恒定时间 bearer 鉴权；不设切断长 SSE 的全局 `WriteTimeout`。 | 直接绑定非 loopback 端口、在 `Probe` 中抢占 `daemon.lock`、未鉴权暴露 `/_internal/*`、或热重载校验失败覆盖活跃快照。 |
 

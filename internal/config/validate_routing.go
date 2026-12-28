@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -145,4 +146,43 @@ func providerHasKeyID(p ProviderConfig, keyID string) bool {
 		}
 	}
 	return false
+}
+
+func validatePayloadRules(providerID string, rules PayloadRulesConfig) error {
+	if err := validatePayloadSectionMap(providerID, "payload.default", rules.Default); err != nil {
+		return err
+	}
+	if err := validatePayloadSectionMap(providerID, "payload.override", rules.Override); err != nil {
+		return err
+	}
+	for _, path := range rules.Filter {
+		if err := validatePayloadDotPath(providerID, "payload.filter", path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePayloadSectionMap(providerID, section string, m map[string]any) error {
+	for path, val := range m {
+		if err := validatePayloadDotPath(providerID, section, path); err != nil {
+			return err
+		}
+		if _, err := json.Marshal(val); err != nil {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q %s.%s value is not JSON-serializable: %v", providerID, section, path, err))
+		}
+	}
+	return nil
+}
+
+func validatePayloadDotPath(providerID, section, path string) error {
+	if path == "" || hasControlChars(path) || strings.TrimSpace(path) != path {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid %s path %q", providerID, section, path))
+	}
+	for _, seg := range strings.Split(path, ".") {
+		if strings.TrimSpace(seg) == "" || strings.TrimSpace(seg) != seg {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid %s path %q", providerID, section, path))
+		}
+	}
+	return nil
 }

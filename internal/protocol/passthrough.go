@@ -147,6 +147,14 @@ func Forward(
 	spec TargetSpec,
 	client *http.Client,
 ) (Result, error) {
+	if spec.IsCrossProtocol() {
+		out, err := ForwardAttempt(ctx, w, r, body, spec, client, HoldOptions{Enabled: false})
+		if out.HeldResponse != nil && !out.Committed {
+			_ = out.HeldResponse.WriteTo(w)
+			out.Result.HeadersWritten = true
+		}
+		return out.Result, err
+	}
 	return forwardWithSSELimit(ctx, w, r, body, spec, client, MaxSSELineBytes)
 }
 
@@ -199,13 +207,6 @@ func forwardWithSSELimit(
 	}, err
 }
 
-func prepareOutboundBody(body []byte, spec TargetSpec) ([]byte, error) {
-	if !spec.RewriteBody || len(body) == 0 || spec.UpstreamModel == "" {
-		return body, nil
-	}
-	return RewriteTopLevelModel(body, spec.UpstreamModel)
-}
-
 func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byte, spec TargetSpec) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, inbound.Method, spec.UpstreamURL, bytes.NewReader(body))
 	if err != nil {
@@ -222,7 +223,7 @@ func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byt
 	if spec.AuthHeaderName != "" && spec.AuthHeaderValue != "" {
 		req.Header.Set(spec.AuthHeaderName, spec.AuthHeaderValue)
 	}
-	if spec.Protocol == ProtoAnthropicMessages && req.Header.Get("anthropic-version") == "" {
+	if spec.EffectiveUpstreamProtocol() == ProtoAnthropicMessages && req.Header.Get("anthropic-version") == "" {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	return req, nil

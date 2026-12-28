@@ -120,6 +120,17 @@ type EffectiveKey struct {
 	DisableCooling bool   `json:"disable_cooling,omitempty"`
 }
 
+// PayloadRulesConfig defines lightweight final outbound JSON body mutations.
+type PayloadRulesConfig struct {
+	Default  map[string]any `yaml:"default,omitempty" json:"default,omitempty"`
+	Override map[string]any `yaml:"override,omitempty" json:"override,omitempty"`
+	Filter   []string       `yaml:"filter,omitempty" json:"filter,omitempty"`
+}
+
+func (p PayloadRulesConfig) IsEmpty() bool {
+	return len(p.Default) == 0 && len(p.Override) == 0 && len(p.Filter) == 0
+}
+
 type ProviderConfig struct {
 	Preset                     string                   `yaml:"preset,omitempty"`
 	Enabled                    *bool                    `yaml:"enabled,omitempty"`
@@ -132,6 +143,7 @@ type ProviderConfig struct {
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
 	Headers                    map[string]string        `yaml:"headers,omitempty"`
+	Payload                    PayloadRulesConfig       `yaml:"payload,omitempty"`
 	Models                     map[string]ModelOverride `yaml:"models,omitempty"`
 }
 

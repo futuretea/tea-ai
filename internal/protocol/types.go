@@ -1,6 +1,10 @@
 package protocol
 
-import "time"
+import (
+	"time"
+
+	"github.com/futuretea/tea-ai/internal/protocol/ir"
+)
 
 type Protocol string
 
@@ -16,15 +20,35 @@ const (
 	MaxSSELineBytes     int   = 32 << 20 // 32 MiB (accommodates large tool-echo trailing events)
 )
 
-// TargetSpec carries the resolved upstream destination for a single native passthrough call.
+// TargetSpec carries the resolved upstream destination for a single call.
+// When UpstreamProtocol is empty or equals Protocol, the zero-overhead native
+// passthrough fast-path is used; otherwise the center star-IR translates both
+// request and response/SSE stream.
 type TargetSpec struct {
-	Protocol        Protocol
-	UpstreamURL     string
-	UpstreamModel   string
-	AuthHeaderName  string
-	AuthHeaderValue string
-	ExtraHeaders    map[string]string
-	RewriteBody     bool
+	Protocol         Protocol
+	UpstreamProtocol Protocol
+	UpstreamURL      string
+	UpstreamModel    string
+	AuthHeaderName   string
+	AuthHeaderValue  string
+	ExtraHeaders     map[string]string
+	RewriteBody      bool
+	ThinkingOverride *ir.ThinkingSpec
+	PayloadRules     PayloadRules
+	GeminiStream     bool
+}
+
+// EffectiveUpstreamProtocol returns the resolved upstream protocol (defaulting to Protocol).
+func (s TargetSpec) EffectiveUpstreamProtocol() Protocol {
+	if s.UpstreamProtocol == "" {
+		return s.Protocol
+	}
+	return s.UpstreamProtocol
+}
+
+// IsCrossProtocol reports whether star-IR translation is required.
+func (s TargetSpec) IsCrossProtocol() bool {
+	return s.EffectiveUpstreamProtocol() != s.Protocol
 }
 
 // Usage captures token accounting extracted passively from upstream payloads.

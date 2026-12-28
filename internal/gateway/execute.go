@@ -63,7 +63,7 @@ func (h *Handler) tryCandidate(
 	failoverQuota bool,
 ) (bool, FailureDecision, protocol.AttemptOutcome, error) {
 	seq := h.cooldown.NextSeq()
-	spec, err := h.buildTargetSpec(cand, proto, suffix, rawQuery, rewriteBody)
+	spec, err := h.buildTargetSpec(cand, proto, body, suffix, rawQuery, rewriteBody, route.ThinkingOverride)
 	if err != nil {
 		dec := FailureDecision{
 			Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
@@ -123,6 +123,9 @@ func (h *Handler) finishCommittedAttempt(
 }
 
 func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc config.RoutingConfig) FailureDecision {
+	if errors.Is(err, protocol.ErrInvalidRequest) {
+		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "invalid_request"}
+	}
 	if outcome.EmptyStream {
 		return ClassifyTransportError("empty_stream")
 	}
@@ -157,6 +160,10 @@ func (h *Handler) writeFinalFailure(w http.ResponseWriter, outcome protocol.Atte
 		}
 		CapRetryAfterHeader(hr.Headers, h.nowFn(), maxClientRetryAfterSeconds, dec.NoClientRetry)
 		_ = hr.WriteTo(w)
+		return
+	}
+	if errors.Is(err, protocol.ErrInvalidRequest) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", h.cleanError(err))
 		return
 	}
 	code := http.StatusBadGateway

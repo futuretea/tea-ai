@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/futuretea/tea-ai/internal/protocol/ir"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 var (
 	ErrBootstrapTimeout = errors.New("upstream bootstrap timeout before first output")
 	ErrEmptyStream      = errors.New("upstream closed stream without substantive output")
+	ErrInvalidRequest   = errors.New("invalid client request payload")
 )
 
 // HoldOptions configures pre-commit response buffering for transparent failover.
@@ -134,13 +137,64 @@ func forwardAttemptWithLimit(
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return handleNon2xxAttempt(resp, start, maxSSELine, state)
+		out, nerr := handleNon2xxAttempt(resp, start, maxSSELine, state)
+		if nerr == nil && out.HeldResponse != nil && shouldRetryAnthropicTTL400(spec, resp.StatusCode, out.HeldResponse.ErrorBody) {
+			if downgraded, ok := ir.DowngradeAnthropicCacheTTL(outBody); ok {
+				_ = resp.Body.Close()
+				return retryAnthropicDowngradedTTL(attemptCtx, w, r, downgraded, spec, client, hold, start, maxSSELine, state, bootTimer)
+			}
+		}
+		return out, nerr
 	}
-	sniffer := NewUsageSniffer(spec.Protocol)
+	return handle2xxUpstreamResponse(w, resp, spec, start, maxSSELine, hold, state, bootTimer)
+}
+
+func retryAnthropicDowngradedTTL(
+	attemptCtx context.Context,
+	w http.ResponseWriter,
+	r *http.Request,
+	downgraded []byte,
+	spec TargetSpec,
+	client *http.Client,
+	hold HoldOptions,
+	start time.Time,
+	maxSSELine int,
+	state *atomic.Int32,
+	bootTimer *time.Timer,
+) (AttemptOutcome, error) {
+	resp2, err := doUpstreamHTTP(attemptCtx, r, downgraded, spec, client)
+	if err != nil {
+		if state.Load() == holdStateTimedOut {
+			return AttemptOutcome{Result: Result{Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
+		}
+		return AttemptOutcome{Result: Result{Duration: time.Since(start)}}, err
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode >= 400 {
+		return handleNon2xxAttempt(resp2, start, maxSSELine, state)
+	}
+	return handle2xxUpstreamResponse(w, resp2, spec, start, maxSSELine, hold, state, bootTimer)
+}
+
+func handle2xxUpstreamResponse(
+	w http.ResponseWriter,
+	resp *http.Response,
+	spec TargetSpec,
+	start time.Time,
+	maxSSELine int,
+	hold HoldOptions,
+	state *atomic.Int32,
+	bootTimer *time.Timer,
+) (AttemptOutcome, error) {
 	if isEventStream(resp.Header.Get("Content-Type")) {
+		if spec.IsCrossProtocol() {
+			return relayTranslatedSSE(w, resp, spec, start, maxSSELine, hold, state, bootTimer)
+		}
+		sniffer := NewUsageSniffer(spec.Protocol)
 		return dispatchSSEAttempt(w, resp, spec.Protocol, sniffer, start, maxSSELine, hold, state, bootTimer)
 	}
-	return handleBuffered2xxAttempt(w, resp, spec.Protocol, sniffer, start, maxSSELine, hold.Enabled, state, bootTimer)
+	sniffer := NewUsageSniffer(spec.EffectiveUpstreamProtocol())
+	return handleBuffered2xxAttempt(w, resp, spec, sniffer, start, maxSSELine, hold.Enabled, state, bootTimer)
 }
 
 func doUpstreamHTTP(ctx context.Context, r *http.Request, outBody []byte, spec TargetSpec, client *http.Client) (*http.Response, error) {
@@ -220,7 +274,7 @@ func handleNon2xxAttempt(resp *http.Response, start time.Time, limit int, state 
 func handleBuffered2xxAttempt(
 	w http.ResponseWriter,
 	resp *http.Response,
-	proto Protocol,
+	spec TargetSpec,
 	sniffer *UsageSniffer,
 	start time.Time,
 	limit int,
@@ -228,33 +282,60 @@ func handleBuffered2xxAttempt(
 	state *atomic.Int32,
 	bootTimer *time.Timer,
 ) (AttemptOutcome, error) {
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	payload, out, err := readBounded2xxPayload(resp, start, limit, state)
 	if err != nil {
-		if state.Load() == holdStateTimedOut {
-			return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
-		}
-		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
+		return out, err
 	}
-	if len(payload) > limit {
-		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, ErrSSELineTooLarge
-	}
-	patched, changed := PatchRelayJSON(proto, payload)
+	patched, changed := PatchRelayJSON(spec.EffectiveUpstreamProtocol(), payload)
 	sniffer.ObserveJSON(patched)
 
 	inlineErr := isInlineErrorJSON(patched)
 	if holdEnabled && inlineErr {
-		return AttemptOutcome{
-			Result:      Result{StatusCode: resp.StatusCode, InlineErrorSeen: true, Usage: sniffer.Usage(), Duration: time.Since(start)},
-			Committed:   false,
-			InlineError: true,
-			HeldResponse: &HeldResponse{
-				StatusCode: resp.StatusCode,
-				Headers:    resp.Header.Clone(),
-				Body:       patched,
-				ErrorBody:  patched,
-			},
-		}, nil
+		return heldInlineJSONOutcome(resp, patched, sniffer, start), nil
 	}
+	if spec.IsCrossProtocol() && !inlineErr {
+		return handleTranslatedBuffered2xx(w, resp, spec, patched, start, holdEnabled, state, bootTimer)
+	}
+	return commitNativeBuffered2xx(w, resp, patched, changed, inlineErr, sniffer, start, holdEnabled, state, bootTimer)
+}
+
+func readBounded2xxPayload(resp *http.Response, start time.Time, limit int, state *atomic.Int32) ([]byte, AttemptOutcome, error) {
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	if err != nil {
+		if state.Load() == holdStateTimedOut {
+			return nil, AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
+		}
+		return nil, AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
+	}
+	if len(payload) > limit {
+		return nil, AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, ErrSSELineTooLarge
+	}
+	return payload, AttemptOutcome{}, nil
+}
+
+func heldInlineJSONOutcome(resp *http.Response, patched []byte, sniffer *UsageSniffer, start time.Time) AttemptOutcome {
+	return AttemptOutcome{
+		Result:      Result{StatusCode: resp.StatusCode, InlineErrorSeen: true, Usage: sniffer.Usage(), Duration: time.Since(start)},
+		Committed:   false,
+		InlineError: true,
+		HeldResponse: &HeldResponse{
+			StatusCode: resp.StatusCode, Headers: resp.Header.Clone(),
+			Body: patched, ErrorBody: patched,
+		},
+	}
+}
+
+func commitNativeBuffered2xx(
+	w http.ResponseWriter,
+	resp *http.Response,
+	patched []byte,
+	changed, inlineErr bool,
+	sniffer *UsageSniffer,
+	start time.Time,
+	holdEnabled bool,
+	state *atomic.Int32,
+	bootTimer *time.Timer,
+) (AttemptOutcome, error) {
 	if holdEnabled && !state.CompareAndSwap(holdStatePending, holdStateCommitted) {
 		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
 	}

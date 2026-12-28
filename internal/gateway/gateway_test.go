@@ -162,13 +162,22 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 		t.Fatalf("disabled provider status = %d, want 403", disRec.Code)
 	}
 
-	// 8. Protocol not configured on provider -> structured 400.
-	misReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6"}`))
+	// 8. Cross-protocol /v1/responses -> anthropic-only provider translates via star IR (200),
+	//    while native-only /v1/messages/count_tokens on a chat-only provider returns structured 400.
+	crossReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6","input":"hi"}`))
+	crossReq.Header.Set("Authorization", "Bearer "+daemonToken)
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusOK {
+		t.Fatalf("cross-protocol responses->anthropic status = %d, want 200 (body=%s)", crossRec.Code, crossRec.Body.String())
+	}
+
+	misReq := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"local-ollama/qwen3","messages":[]}`))
 	misReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	misRec := httptest.NewRecorder()
 	h.ServeHTTP(misRec, misReq)
 	if misRec.Code != http.StatusBadRequest {
-		t.Fatalf("unconfigured protocol status = %d, want 400", misRec.Code)
+		t.Fatalf("native-only count_tokens on chat-only provider status = %d, want 400", misRec.Code)
 	}
 
 	// 9. GET /v1/models returns aggregated list.

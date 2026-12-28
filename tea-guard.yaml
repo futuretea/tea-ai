@@ -74,6 +74,15 @@ graph:
       why: "Storage packages must not depend on protocol, gateway, interface, or cmd layers (CONTRACT.md)."
       hint: "Keep config and vault independent of higher layers."
 
+    - name: ir-is-stdlib-leaf
+      from:
+        - "internal/protocol/ir/**"
+      except_from:
+        - "**/*_test.go"
+      to: ["internal/**"]
+      why: "Center Star-IR subpackage must remain a pure stdlib leaf decoupled from transport and gateway layers (CONTRACT.md)."
+      hint: "Keep internal/protocol/ir free of internal/ imports."
+
     - name: protocol-no-upper-layers
       from:
         - "internal/protocol/**"
