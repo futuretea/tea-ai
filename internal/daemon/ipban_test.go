@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"context"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/webui"
 )
 
 func TestDaemonRemoteOptInIPBanAndSafeMode(t *testing.T) {
@@ -210,5 +213,143 @@ func TestDaemonAllowRemoteLoopbackControlAndFastSSEShutdown(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("Shutdown blocked on active SSE for %v (want < 1.5s)", elapsed)
+	}
+}
+
+func TestDaemonConfigETagCASAndWebUIRouting(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	initial := config.DefaultConfig()
+	if err := config.SaveFile(cfgPath, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:          home,
+		ListenAddr:       "127.0.0.1:0",
+		Version:          "0.6.0-test",
+		ManagementSecret: "mgmt-cas-secret",
+		SafeMode:         true,
+		WebUIHandler:     webui.NewHandler(),
+		OnConfigRead:     func(context.Context) ([]byte, string, error) { return config.ReadRawWithETag(cfgPath) },
+		OnConfigWrite: func(_ context.Context, ifMatch string, raw []byte) (string, error) {
+			_, etag, err := config.SaveRawCAS(cfgPath, ifMatch, raw, nil)
+			return etag, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	base := "http://" + srv.Meta().Addr
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. /ui redirects to /ui/, and /ui/ serves embedded HTML with CSP.
+	rUI, err := noRedir.Get(base + "/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rUI.Body.Close()
+	if rUI.StatusCode != http.StatusTemporaryRedirect || rUI.Header.Get("Location") != "/ui/" {
+		t.Fatalf("GET /ui = %d loc=%q, want 307 /ui/", rUI.StatusCode, rUI.Header.Get("Location"))
+	}
+	rIdx, err := noRedir.Get(base + "/ui/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rIdx.Body.Close()
+	if rIdx.StatusCode != http.StatusOK || !strings.Contains(rIdx.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("GET /ui/ = %d csp=%q", rIdx.StatusCode, rIdx.Header.Get("Content-Security-Policy"))
+	}
+
+	// 2. GET /_internal/config returns strong ETag.
+	getReq, _ := http.NewRequest(http.MethodGet, base+"/_internal/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getResp.Body.Close()
+	etag := getResp.Header.Get("ETag")
+	if getResp.StatusCode != http.StatusOK || !strings.HasPrefix(etag, `"sha256:`) {
+		t.Fatalf("GET /_internal/config = %d etag=%q", getResp.StatusCode, etag)
+	}
+
+	// 3. PUT without If-Match -> 428; PUT with stale If-Match -> 412; remote mgmt secret in safe_mode -> 403.
+	validYAML := "version: 1\nserver:\n  listen: 127.0.0.1:3435\nproviders:\n  deepseek:\n    preset: deepseek\n    api_key: ${DEEPSEEK_API_KEY}\n"
+	putNoMatch, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
+	putNoMatch.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	resp, err := http.DefaultClient.Do(putNoMatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPreconditionRequired {
+		t.Fatalf("PUT without If-Match = %d, want 428", resp.StatusCode)
+	}
+
+	putStale, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
+	putStale.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	putStale.Header.Set("If-Match", `"sha256:deadbeef"`)
+	resp, err = http.DefaultClient.Do(putStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("PUT stale If-Match = %d, want 412", resp.StatusCode)
+	}
+
+	putSafe, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
+	putSafe.Header.Set("Authorization", "Bearer mgmt-cas-secret")
+	putSafe.Header.Set("If-Match", etag)
+	resp, err = http.DefaultClient.Do(putSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PUT with remote mgmt secret in safe_mode = %d, want 403", resp.StatusCode)
+	}
+
+	// 4. PUT with plaintext secret fails validation (400) and does NOT advance ETag.
+	badYAML := "version: 1\nproviders:\n  deepseek:\n    preset: deepseek\n    api_key: sk-raw-plaintext-forbidden\n"
+	putBad, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(badYAML))
+	putBad.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	putBad.Header.Set("If-Match", etag)
+	resp, err = http.DefaultClient.Do(putBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PUT plaintext secret = %d, want 400", resp.StatusCode)
+	}
+
+	// 5. PUT with matching If-Match succeeds (200) and advances ETag; reusing old ETag returns 412.
+	putOK, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
+	putOK.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	putOK.Header.Set("If-Match", etag)
+	resp, err = http.DefaultClient.Do(putOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	newETag := resp.Header.Get("ETag")
+	if resp.StatusCode != http.StatusOK || newETag == "" || newETag == etag {
+		t.Fatalf("PUT valid = %d old=%q new=%q", resp.StatusCode, etag, newETag)
+	}
+
+	putReplay, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
+	putReplay.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	putReplay.Header.Set("If-Match", etag)
+	resp, err = http.DefaultClient.Do(putReplay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("reused stale ETag = %d, want 412", resp.StatusCode)
 	}
 }

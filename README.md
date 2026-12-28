@@ -1,1 +1,163 @@
-# tea-ai
+# `tea-ai`
+
+轻量、高性能、零 CGO 单二进制 LLM API 网关，面向标准 API Key / Coding Plan / 中转站 / 本地模型，与 `@futuretea/tea` 原生集成。
+
+## 核心特性
+
+- **纯 Go 零 CGO 单二进制**：`CGO_ENABLED=0` 原生交叉编译 macOS / Linux / Windows 静态可执行文件，无外部运行时或原生插件依赖。
+- **四协议原生直通 + 中心 Star-IR 互转**：原生支持 OpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) 与 Gemini (`/v1beta/models/...`)；同协议零开销字节级直通（保未知字段与 `cache_control`），跨协议经零依赖中心 Star-IR (`internal/protocol/ir`) 双向流式/非流式互转（含思考链规范化、`model(high)` 后缀、可逆 Tool ID 编码与历史对齐、Anthropic `cache_control` 规则与 `1h→5m` 自动降级重试、轻量 `payload` 规则）。
+- **多 Key 池与 7 策略路由组**：Provider 支持多 Key 池化、三态继承与按 Key 独立的 `proxy_url`；路由组支持 `order` / `rotate` / `weight` / `usage` / `cheapest` / `fastest` / `drain` 七种策略、`HoldWriter` 首帧前零字节静默故障转移、`ExecutionSeq` 双层冷却防雪崩与 Prompt Cache 会话亲和。
+- **声明式 YAML + 零明文密钥落盘**：默认 `~/.tea-ai/config.yaml`（或 `$TEA_AI_HOME/config.yaml`），`KeyRef` 强白名单仅允许 `vault:<id>`、`${ENV_VAR}` 或显式 `none`；默认使用 OS Keychain 存 256-bit 主密钥 + `0600` XChaCha20-Poly1305 密文库，无头环境支持显式 `encrypted-file`（Argon2id + XChaCha20-Poly1305），绝不静默回退明文；修改 `config.yaml` 自动无停机热重载并保注释写入。
+- **零 CGO SQLite WAL 账本与多租户预算**：采用纯 Go `modernc.org/sqlite` WAL 异步批量落盘，热路径零阻塞；支持签发仅存 SHA-256 哈希的 `tea_sk_*` 客户端密钥，按日/周/月/总 Token & USD 上限与最大并发执行 Fail-Closed 原子预占扣费。
+- **远端共享安全与可观测性**：默认仅监听本机 loopback；远端共享需显式 `server.allow_remote: true`，支持 `management_secret`、Safe Mode、5 次失败/30 分钟 IP Ban、`/v1/tea-ai/{status,events,usage,me}`、带 `ETag`/`If-Match` CAS 的 `/_internal/config`、内嵌零外部 CDN 单页 Web UI (`/ui/`) 以及实时终端看板 `tea-ai top`。
+- **与 `@futuretea/tea` 原生集成**：仓库内置零 npm 运行时依赖的扩展源码（[integrations/tea/](./integrations/tea/tea-ai-ext.ts)）、Agent 技能文档（[skills/tea-ai/SKILL.md](./skills/tea-ai/SKILL.md)）及 5 平台 npm 分发包装（[npm/tea-ai/](./npm/tea-ai/README.md)）。
+
+## 明确非目标
+
+- 不内置第三方订阅 OAuth/CLI 逆向、不引入外部 JS/Bun 插件运行时、不改写第三方 Agent 配置文件。
+
+## 快速开始
+
+### 1. 构建与初始化
+
+```bash
+# 从源码构建零 CGO 单二进制（需要 Go 1.26+）
+CGO_ENABLED=0 go build -o tea-ai ./cmd/tea-ai
+
+# 初始化 ~/.tea-ai/config.yaml
+./tea-ai init
+
+# 通过 stdin 安全录入 Provider API Key（写入加密 Vault，绝不经过 argv 或明文落盘）
+printf '%s\n' "$DEEPSEEK_API_KEY" | ./tea-ai provider add deepseek --api-key-stdin
+
+# 测试连通性并启动后台守护进程
+./tea-ai provider test deepseek
+./tea-ai daemon start
+./tea-ai doctor
+```
+
+### 2. 配置示例（`~/.tea-ai/config.yaml`）
+
+```yaml
+version: 1
+server:
+  listen: 127.0.0.1:3435
+  allow_remote: false
+  safe_mode: false
+  # 远端共享时启用（严禁明文）：
+  # management_secret: vault:mgmt/admin
+
+providers:
+  deepseek:
+    preset: deepseek
+    keys:
+      - id: default
+        api_key: vault:deepseek/default
+        weight: 2
+      - id: backup
+        api_key: ${DEEPSEEK_BACKUP_KEY}
+        weight: 1
+  anthropic:
+    preset: anthropic
+    api_key: vault:anthropic/default
+
+groups:
+  coding:
+    strategy: rotate
+    members:
+      - deepseek/deepseek-chat#default
+      - deepseek/deepseek-chat#backup
+    affinity:
+      mode: auto
+      rebind_on: quota
+
+routing:
+  cooldown_base_seconds: 30
+  transient_cooldown_seconds: 5
+```
+
+## 常用 CLI 命令
+
+所有查询与管理命令均支持 `--json` 输出纯结构化 JSON（失败时 stdout 为空、stderr 输出 JSON 错误信封）。
+
+```bash
+# Provider 与多 Key 管理
+tea-ai provider add <id> [--preset P] [--chat-url URL] --api-key-stdin
+tea-ai provider list
+tea-ai provider test <id>
+tea-ai provider key add <provider> <key-id> --api-key-stdin [--weight N] [--priority N]
+
+# 路由组与冷却
+tea-ai group add <id> --strategy rotate --member <provider>/<model>[#<key>]
+tea-ai group list
+tea-ai cooldown reset [--provider P]
+
+# 客户端密钥与用量账本
+tea-ai key create <name> --role user --allow-model "group/*" --alias "fast=group/coding" --day-tokens 200000 --day-usd 5.0
+tea-ai key list
+tea-ai key limit <id> --day-usd 10.0
+tea-ai key revoke <id>
+tea-ai usage --range 24h
+
+# 守护进程与实时观测
+tea-ai daemon start | status | reload | restart | stop
+tea-ai top [--once] [--json]
+tea-ai models [refresh]
+tea-ai doctor
+```
+
+## HTTP 端点与内置 Web UI
+
+| 路径 | 说明 |
+| --- | --- |
+| `GET /v1/models` | 聚合已启用 Provider 与路由组的模型列表（含 `native_endpoints`、定价与推理能力） |
+| `POST /v1/chat/completions` | OpenAI Chat Completions（同协议原生直通，跨协议 Star-IR 互转） |
+| `POST /v1/responses` | OpenAI Responses |
+| `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages 与 Token 计数 |
+| `POST /v1beta/models/{provider}/{model}:{action}` | Gemini `generateContent` / `streamGenerateContent` / `countTokens` |
+| `GET /v1/tea-ai/status` | 运行态快照（版本、模式、冷却、在途请求、24h 用量） |
+| `GET /v1/tea-ai/events` | 仅白名单元数据的实时 SSE 事件流（支持 `Last-Event-ID` 断点续传） |
+| `GET /v1/tea-ai/usage` | 分页用量查询与按模型汇总（普通 `user` 密钥自动隔离为自身数据） |
+| `GET /v1/tea-ai/me` | 当前调用方身份、角色与多窗口预算消耗 |
+| `GET/PUT /_internal/config` | 强 `ETag`/`If-Match` CAS 读写 `config.yaml`（受管理鉴权、IP Ban 与 Safe Mode 保护） |
+| `GET /ui/` | 内嵌单页 Web UI（零外部 CDN、严格 CSP、Bearer token 仅驻留浏览器内存） |
+
+## 远端共享安全清单
+
+1. 显式配置 `server.listen: 0.0.0.0:3435` 与 `server.allow_remote: true`（未开启时启动直接以安全退出码 `4` 拒绝）。
+2. 通过 `vault:<id>` 或 `${ENV_VAR}` 配置 `server.management_secret`；非 loopback 监听未配置管理密钥时自动强制进入 `safe_mode`（禁止远端管理写操作）。
+3. 通过 `tea-ai key create` 为成员或客户端签发最小权限的 `tea_sk_*` 密钥（本机 `daemon.json` bearer token 仅接受 loopback 连接，绝不接受远端来源）。
+4. 建议置于 TLS 反向代理之后使用。
+
+## 与 `@futuretea/tea` 集成
+
+本仓库自包含零 npm 运行时依赖的 `@futuretea/tea` 扩展（位于 [integrations/tea/tea-ai-ext.ts](./integrations/tea/tea-ai-ext.ts)）与 5 平台 npm 分发脚本（[scripts/stage-npm-packages.mjs](./scripts/stage-npm-packages.mjs)）：
+
+- 逐模型自动选择原生协议端点（`/v1/responses`、`/v1/messages`、`/v1/chat/completions`、`/v1beta/models`），精确十进制定价、`forceAdaptiveThinking` 与 `thinkingLevelMap`。
+- `proper-lockfile` 兼容的原子 `models.json` 同步（保留兄弟 Provider，永不向 `models.json` 写入明文密钥或本机 token）。
+- 感知 `tea/<id>` 虚拟路由的紧凑状态栏与 `/ai status|models|sync|reload|cooldown reset|usage|me|footer` 命令族。
+- 本机模式按需自动拉起并平滑升级守护进程；远端模式通过 `/login tea-ai` 将 `tea_sk_*` 写入 `0600 auth.json`。
+
+在宿主中接入示例：
+
+```ts
+import { registerTeaAIExtension } from "@futuretea/tea-ai";
+
+registerTeaAIExtension(pi);
+```
+
+本地打包 5 平台 npm 产物：
+
+```bash
+make npm-stage VERSION=0.1.0
+```
+
+## 开发与质量门禁
+
+```bash
+make ci
+```
+
+`make ci` 串联执行 `go vet`、`golangci-lint`（`bodyclose`/`exhaustive`/`staticcheck`/`errcheck`）、macOS/Linux/Windows 零 CGO 编译与测试编译、`go test -race -count=1 ./...`、Node.js 扩展与 5 平台 npm 打包测试、5 组 Fuzz 烟测、`tea-guard check --all` & `tea-guard test`（全部架构分层与安全原语门禁，零错误零警告）以及 `gitleaks` 密钥扫描。
+
+详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)。

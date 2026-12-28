@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/futuretea/tea-ai/internal/cli"
 	"github.com/futuretea/tea-ai/internal/daemon"
@@ -458,5 +459,87 @@ func TestCLIKeyManagementAndUsageJSON(t *testing.T) {
 	code = cli.Run(context.Background(), []string{"usage", "--range", "24h", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
 	if code != foundation.ExitOK || !strings.Contains(out.String(), `"range": "24h"`) {
 		t.Fatalf("usage --json failed: code=%d out=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+}
+
+func TestCLITopOnceJSONAndLiveCancel(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	sseStarted := make(chan struct{})
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:    home,
+		ListenAddr: "127.0.0.1:0",
+		Version:    "0.6.0-top",
+		BuildHandler: func(token string) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if r.URL.Path == "/v1/tea-ai/status" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"status":"ok","version":"0.6.0-top","uptime_seconds":12,"mode":"local","providers_count":2,"groups_count":1,"cooldowns":[],"in_flight":[],"usage_24h":{"requests":7,"input_tokens":100,"output_tokens":50,"cost_usd":0.0123}}`))
+					return
+				}
+				if r.URL.Path == "/v1/tea-ai/events" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("event: request_done\ndata: {\"type\":\"request_done\",\"provider\":\"deepseek\",\"model\":\"deepseek-chat\",\"status_code\":200}\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					select {
+					case <-sseStarted:
+					default:
+						close(sseStarted)
+					}
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	// 1. top --once human readable output
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{"top", "--once"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK || !strings.Contains(out.String(), "0.6.0-top") || !strings.Contains(out.String(), "$0.0123") {
+		t.Fatalf("top --once unexpected: code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	// 2. top --once --json pure JSON output
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"top", "--once", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK || !strings.Contains(out.String(), `"version": "0.6.0-top"`) {
+		t.Fatalf("top --once --json unexpected: code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	// 3. live top receives SSE event and exits cleanly when context is canceled.
+	out.Reset()
+	errBuf.Reset()
+	liveCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-sseStarted
+		cancel()
+	}()
+	code = cli.Run(liveCtx, []string{"top"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("live top cancel exit=%d stderr=%q", code, errBuf.String())
+	}
+	_ = srv.Shutdown(context.Background())
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
 	}
 }

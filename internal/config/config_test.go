@@ -1,10 +1,13 @@
 package config_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/futuretea/tea-ai/internal/config"
@@ -348,6 +351,84 @@ providers:
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("config.yaml perm = %o, want 0600", perm)
 		}
+	}
+}
+
+func TestConfigSaveRawCASConflictAndPreWriteRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.SaveFile(path, config.DefaultConfig()); err != nil {
+		t.Fatal(err)
+	}
+	origRaw, etag, err := config.ReadRawWithETag(path)
+	if err != nil || etag == "" {
+		t.Fatalf("ReadRawWithETag failed: etag=%q err=%v", etag, err)
+	}
+
+	// Pre-write validation failure must leave disk untouched.
+	nextYAML := []byte("version: 1\nproviders:\n  oa:\n    preset: openai\n    api_key: ${OA_KEY}\n")
+	if _, _, err := config.SaveRawCAS(path, etag, nextYAML, func(*config.Config) error {
+		return errors.New("vault secret missing")
+	}); err == nil {
+		t.Fatalf("expected pre-write validator error")
+	}
+	afterRaw, afterETag, err := config.ReadRawWithETag(path)
+	if err != nil || afterETag != etag || string(afterRaw) != string(origRaw) {
+		t.Fatalf("pre-write validation failure mutated disk: etag=%q want %q", afterETag, etag)
+	}
+
+	// Concurrent writers sharing the same ETag: exactly 1 wins, the rest fail with ErrConfigConflict.
+	var wins, conflicts atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte("version: 1\n# writer\nproviders:\n  oa:\n    preset: openai\n    api_key: ${OA_KEY}\n")
+			if idx%2 == 1 {
+				payload = []byte("version: 1\n# writer-odd\nproviders:\n  ds:\n    preset: deepseek\n    api_key: ${DS_KEY}\n")
+			}
+			_, _, err := config.SaveRawCAS(path, etag, payload, nil)
+			if err == nil {
+				wins.Add(1)
+			} else if errors.Is(err, config.ErrConfigConflict) {
+				conflicts.Add(1)
+			} else {
+				t.Errorf("unexpected CAS error: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins.Load() != 1 || conflicts.Load() != 5 {
+		t.Fatalf("CAS concurrency violated: wins=%d conflicts=%d, want 1 and 5", wins.Load(), conflicts.Load())
+	}
+
+	// Multi-document YAML must be rejected so trailing documents cannot bypass strict validation or smuggle plaintext secrets.
+	_, curETag, err := config.ReadRawWithETag(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiDoc := []byte("version: 1\n---\nproviders:\n  x:\n    api_key: sk-raw-plaintext-smuggle\n")
+	if _, _, err := config.SaveRawCAS(path, curETag, multiDoc, nil); err == nil {
+		t.Fatalf("SaveRawCAS accepted multi-document YAML")
+	}
+
+	// Verify README.md Quickstart config.yaml example parses cleanly under strict DecodeBytes.
+	readmeRaw, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatalf("read README.md: %v", err)
+	}
+	const yamlFence = "```yaml\n"
+	start := strings.Index(string(readmeRaw), yamlFence)
+	if start < 0 {
+		t.Fatalf("README.md missing yaml example block")
+	}
+	rest := string(readmeRaw)[start+len(yamlFence):]
+	end := strings.Index(rest, "\n```")
+	if end < 0 {
+		t.Fatalf("README.md unterminated yaml example block")
+	}
+	if _, err := config.DecodeBytes([]byte(rest[:end])); err != nil {
+		t.Fatalf("README.md config.yaml example failed strict DecodeBytes: %v", err)
 	}
 }
 

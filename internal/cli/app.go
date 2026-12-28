@@ -88,6 +88,7 @@ func commandTable() map[string]commandHandler {
 		"serve":    func(ctx context.Context, args []string, _ bool, ioCfg IO) error { return runServe(ctx, args, ioCfg) },
 		"__daemon": func(ctx context.Context, args []string, _ bool, ioCfg IO) error { return runDetachedDaemon(ctx, args, ioCfg) },
 		"daemon":   runDaemon,
+		"top":      runTop,
 		"models":   runModels,
 		"doctor":   runDoctor,
 	}
@@ -134,6 +135,7 @@ Commands:
   cooldown    Manage runtime cooldown state (reset)
   serve       Run the gateway in the foreground
   daemon      Manage background daemon (start, stop, restart, reload, status)
+  top         Live terminal dashboard for status, cooldowns, and telemetry events
   models      List or refresh unified /v1/models catalog
   doctor      Verify home directory, config, vault, and daemon health
   version     Print tea-ai version

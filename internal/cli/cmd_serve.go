@@ -20,6 +20,7 @@ import (
 	"github.com/futuretea/tea-ai/internal/gateway"
 	"github.com/futuretea/tea-ai/internal/store"
 	"github.com/futuretea/tea-ai/internal/vault"
+	"github.com/futuretea/tea-ai/internal/webui"
 )
 
 func runServe(ctx context.Context, args []string, ioCfg IO) error {
@@ -117,12 +118,41 @@ func startManagedDaemon(ctx context.Context, home, cfgPath, listenAddr string, c
 	catSvc := catalog.NewService(home, nil)
 	var gw atomic.Pointer[gateway.Handler]
 	var srvRef atomic.Pointer[daemon.Server]
-	watcher := startDaemonConfigWatcher(cfgPath, snap, vState, ioCfg, &gw, &srvRef)
+	srvReady := make(chan struct{})
+	watcher := startDaemonConfigWatcher(cfgPath, snap, vState, ioCfg, &gw, &srvRef, srvReady)
 	effectiveSafe := cfg.Server.SafeMode || (!daemon.IsLoopbackListenAddr(listenAddr) && mgmtSecret == "")
 
-	srv, err := daemon.Start(ctx, daemon.StartOptions{
+	srv, err := daemon.Start(ctx, buildDaemonStartOptions(home, cfgPath, listenAddr, cfg, mgmtSecret, effectiveSafe, snap, catSvc, st, vState, watcher, ioCfg, &gw, &srvRef, srvReady))
+	if err != nil {
+		close(srvReady)
+		_ = watcher.Close()
+		_ = st.Close()
+		return nil, err
+	}
+	srvRef.Store(srv)
+	close(srvReady)
+	return srv, nil
+}
+
+func buildDaemonStartOptions(
+	home, cfgPath, listenAddr string,
+	cfg *config.Config,
+	mgmtSecret string,
+	effectiveSafe bool,
+	snap *config.Snapshot,
+	catSvc *catalog.Service,
+	st *store.Store,
+	vState *reloadableVault,
+	watcher *daemon.ConfigWatcher,
+	ioCfg IO,
+	gw *atomic.Pointer[gateway.Handler],
+	srvRef *atomic.Pointer[daemon.Server],
+	srvReady <-chan struct{},
+) daemon.StartOptions {
+	return daemon.StartOptions{
 		HomeDir: home, ListenAddr: listenAddr, Version: ioCfg.Version,
 		AllowRemote: cfg.Server.AllowRemote, ManagementSecret: mgmtSecret, SafeMode: cfg.Server.SafeMode,
+		WebUIHandler: webui.NewHandler(),
 		BuildHandler: func(token string) http.Handler {
 			ioCfg.Redactor.Add(token)
 			h := gateway.NewHandler(gateway.Options{
@@ -141,6 +171,10 @@ func startManagedDaemon(ctx context.Context, home, cfgPath, listenAddr string, c
 			}
 			return 0
 		},
+		OnConfigRead: func(context.Context) ([]byte, string, error) { return config.ReadRawWithETag(cfgPath) },
+		OnConfigWrite: func(reqCtx context.Context, ifMatch string, rawYAML []byte) (string, error) {
+			return handleManagedConfigWrite(reqCtx, watcher, ifMatch, rawYAML, snap, vState, ioCfg, gw, srvRef, srvReady)
+		},
 		OnBeforeShutdown: func() {
 			if h := gw.Load(); h != nil {
 				h.CloseEvents()
@@ -153,14 +187,53 @@ func startManagedDaemon(ctx context.Context, home, cfgPath, listenAddr string, c
 			}
 			return st.Close()
 		},
-	})
-	if err != nil {
-		_ = watcher.Close()
-		_ = st.Close()
-		return nil, err
 	}
-	srvRef.Store(srv)
-	return srv, nil
+}
+
+func handleManagedConfigWrite(
+	ctx context.Context,
+	watcher *daemon.ConfigWatcher,
+	ifMatch string,
+	rawYAML []byte,
+	snap *config.Snapshot,
+	vState *reloadableVault,
+	ioCfg IO,
+	gw *atomic.Pointer[gateway.Handler],
+	srvRef *atomic.Pointer[daemon.Server],
+	srvReady <-chan struct{},
+) (string, error) {
+	var nextMgmt string
+	return watcher.SaveRawCAS(ifMatch, rawYAML, func(candidate *config.Config) error {
+		if err := vState.ensureReady(ctx, candidate); err != nil {
+			return err
+		}
+		var err error
+		nextMgmt, err = resolveOptionalManagementSecret(candidate, vState, ioCfg)
+		return err
+	}, func(next *config.Config) {
+		applyRuntimeConfig(next, nextMgmt, snap, gw, srvRef, srvReady)
+	})
+}
+
+func applyRuntimeConfig(
+	next *config.Config,
+	nextMgmt string,
+	snap *config.Snapshot,
+	gw *atomic.Pointer[gateway.Handler],
+	srvRef *atomic.Pointer[daemon.Server],
+	srvReady <-chan struct{},
+) {
+	<-srvReady
+	snap.Store(next)
+	if s := srvRef.Load(); s != nil {
+		safe := s.UpdateManagementConfig(nextMgmt, next.Server.SafeMode)
+		if h := gw.Load(); h != nil {
+			h.SetSafeMode(safe)
+		}
+	}
+	if h := gw.Load(); h != nil {
+		h.OnConfigReload()
+	}
 }
 
 func startDaemonConfigWatcher(
@@ -170,6 +243,7 @@ func startDaemonConfigWatcher(
 	ioCfg IO,
 	gw *atomic.Pointer[gateway.Handler],
 	srvRef *atomic.Pointer[daemon.Server],
+	srvReady <-chan struct{},
 ) *daemon.ConfigWatcher {
 	return daemon.StartConfigWatcher(daemon.WatcherOptions{
 		Path: cfgPath,
@@ -181,16 +255,7 @@ func startDaemonConfigWatcher(
 			if err != nil {
 				return err
 			}
-			snap.Store(next)
-			if s := srvRef.Load(); s != nil {
-				safe := s.UpdateManagementConfig(nextMgmt, next.Server.SafeMode)
-				if h := gw.Load(); h != nil {
-					h.SetSafeMode(safe)
-				}
-			}
-			if h := gw.Load(); h != nil {
-				h.OnConfigReload()
-			}
+			applyRuntimeConfig(next, nextMgmt, snap, gw, srvRef, srvReady)
 			return nil
 		},
 	})

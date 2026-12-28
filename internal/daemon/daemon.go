@@ -37,8 +37,11 @@ type StartOptions struct {
 	SafeMode         bool
 	Now              func() time.Time
 	BuildHandler     func(token string) http.Handler
+	WebUIHandler     http.Handler
 	OnReload         func(ctx context.Context) (bool, error)
 	OnCooldownReset  func(provider, keyID, model string) int
+	OnConfigRead     func(ctx context.Context) ([]byte, string, error)
+	OnConfigWrite    func(ctx context.Context, ifMatch string, rawYAML []byte) (string, error)
 	OnBeforeShutdown func()
 	OnShutdown       func() error
 	ShutdownTimeout  time.Duration
@@ -64,6 +67,8 @@ type Server struct {
 	shutdownTimeout  time.Duration
 	onReload         func(ctx context.Context) (bool, error)
 	onCooldownReset  func(provider, keyID, model string) int
+	onConfigRead     func(ctx context.Context) ([]byte, string, error)
+	onConfigWrite    func(ctx context.Context, ifMatch string, rawYAML []byte) (string, error)
 	onBeforeShutdown func()
 	onShutdown       func() error
 
@@ -161,6 +166,8 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		shutdownTimeout:  timeout,
 		onReload:         opts.OnReload,
 		onCooldownReset:  opts.OnCooldownReset,
+		onConfigRead:     opts.OnConfigRead,
+		onConfigWrite:    opts.OnConfigWrite,
 		onBeforeShutdown: opts.OnBeforeShutdown,
 		onShutdown:       opts.OnShutdown,
 		rootCancel:       cancel,
@@ -176,7 +183,7 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 	}
 	// Intentionally omit WriteTimeout so long-running SSE streams are never severed.
 	s.httpSrv = &http.Server{
-		Handler:           s.buildRootHandler(gwHandler),
+		Handler:           s.buildRootHandler(gwHandler, opts.WebUIHandler),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return rootCtx },
@@ -257,12 +264,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.stopErr
 }
 
-func (s *Server) buildRootHandler(gw http.Handler) http.Handler {
+func (s *Server) buildRootHandler(gw, ui http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_internal/health", s.handleHealth)
 	mux.HandleFunc("POST /_internal/shutdown", s.handleShutdown)
 	mux.HandleFunc("POST /_internal/reload", s.handleReload)
 	mux.HandleFunc("POST /_internal/cooldown/reset", s.handleCooldownReset)
+	mux.HandleFunc("GET /_internal/config", s.handleConfigGet)
+	mux.HandleFunc("PUT /_internal/config", s.handleConfigPut)
+	if ui != nil {
+		mux.HandleFunc("GET /ui", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+		})
+		mux.Handle("/ui/", http.StripPrefix("/ui/", ui))
+	}
 	if gw != nil {
 		mux.Handle("/", gw)
 	}

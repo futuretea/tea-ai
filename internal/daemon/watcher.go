@@ -119,6 +119,34 @@ func (w *ConfigWatcher) ReloadNow(force bool) (bool, error) {
 	return true, nil
 }
 
+// SaveRawCAS serializes an optimistic-concurrency config.yaml write and live
+// runtime application under applyMu so concurrent PUTs and watcher reloads
+// cannot apply snapshots out of order or trigger redundant reloads.
+func (w *ConfigWatcher) SaveRawCAS(
+	ifMatch string,
+	rawYAML []byte,
+	validateBeforeSave func(*config.Config) error,
+	onApplied func(*config.Config),
+) (string, error) {
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
+
+	next, newETag, err := config.SaveRawCAS(w.path, ifMatch, rawYAML, validateBeforeSave)
+	if err != nil {
+		return "", err
+	}
+	if onApplied != nil {
+		onApplied(next)
+	}
+	normalized := append([]byte(nil), rawYAML...)
+	if len(normalized) > 0 && normalized[len(normalized)-1] != '\n' {
+		normalized = append(normalized, '\n')
+	}
+	w.lastHash = sha256.Sum256(normalized)
+	w.hasHash = true
+	return newETag, nil
+}
+
 func (w *ConfigWatcher) readRaw(force bool) ([]byte, bool, error) {
 	if err := paths.RefuseSymlink(w.path); err != nil {
 		return nil, false, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, err.Error()).WithCause(err)

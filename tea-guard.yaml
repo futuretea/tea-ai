@@ -126,6 +126,7 @@ graph:
       from:
         - "internal/cli/**"
         - "internal/daemon/**"
+        - "internal/webui/**"
       except_from:
         - "**/*_test.go"
       to:

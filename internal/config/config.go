@@ -248,6 +248,10 @@ func decodeYAML(raw []byte) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid config.yaml: %v", err)).WithCause(err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "config.yaml must contain a single YAML document")
+	}
 	if cfg.Providers == nil {
 		cfg.Providers = map[string]ProviderConfig{}
 	}
