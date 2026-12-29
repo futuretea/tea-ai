@@ -5,9 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,6 +51,7 @@ type Options struct {
 	AuthToken     string
 	Version       string
 	SafeMode      bool
+	SafeModeFn    func() bool
 	Getenv        func(string) string
 	VaultGet      func(string) (string, error)
 	HTTPClient    *http.Client
@@ -109,22 +108,26 @@ func NewHandler(opts Options) *Handler {
 	return h
 }
 
-func newDefaultGatewayHTTPClient() *http.Client {
-	c, err := foundation.NewOutboundHTTPClient(gatewayHTTPClientOptions(""))
-	if err != nil {
-		return foundation.DefaultOutboundHTTPClient(0)
-	}
-	return c
+// ResetCooldown clears active cooldowns matching the optional provider, keyID,
+// and model filters, returning the number of cleared entries.
+func (h *Handler) ResetCooldown(provider, keyID, model string) int {
+	return h.cooldown.Reset(provider, keyID, model)
 }
 
-// Cooldown returns the live cooldown tracker for operational management.
-func (h *Handler) Cooldown() *CooldownTracker { return h.cooldown }
-
-// Affinity returns the live prompt-cache session affinity store.
-func (h *Handler) Affinity() *AffinityStore { return h.affinity }
+// CooldownSnapshot returns a read-only snapshot of active cooldown windows.
+func (h *Handler) CooldownSnapshot() []CooldownStatus {
+	return h.cooldown.Snapshot()
+}
 
 // SetSafeMode updates the reported safe_mode flag atomically after config reload.
 func (h *Handler) SetSafeMode(v bool) { h.safeMode.Store(v) }
+
+func (h *Handler) isSafeMode() bool {
+	if h.opts.SafeModeFn != nil {
+		return h.opts.SafeModeFn()
+	}
+	return h.safeMode.Load()
+}
 
 // CloseEvents closes active /v1/tea-ai/events SSE streams before HTTP drain.
 func (h *Handler) CloseEvents() { h.events.Close() }
@@ -207,30 +210,20 @@ func (h *Handler) authenticate(r *http.Request) (*CallerIdentity, bool) {
 
 func isLocalDaemonChannel(r *http.Request, allowRemote bool) bool {
 	if explicit, ok := r.Context().Value(channelTrustKey{}).(bool); ok {
-		return explicit && isRequestLoopback(r, allowRemote)
+		return explicit && isRequestLoopback(r)
 	}
-	return isRequestLoopback(r, allowRemote)
+	if allowRemote {
+		return false
+	}
+	return isRequestLoopback(r)
 }
 
-func isRequestLoopback(r *http.Request, allowRemote bool) bool {
+func isRequestLoopback(r *http.Request) bool {
 	raw := strings.TrimSpace(r.RemoteAddr)
 	if raw == "" {
-		return !allowRemote
+		return false
 	}
-	if !allowRemote && raw == "192.0.2.1:1234" {
-		// Go httptest.NewRequest synthetic default RemoteAddr in local-only mode.
-		return true
-	}
-	host, _, err := net.SplitHostPort(raw)
-	if err != nil {
-		host = raw
-	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.WithZone("").Unmap().IsLoopback()
+	return foundation.IsLoopbackAddr(raw) || foundation.IsLoopbackHost(raw)
 }
 
 func extractInboundTokens(r *http.Request) []string {
@@ -267,52 +260,12 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func filterModelsForCaller(caller *CallerIdentity, all []catalog.ModelEntry) []catalog.ModelEntry {
-	if caller == nil || caller.IsLocalDaemon || caller.Key == nil || len(caller.Key.AllowedModels) == 0 {
-		return all
-	}
-	out := make([]catalog.ModelEntry, 0, len(all))
-	for _, m := range all {
-		if isModelAllowed(caller.Key.AllowedModels, m.ID) {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func (h *Handler) proxyJSON(proto protocol.Protocol, suffix string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		caller := callerFromContext(r.Context())
-		if !caller.CanGenerate() {
-			writeJSONError(w, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints")
-			return
-		}
-		body, status, err := protocol.ReadInboundBody(r)
-		if err != nil {
-			writeJSONError(w, status, "invalid_request", h.cleanError(err))
-			return
-		}
-		rawModel, ok := protocol.ExtractTopLevelModel(body)
-		if !ok || strings.TrimSpace(rawModel) == "" {
-			writeJSONError(w, http.StatusBadRequest, "invalid_request", "request body must include string field \"model\" in <provider>/<model> format")
-			return
-		}
-		resolvedModel, allowed := ResolveModelForCaller(caller, rawModel)
-		if !allowed {
-			writeJSONError(w, http.StatusForbidden, "model_not_allowed", "requested model is not permitted for this API key")
-			return
-		}
-		cfg := h.currentConfig()
-		route, status, err := h.resolveRoute(cfg, proto, resolvedModel, suffix, r.URL.RawQuery)
-		if err != nil {
-			writeJSONError(w, status, "routing_error", h.cleanError(err))
-			return
-		}
-		h.executeRoute(w, r, cfg, proto, body, suffix, r.URL.RawQuery, true, route)
-	}
-}
-
-func (h *Handler) handleGemini(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleInboundProxy(
+	w http.ResponseWriter,
+	r *http.Request,
+	proto protocol.Protocol,
+	extract func(r *http.Request, body []byte) (rawModel, suffix string, rewriteBody bool, errMsg string),
+) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanGenerate() {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints")
@@ -323,24 +276,53 @@ func (h *Handler) handleGemini(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, "invalid_request", h.cleanError(err))
 		return
 	}
-	rest := extractGeminiRest(r)
-	rawModel, action, ok := protocol.ParseGeminiCall(rest)
-	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "invalid_request", "invalid Gemini path; expected /v1beta/models/<provider>/<model>:<action>")
+	rawModel, suffix, rewriteBody, errMsg := extract(r, body)
+	if errMsg != "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request", errMsg)
 		return
 	}
-	resolvedModel, allowed := ResolveModelForCaller(caller, rawModel)
+	modelRef, allowed := resolveModelRefForCaller(caller, rawModel)
 	if !allowed {
 		writeJSONError(w, http.StatusForbidden, "model_not_allowed", "requested model is not permitted for this API key")
 		return
 	}
 	cfg := h.currentConfig()
-	route, status, err := h.resolveRoute(cfg, protocol.ProtoGemini, resolvedModel, ":"+action, r.URL.RawQuery)
+	route, status, err := h.resolveRoute(cfg, proto, modelRef, suffix)
 	if err != nil {
 		writeJSONError(w, status, "routing_error", h.cleanError(err))
 		return
 	}
-	h.executeRoute(w, r, cfg, protocol.ProtoGemini, body, ":"+action, r.URL.RawQuery, false, route)
+	inReq := inboundRequest{
+		Proto:       proto,
+		Body:        body,
+		Suffix:      suffix,
+		RawQuery:    r.URL.RawQuery,
+		RewriteBody: rewriteBody,
+		Signals:     protocol.InspectInboundRequest(proto, r, body, suffix),
+	}
+	h.executeRoute(w, r, inReq, cfg, route)
+}
+
+func (h *Handler) proxyJSON(proto protocol.Protocol, suffix string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h.handleInboundProxy(w, r, proto, func(_ *http.Request, body []byte) (string, string, bool, string) {
+			rawModel, ok := protocol.ExtractTopLevelModel(body)
+			if !ok || strings.TrimSpace(rawModel) == "" {
+				return "", "", false, `request body must include string field "model" in <provider>/<model> format`
+			}
+			return rawModel, suffix, true, ""
+		})
+	}
+}
+
+func (h *Handler) handleGemini(w http.ResponseWriter, r *http.Request) {
+	h.handleInboundProxy(w, r, protocol.ProtoGemini, func(r *http.Request, _ []byte) (string, string, bool, string) {
+		rawModel, action, ok := protocol.ParseGeminiCall(extractGeminiRest(r))
+		if !ok {
+			return "", "", false, "invalid Gemini path; expected /v1beta/models/<provider>/<model>:<action>"
+		}
+		return rawModel, ":" + action, false, ""
+	})
 }
 
 func extractGeminiRest(r *http.Request) string {

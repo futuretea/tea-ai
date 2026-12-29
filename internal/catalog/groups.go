@@ -112,22 +112,24 @@ func providerHasActiveKey(p config.ProviderConfig, keyFilter string) bool {
 func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[string]config.ProviderConfig, byID map[string]ModelEntry) ModelEntry {
 	var acc groupMetaAcc
 	for _, member := range g.Members {
-		base, keyFilter, _ := strings.Cut(strings.TrimSpace(member), "#")
-		provID, modelID, _ := strings.Cut(base, "/")
-		rawProv := providers[provID]
-		if ValidateEffectiveProvider(provID, rawProv) != nil {
+		gm, err := config.ParseGroupMember(member)
+		if err != nil {
 			continue
 		}
-		p := ApplyPresetDefaults(rawProv)
-		if !p.IsEnabled() || !providerHasActiveKey(p, keyFilter) {
+		rawProv, exists := providers[gm.ProviderID]
+		if !exists || config.ValidateProvider(gm.ProviderID, rawProv) != nil {
 			continue
 		}
-		if m, ok := byID[strings.ToLower(base)]; ok {
+		p := rawProv.Effective()
+		if !p.IsEnabled() || !providerHasActiveKey(p, gm.KeyID) {
+			continue
+		}
+		if m, ok := byID[strings.ToLower(gm.ProviderID+"/"+gm.ModelID)]; ok {
 			acc.mergeEndpoints(m.NativeEndpoints)
 			acc.mergeEntry(m)
 		} else {
-			acc.mergeEndpoints(resolveModelNativeEndpoints(modelID, nil, NativeEndpointsFor(p.Endpoints)))
-			acc.mergeStatic(modelID)
+			acc.mergeEndpoints(resolveModelNativeEndpoints(gm.ModelID, nil, NativeEndpointsFor(p.Endpoints)))
+			acc.mergeStatic(gm.ModelID)
 		}
 	}
 

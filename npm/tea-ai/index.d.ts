@@ -8,6 +8,44 @@ export interface DaemonMeta {
   readonly version?: string;
 }
 
+export interface OpenRouterPricingLike {
+  readonly prompt?: string | number;
+  readonly completion?: string | number;
+  readonly input_cache_read?: string | number;
+  readonly input_cache_write?: string | number;
+}
+
+export interface TeaAIModelEntry {
+  readonly id: string;
+  readonly owned_by?: string;
+  readonly display_name?: string;
+  readonly name?: string;
+  readonly context_length?: number;
+  readonly context_window?: number;
+  readonly max_input_tokens?: number;
+  readonly max_output_tokens?: number;
+  readonly reasoning?: boolean;
+  readonly reasoning_levels?: readonly string[];
+  readonly supported_reasoning_levels?: readonly { readonly effort?: string }[];
+  readonly modalities?: { readonly input?: readonly string[] };
+  readonly native_endpoints?: readonly string[];
+  readonly pricing?: OpenRouterPricingLike;
+}
+
+export interface PiModelCost {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}
+
+export type ThinkingLevelMap = Partial<Record<"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max", string | null>>;
+
+export interface ActiveTeaAIModel {
+  readonly modelId: string;
+  readonly viaRoute?: string;
+}
+
 export interface TeaAIPiModel {
   readonly id: string;
   readonly name: string;
@@ -16,10 +54,10 @@ export interface TeaAIPiModel {
   readonly baseUrl: string;
   readonly reasoning: boolean;
   readonly input: readonly ("text" | "image")[];
-  readonly cost: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number };
+  readonly cost: PiModelCost;
   readonly contextWindow: number;
   readonly maxTokens: number;
-  readonly thinkingLevelMap?: Record<string, string | null | undefined>;
+  readonly thinkingLevelMap?: ThinkingLevelMap;
   readonly compat?: Record<string, unknown>;
   readonly teaAIOwnedBy?: string;
 }
@@ -132,7 +170,7 @@ export const SUPPORTED_TARGETS: readonly SupportedTarget[];
 
 export function resolveBinaryPath(opts?: ResolveBinaryOptions): string | null;
 export function resolveHomeDir(env?: NodeJS.ProcessEnv): string;
-export function isGatewayInitialized(homeDir: string): boolean;
+export function isGatewayInitialized(homeDir: string, env?: NodeJS.ProcessEnv): boolean;
 export function readDaemonMeta(homeDir: string): DaemonMeta | null;
 export function isOlderDaemonVersion(runningVersion: string | undefined, expectedVersion: string | undefined): boolean;
 export function normalizeRoot(raw: string | undefined): string | undefined;
@@ -141,12 +179,12 @@ export function selectNativeProtocol(nativeEndpoints: readonly string[] | undefi
 export function baseUrlFor(root: string, endpoint: "root" | "v1" | "v1beta"): string;
 export function normalizeModelForGateway<T extends { readonly api?: string; readonly baseUrl?: string }>(model: T, root: string): T;
 export function perTokenToPerMillion(raw: unknown): number;
-export function parseModelCost(pricing: Record<string, unknown> | undefined): TeaAIPiModel["cost"];
+export function parseModelCost(pricing: OpenRouterPricingLike | undefined): PiModelCost;
 export function asksAdaptively(modelId: string): boolean;
-export function buildThinkingLevelMap(efforts: readonly string[], allowImplicitOff: boolean): Record<string, string | null | undefined> | undefined;
-export function toPiModel(entry: Record<string, unknown>, root: string): TeaAIPiModel | undefined;
-export function toPiModels(entries: readonly Record<string, unknown>[], root: string): TeaAIPiModel[];
-export function resolveActiveTeaAIModel(ctx: unknown): { readonly modelId: string; readonly viaRoute?: string } | undefined;
+export function buildThinkingLevelMap(efforts: readonly string[], allowImplicitOff: boolean): ThinkingLevelMap | undefined;
+export function toPiModel(entry: TeaAIModelEntry, root: string): TeaAIPiModel | undefined;
+export function toPiModels(entries: readonly TeaAIModelEntry[], root: string): TeaAIPiModel[];
+export function resolveActiveTeaAIModel(ctx: unknown): ActiveTeaAIModel | undefined;
 export function buildAICompletions(prefix: string): Array<{ value: string; label?: string }> | null;
 export function buildTeaAIProviderBlock(params: { readonly root: string; readonly models: readonly TeaAIPiModel[]; readonly authMode: { readonly kind: "local-daemon" | "stored-credential" } | { readonly kind: "env"; readonly envVar?: string } }): Record<string, unknown>;
 export function syncTeaAIModelsJson(params: { readonly agentDir: string; readonly root: string; readonly models: readonly TeaAIPiModel[]; readonly authMode: { readonly kind: "local-daemon" | "stored-credential" } | { readonly kind: "env"; readonly envVar?: string } }): Promise<{ readonly path: string; readonly models: number; readonly changed: boolean }>;

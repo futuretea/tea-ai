@@ -75,6 +75,11 @@ func sqliteDSN(dbPath string) string {
 	return u.String()
 }
 
+// DBPath returns the canonical usage ledger SQLite database path under homeDir.
+func DBPath(homeDir string) string {
+	return filepath.Join(homeDir, "usage.db")
+}
+
 // Open enforces anti-symlink + 0700 parent dir, opens zero-CGO modernc.org/sqlite
 // with WAL and busy_timeout(5000), secures 0600 mode, migrates schema, and starts
 // the async usage writer goroutine.

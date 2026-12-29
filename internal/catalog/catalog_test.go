@@ -341,7 +341,7 @@ func TestValidateEffectiveProvidersRejectsRemotePresetNone(t *testing.T) {
 		Preset: "openai",
 		APIKey: "none",
 	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err == nil {
+	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected preset=openai + api_key=none without allow_unauthenticated_remote to be rejected")
 	}
 
@@ -350,7 +350,7 @@ func TestValidateEffectiveProvidersRejectsRemotePresetNone(t *testing.T) {
 		Preset: "openai",
 		Keys:   []config.KeyAccountConfig{{ID: "k1", APIKey: "none"}},
 	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err == nil {
+	if err := cfg.Validate(); err == nil {
 		t.Fatalf("expected preset=openai + keys[0]=none without allow_unauthenticated_remote to be rejected")
 	}
 
@@ -382,7 +382,7 @@ func TestValidateEffectiveProvidersRejectsRemotePresetNone(t *testing.T) {
 		Preset: "ollama",
 		APIKey: "none",
 	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected opt-in remote preset and loopback ollama preset to pass: %v", err)
 	}
 }
@@ -474,5 +474,36 @@ func TestCatalogGroupPrecisionAndAnthropicFetchHeadersAndKeyError(t *testing.T) 
 	}
 	if vg := byID["group/vision-g"]; vg.Modalities == nil || !slices.Equal(vg.Modalities.Input, []string{"text", "image"}) {
 		t.Fatalf("group/vision-g lost image modality: %+v", vg.Modalities)
+	}
+}
+
+func TestResolvePricingDistinguishesExplicitFreeFromUnknown(t *testing.T) {
+	if p, known := catalog.ResolvePricing("unknown-custom-model-xyz", nil); known || p != (catalog.PricePerMillion{}) {
+		t.Fatalf("ResolvePricing(unknown) = (%+v, %v), want zero and known=false", p, known)
+	}
+
+	zero := 0.0
+	freeOverrides := map[string]config.ModelOverride{
+		"unknown-custom-model-xyz": {
+			Pricing: &config.ModelPricingOverride{Input: &zero, Output: &zero},
+		},
+	}
+	if p, known := catalog.ResolvePricing("unknown-custom-model-xyz", freeOverrides); !known || p.Input != 0 || p.Output != 0 {
+		t.Fatalf("ResolvePricing(explicit $0) = (%+v, %v), want $0 and known=true", p, known)
+	}
+
+	emptyOverrides := map[string]config.ModelOverride{
+		"unknown-custom-model-xyz": {Pricing: &config.ModelPricingOverride{}},
+	}
+	if _, known := catalog.ResolvePricing("unknown-custom-model-xyz", emptyOverrides); known {
+		t.Fatalf("ResolvePricing(empty override struct) reported known=true, want false")
+	}
+
+	customOut := 20.0
+	merged, known := catalog.ResolvePricing("claude-sonnet-4-6", map[string]config.ModelOverride{
+		"Claude-Sonnet-4-6": {Pricing: &config.ModelPricingOverride{Output: &customOut}},
+	})
+	if !known || merged.Input != 3.0 || merged.Output != 20.0 {
+		t.Fatalf("ResolvePricing(merged) = (%+v, %v), want Input=3.0 Output=20.0 known=true", merged, known)
 	}
 }

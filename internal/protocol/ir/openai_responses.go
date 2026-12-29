@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// ParseOpenAIResponsesRequest decodes an OpenAI Responses API JSON request into star IR.
-func ParseOpenAIResponsesRequest(body []byte) (*Request, error) {
+func parseOpenAIResponsesRequest(body []byte) (*Request, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse openai responses request: %w", err)
@@ -159,8 +158,7 @@ func parseResponsesTools(raw any) []ToolDef {
 	return out
 }
 
-// BuildOpenAIResponsesRequest encodes star IR into an OpenAI Responses API JSON request.
-func BuildOpenAIResponsesRequest(req *Request) ([]byte, error) {
+func buildOpenAIResponsesRequest(req *Request) ([]byte, error) {
 	aligned := AlignMessages(req.Messages, "openai", false)
 	input := make([]any, 0, len(aligned))
 	for _, m := range aligned {
@@ -256,8 +254,7 @@ func splitResponsesMessageParts(parts []ContentPart, textType string) ([]any, []
 	return content, extra
 }
 
-// DecodeOpenAIResponsesResponse decodes a non-streaming OpenAI Responses JSON payload into star IR.
-func DecodeOpenAIResponsesResponse(body []byte) (*Response, error) {
+func decodeOpenAIResponsesResponse(body []byte) (*Response, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode openai responses response: %w", err)
@@ -298,8 +295,7 @@ func DecodeOpenAIResponsesResponse(body []byte) (*Response, error) {
 	return res, nil
 }
 
-// EncodeOpenAIResponsesResponse encodes star IR Response into OpenAI Responses JSON.
-func EncodeOpenAIResponsesResponse(res *Response) ([]byte, error) {
+func encodeOpenAIResponsesResponse(res *Response) ([]byte, error) {
 	output := make([]any, 0, len(res.Parts))
 	var msgContent []any
 	for _, p := range res.Parts {
@@ -339,39 +335,6 @@ func EncodeOpenAIResponsesResponse(res *Response) ([]byte, error) {
 		"usage":  encodeResponsesUsage(res.Usage),
 	}
 	return json.Marshal(payload)
-}
-
-func decodeResponsesUsage(raw any) Usage {
-	u, ok := raw.(map[string]any)
-	if !ok {
-		return Usage{}
-	}
-	inTotal := int64(intFromAny(u["input_tokens"]))
-	out := int64(intFromAny(u["output_tokens"]))
-	var cached, reasoning int64
-	if id, ok := u["input_tokens_details"].(map[string]any); ok {
-		cached = int64(intFromAny(id["cached_tokens"]))
-	}
-	if od, ok := u["output_tokens_details"].(map[string]any); ok {
-		reasoning = int64(intFromAny(od["reasoning_tokens"]))
-	}
-	return Usage{InputTokens: max(inTotal-cached, 0), OutputTokens: out, CacheReadTokens: cached, ReasoningTokens: reasoning}
-}
-
-func encodeResponsesUsage(u Usage) map[string]any {
-	inTotal := u.InputTokens + u.CacheReadTokens
-	out := map[string]any{
-		"input_tokens":  inTotal,
-		"output_tokens": u.OutputTokens,
-		"total_tokens":  inTotal + u.OutputTokens,
-	}
-	if u.CacheReadTokens > 0 {
-		out["input_tokens_details"] = map[string]any{"cached_tokens": u.CacheReadTokens}
-	}
-	if u.ReasoningTokens > 0 {
-		out["output_tokens_details"] = map[string]any{"reasoning_tokens": u.ReasoningTokens}
-	}
-	return out
 }
 
 func extractResponsesSummary(raw any) string {

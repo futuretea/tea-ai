@@ -3,10 +3,8 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -88,6 +86,10 @@ type Server struct {
 // Start enforces loopback-only binding unless AllowRemote is explicitly opted in,
 // acquires daemon.lock, binds TCP BEFORE publishing 0600 daemon.json, and serves.
 func Start(ctx context.Context, opts StartOptions) (*Server, error) {
+	return startWithHook(ctx, opts, nil)
+}
+
+func startWithHook(ctx context.Context, opts StartOptions, afterInit func(*Server) error) (*Server, error) {
 	if !IsLoopbackListenAddr(opts.ListenAddr) && !opts.AllowRemote {
 		return nil, foundation.NewError(
 			foundation.ExitSecurity,
@@ -106,7 +108,7 @@ func Start(ctx context.Context, opts StartOptions) (*Server, error) {
 		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("acquire daemon lock: %v", err)).WithCause(err)
 	}
 
-	srv, err := startLocked(ctx, opts, lock)
+	srv, err := startLocked(ctx, opts, lock, afterInit)
 	if err != nil {
 		_ = lock.Unlock()
 		return nil, err
@@ -114,7 +116,7 @@ func Start(ctx context.Context, opts StartOptions) (*Server, error) {
 	return srv, nil
 }
 
-func startLocked(ctx context.Context, opts StartOptions, lock *paths.FileLock) (*Server, error) {
+func startLocked(ctx context.Context, opts StartOptions, lock *paths.FileLock, afterInit func(*Server) error) (*Server, error) {
 	token, err := resolveOrGenerateToken(opts.AuthToken)
 	if err != nil {
 		return nil, err
@@ -128,24 +130,30 @@ func startLocked(ctx context.Context, opts StartOptions, lock *paths.FileLock) (
 		_ = ln.Close()
 		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("listen local control port: %v", err)).WithCause(err)
 	}
-	meta := Meta{
-		PID:       os.Getpid(),
-		Addr:      ctrlAddr,
-		Token:     token,
-		Version:   opts.Version,
-		StartedAt: time.Now().UTC(),
-	}
+	meta := Meta{PID: os.Getpid(), Addr: ctrlAddr, Token: token, Version: opts.Version, StartedAt: time.Now().UTC()}
 	if err := writeMeta(opts.HomeDir, meta); err != nil {
-		_ = ln.Close()
-		if ctrlLn != nil {
-			_ = ctrlLn.Close()
-		}
+		closeListeners(ln, ctrlLn)
 		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("write daemon.json: %v", err)).WithCause(err)
 	}
 
 	s := newRunningServer(ctx, opts, lock, ln, ctrlLn, meta)
+	if afterInit != nil {
+		if err := afterInit(s); err != nil {
+			s.rootCancel()
+			closeListeners(ln, ctrlLn)
+			removeMeta(opts.HomeDir)
+			return nil, err
+		}
+	}
 	go s.serveLoop()
 	return s, nil
+}
+
+func closeListeners(ln, ctrlLn net.Listener) {
+	_ = ln.Close()
+	if ctrlLn != nil {
+		_ = ctrlLn.Close()
+	}
 }
 
 func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLock, ln, ctrlLn net.Listener, meta Meta) *Server {
@@ -188,9 +196,7 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		serveDone:        make(chan struct{}),
 		stopped:          make(chan struct{}),
 	}
-	if mgmtSecret != "" {
-		s.mgmtHash = sha256.Sum256([]byte(mgmtSecret))
-	}
+	s.initSecrets(meta.Token, mgmtSecret)
 	var gwHandler http.Handler
 	if opts.BuildHandler != nil {
 		gwHandler = opts.BuildHandler(meta.Token)
@@ -205,8 +211,27 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 	return s
 }
 
+func (s *Server) initSecrets(token, mgmtSecret string) {
+	if s.redactor != nil {
+		s.redactor.Add(token)
+	}
+	if mgmtSecret != "" {
+		s.mgmtHash = sha256.Sum256([]byte(mgmtSecret))
+		if s.redactor != nil {
+			s.redactor.Add(mgmtSecret)
+		}
+	}
+}
+
 func (s *Server) Meta() Meta         { return s.meta }
 func (s *Server) ListenAddr() string { return s.listenAddr }
+
+// EffectiveSafeMode reports whether remote management mutations are currently blocked.
+func (s *Server) EffectiveSafeMode() bool {
+	s.mgmtMu.RLock()
+	defer s.mgmtMu.RUnlock()
+	return s.effectiveSafe
+}
 
 // UpdateManagementConfig atomically rotates management secret, safe mode,
 // and optional trusted_proxies CIDRs on config reload.
@@ -217,6 +242,9 @@ func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool, truste
 	if trimmed != "" {
 		s.mgmtHash = sha256.Sum256([]byte(trimmed))
 		s.hasMgmtSecret = true
+		if s.redactor != nil {
+			s.redactor.Add(trimmed)
+		}
 	} else {
 		s.mgmtHash = [32]byte{}
 		s.hasMgmtSecret = false
@@ -313,83 +341,4 @@ func (s *Server) wrapGatewayChannel(gw http.Handler) http.Handler {
 		}
 		gw.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeManagement(w, r, false) {
-		return
-	}
-	s.mgmtMu.RLock()
-	safeMode := s.effectiveSafe
-	s.mgmtMu.RUnlock()
-	writeStatusJSON(w, http.StatusOK, HealthStatus{
-		Status:    "ok",
-		PID:       s.meta.PID,
-		Addr:      s.meta.Addr,
-		Version:   s.meta.Version,
-		SafeMode:  safeMode,
-		StartedAt: s.meta.StartedAt,
-	})
-}
-
-func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeManagement(w, r, true) {
-		return
-	}
-	writeStatusJSON(w, http.StatusAccepted, map[string]string{"status": "stopping"})
-	go func() {
-		_ = s.Shutdown(context.Background())
-	}()
-}
-
-func (s *Server) cleanError(err error) string {
-	if err == nil {
-		return ""
-	}
-	if s.redactor != nil {
-		return s.redactor.Text(err.Error())
-	}
-	return redact.Text(err.Error())
-}
-
-func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeManagement(w, r, true) {
-		return
-	}
-	if s.onReload == nil {
-		writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": false})
-		return
-	}
-	changed, err := s.onReload(r.Context())
-	if err != nil {
-		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": s.cleanError(err)})
-		return
-	}
-	writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": changed})
-}
-
-func (s *Server) handleCooldownReset(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeManagement(w, r, true) {
-		return
-	}
-	var payload struct {
-		Provider string `json:"provider"`
-		KeyID    string `json:"key_id"`
-		Model    string `json:"model"`
-	}
-	if r.Body != nil {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
-			writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
-			return
-		}
-	}
-	cleared := 0
-	if s.onCooldownReset != nil {
-		cleared = s.onCooldownReset(
-			strings.TrimSpace(payload.Provider),
-			strings.TrimSpace(payload.KeyID),
-			strings.TrimSpace(payload.Model),
-		)
-	}
-	writeStatusJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }

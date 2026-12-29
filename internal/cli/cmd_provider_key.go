@@ -7,7 +7,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
@@ -94,20 +93,29 @@ func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg 
 		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", opts.providerID))
 	}
 
-	planned := plannedSlotKeyRef(opts)
-	slot := buildKeySlotConfig(opts, planned)
-	prov.Keys = upsertKeySlot(prov.Keys, slot)
-	cfg.Providers[opts.providerID] = prov
-	if err := cfg.Validate(); err != nil {
+	keySrc := keyRefSource{
+		noAuth:      opts.noAuth,
+		apiKeyEnv:   opts.apiKeyEnv,
+		apiKeyStdin: opts.apiKeyStdin,
+		secretID:    opts.providerID + "/" + opts.keyID,
+	}
+	slot := buildKeySlotConfig(opts, planKeyRef(keySrc))
+	prov.Keys = upsertKeySlot(append([]config.KeyAccountConfig(nil), prov.Keys...), slot)
+	if err := config.ValidateProvider(opts.providerID, prov); err != nil {
 		return err
 	}
-	if err := catalog.ValidateEffectiveProvider(opts.providerID, prov); err != nil {
+	if _, err := storeKeyRefSecret(ctx, home, keySrc, ioCfg); err != nil {
 		return err
 	}
-	if _, err := storeSlotSecret(ctx, home, opts, ioCfg); err != nil {
-		return err
-	}
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
+	if _, err := config.UpdateFile(cfgPath, func(cur *config.Config) error {
+		curProv, ok := cur.Providers[opts.providerID]
+		if !ok {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", opts.providerID))
+		}
+		curProv.Keys = upsertKeySlot(curProv.Keys, slot)
+		cur.Providers[opts.providerID] = curProv
+		return nil
+	}); err != nil {
 		return err
 	}
 	if jsonMode {
@@ -119,16 +127,6 @@ func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Added key %s/%s (%s)\n", opts.providerID, opts.keyID, slot.APIKey)
 	return err
-}
-
-func plannedSlotKeyRef(opts providerKeyAddOpts) string {
-	if opts.noAuth {
-		return "none"
-	}
-	if envName := strings.TrimSpace(opts.apiKeyEnv); envName != "" {
-		return fmt.Sprintf("${%s}", envName)
-	}
-	return fmt.Sprintf("vault:%s/%s", opts.providerID, opts.keyID)
 }
 
 func buildKeySlotConfig(opts providerKeyAddOpts, keyRef string) config.KeyAccountConfig {
@@ -160,29 +158,6 @@ func upsertKeySlot(slots []config.KeyAccountConfig, slot config.KeyAccountConfig
 		}
 	}
 	return append(slots, slot)
-}
-
-func storeSlotSecret(ctx context.Context, home string, opts providerKeyAddOpts, ioCfg IO) (string, error) {
-	if opts.noAuth {
-		return "none", nil
-	}
-	if envName := strings.TrimSpace(opts.apiKeyEnv); envName != "" {
-		return fmt.Sprintf("${%s}", envName), nil
-	}
-	secret, err := readSecretKey(opts.apiKeyStdin, ioCfg)
-	if err != nil {
-		return "", err
-	}
-	ioCfg.Redactor.Add(secret)
-	v, err := openVaultForCLI(ctx, home, "", ioCfg)
-	if err != nil {
-		return "", err
-	}
-	secretID := opts.providerID + "/" + opts.keyID
-	if err := v.Set(ctx, secretID, secret); err != nil {
-		return "", err
-	}
-	return "vault:" + secretID, nil
 }
 
 func runProviderKeyList(args []string, jsonMode bool, ioCfg IO) error {
@@ -225,21 +200,25 @@ func runProviderKeyRemove(ctx context.Context, args []string, jsonMode bool, ioC
 	if err != nil {
 		return err
 	}
-	cfg, err := config.LoadFile(cfgPath)
-	if err != nil {
+	if err := requireConfigExists(cfgPath); err != nil {
 		return err
 	}
-	prov, exists := cfg.Providers[provID]
-	if !exists {
-		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", provID))
-	}
-	kept, removedRef, found := removeKeySlot(prov.Keys, keyID)
-	if !found {
-		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("key %q not found on provider %q", keyID, provID))
-	}
-	prov.Keys = kept
-	cfg.Providers[provID] = prov
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
+	var removedRef string
+	cfg, err := config.UpdateFile(cfgPath, func(cur *config.Config) error {
+		prov, exists := cur.Providers[provID]
+		if !exists {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", provID))
+		}
+		kept, ref, found := removeKeySlot(prov.Keys, keyID)
+		if !found {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("key %q not found on provider %q", keyID, provID))
+		}
+		removedRef = ref
+		prov.Keys = kept
+		cur.Providers[provID] = prov
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if err := cleanupUnusedVaultSecret(ctx, home, cfg, removedRef, ioCfg); err != nil {

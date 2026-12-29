@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// ParseOpenAIChatRequest decodes an OpenAI Chat Completions JSON request into star IR.
-func ParseOpenAIChatRequest(body []byte) (*Request, error) {
+func parseOpenAIChatRequest(body []byte) (*Request, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse openai chat request: %w", err)
@@ -197,8 +196,7 @@ func parseOpenAIToolChoice(raw any) *ToolChoice {
 	return nil
 }
 
-// BuildOpenAIChatRequest encodes star IR into an OpenAI Chat Completions JSON request.
-func BuildOpenAIChatRequest(req *Request) ([]byte, error) {
+func buildOpenAIChatRequest(req *Request) ([]byte, error) {
 	aligned := AlignMessages(req.Messages, "openai", false)
 	msgs := make([]any, 0, len(req.System)+len(aligned))
 	for _, sys := range req.System {

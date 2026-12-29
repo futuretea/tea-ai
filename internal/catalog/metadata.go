@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/futuretea/tea-ai/internal/config"
 )
 
 //go:embed data/models_snapshot.json
@@ -76,6 +78,45 @@ func LookupMetadata(modelID string) (ModelMetadata, bool) {
 		return m, true
 	}
 	return ModelMetadata{}, false
+}
+
+// ResolvePricing merges embedded model pricing metadata with provider-level
+// model overrides. known is true when either metadata or an explicit override
+// supplies pricing (distinguishing an explicit $0 free model from unknown pricing).
+func ResolvePricing(modelID string, overrides map[string]config.ModelOverride) (PricePerMillion, bool) {
+	var out PricePerMillion
+	known := false
+	if meta, ok := LookupMetadata(modelID); ok && meta.Pricing != nil {
+		out = *meta.Pricing
+		known = true
+	}
+	if ov, ok := config.LookupModelOverride(overrides, modelID); ok && ov.Pricing != nil {
+		if applyPricingOverride(&out, ov.Pricing) {
+			known = true
+		}
+	}
+	return out, known
+}
+
+func applyPricingOverride(dst *PricePerMillion, ov *config.ModelPricingOverride) bool {
+	applied := false
+	if ov.Input != nil {
+		dst.Input = *ov.Input
+		applied = true
+	}
+	if ov.Output != nil {
+		dst.Output = *ov.Output
+		applied = true
+	}
+	if ov.CacheRead != nil {
+		dst.CacheRead = *ov.CacheRead
+		applied = true
+	}
+	if ov.CacheWrite != nil {
+		dst.CacheWrite = *ov.CacheWrite
+		applied = true
+	}
+	return applied
 }
 
 // FormatPerTokenDecimal converts USD-per-1M-tokens into an exact plain decimal

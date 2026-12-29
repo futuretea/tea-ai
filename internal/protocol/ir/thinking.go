@@ -113,13 +113,6 @@ func effortFromBudget(budget int) string {
 	return "high"
 }
 
-var nativeThinkingAppliers = map[Protocol]func(map[string]any, *ThinkingSpec){
-	ProtoOpenAIChat:        applyThinkingOpenAIChat,
-	ProtoOpenAIResponses:   applyThinkingOpenAIResponses,
-	ProtoAnthropicMessages: applyThinkingAnthropic,
-	ProtoGemini:            applyThinkingGemini,
-}
-
 // ApplyThinkingToNativeJSON injects a model-suffix ThinkingSpec directly into
 // a native-passthrough JSON request body without running full star-IR translation.
 func ApplyThinkingToNativeJSON(proto Protocol, body []byte, spec *ThinkingSpec) ([]byte, error) {
@@ -130,8 +123,8 @@ func ApplyThinkingToNativeJSON(proto Protocol, body []byte, spec *ThinkingSpec) 
 	if !ok {
 		return body, nil
 	}
-	if fn, ok := nativeThinkingAppliers[proto]; ok {
-		fn(root, spec)
+	if codec, ok := protocolCodecs[proto]; ok && codec.applyNativeThinking != nil {
+		codec.applyNativeThinking(root, spec)
 	}
 	return json.Marshal(root)
 }

@@ -88,6 +88,8 @@ exit 1
       assert.equal(mainPkg.optionalDependencies[t.pkg], "0.5.0");
     }
     assert.ok(fs.existsSync(path.join(mainDir, "index.d.ts")));
+    assert.ok(fs.existsSync(path.join(mainDir, "targets.mjs")));
+    assert.ok(mainPkg.files.includes("targets.mjs"));
     for (const mjs of ["fs-atomic.mjs", "daemon-client.mjs", "catalog.mjs", "models-json.mjs", "footer.mjs", "commands.mjs", "tea-ai-ext.mjs"]) {
       assert.ok(fs.existsSync(path.join(mainDir, "ext", mjs)), `missing ${mjs}`);
     }
@@ -96,6 +98,7 @@ exit 1
     const mod = await import(`${pathToFileURL(path.join(mainDir, "index.mjs")).href}?t=${Date.now()}`);
     assert.equal(mod.PACKAGE_VERSION, "0.5.0");
     assert.equal(mod.SUPPORTED_TARGETS.length, 5);
+    assert.deepEqual(mod.SUPPORTED_TARGETS, ALL_TARGETS);
     assert.equal(mod.perTokenToPerMillion("0.0000003"), 0.3);
 
     // 3. Binary resolution across platforms (including win32 .exe and TEA_AI_BIN override).

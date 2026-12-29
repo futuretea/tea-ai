@@ -6,8 +6,7 @@ import (
 	"fmt"
 )
 
-// DecodeAnthropicResponse decodes a non-streaming Anthropic Messages response into star IR.
-func DecodeAnthropicResponse(body []byte) (*Response, error) {
+func decodeAnthropicResponse(body []byte) (*Response, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode anthropic response: %w", err)
@@ -30,36 +29,42 @@ func DecodeAnthropicResponse(body []byte) (*Response, error) {
 	return res, nil
 }
 
-// EncodeAnthropicResponse encodes star IR Response into Anthropic Messages JSON.
-func EncodeAnthropicResponse(res *Response) ([]byte, error) {
+func encodeAnthropicResponse(res *Response) ([]byte, error) {
 	blocks := buildAnthropicBlocks(res.Parts, false)
 	if len(blocks) == 0 {
 		blocks = []any{map[string]any{"type": "text", "text": ""}}
 	}
-	out := map[string]any{
+	return json.Marshal(map[string]any{
 		"id":            defaultRespID(res.ID, "msg_"),
 		"type":          "message",
 		"role":          "assistant",
 		"model":         res.Model,
 		"content":       blocks,
-		"stop_reason":   anthropicStopReason(res.StopReason),
+		"stop_reason":   normalizeAnthropicStop(res.StopReason),
 		"stop_sequence": nil,
 		"usage":         encodeAnthropicUsage(res.Usage),
+	})
+}
+
+func decodeAnthropicUsageObs(raw any) (usageObservation, bool) {
+	u, ok := raw.(map[string]any)
+	if !ok {
+		return usageObservation{}, false
 	}
-	return json.Marshal(out)
+	return usageObservation{
+		hasDirectInput: true,
+		directInput:    int64(intFromAny(u["input_tokens"])),
+		outputTokens:   int64(intFromAny(u["output_tokens"])),
+		cacheRead:      int64(intFromAny(u["cache_read_input_tokens"])),
+		cacheWrite:     int64(intFromAny(u["cache_creation_input_tokens"])),
+	}, true
 }
 
 func decodeAnthropicUsage(raw any) Usage {
-	u, ok := raw.(map[string]any)
-	if !ok {
-		return Usage{}
+	if obs, ok := decodeAnthropicUsageObs(raw); ok {
+		return obs.toUsage()
 	}
-	return Usage{
-		InputTokens:      int64(intFromAny(u["input_tokens"])),
-		OutputTokens:     int64(intFromAny(u["output_tokens"])),
-		CacheReadTokens:  int64(intFromAny(u["cache_read_input_tokens"])),
-		CacheWriteTokens: int64(intFromAny(u["cache_creation_input_tokens"])),
-	}
+	return Usage{}
 }
 
 func encodeAnthropicUsage(u Usage) map[string]any {
@@ -80,35 +85,16 @@ func normalizeAnthropicStop(s string) string {
 	return "end_turn"
 }
 
-func anthropicStopReason(stop string) string {
-	if stop == "tool_use" || stop == "max_tokens" {
-		return stop
-	}
-	return "end_turn"
-}
-
 type anthropicStreamDecoder struct {
 	toolIdx     int
 	blockToTool map[int]int
-	usage       Usage
 }
 
 func newAnthropicStreamDecoder() *anthropicStreamDecoder {
 	return &anthropicStreamDecoder{blockToTool: make(map[int]int)}
 }
 
-func (d *anthropicStreamDecoder) DecodeData(payload []byte) []StreamEvent {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var ev map[string]any
-	if json.Unmarshal(trimmed, &ev) != nil {
-		return nil
-	}
-	if isInlineStreamError(ev) {
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
-	}
+func (d *anthropicStreamDecoder) DecodeEvent(ev map[string]any) []StreamEvent {
 	switch strVal(ev["type"]) {
 	case "message_start":
 		return d.decodeMessageStart(ev)
@@ -126,32 +112,28 @@ func (d *anthropicStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 func (d *anthropicStreamDecoder) decodeMessageStart(ev map[string]any) []StreamEvent {
 	msg, _ := ev["message"].(map[string]any)
 	out := []StreamEvent{{Type: EventStart, ID: strVal(msg["id"]), Model: strVal(msg["model"])}}
-	if msg != nil && msg["usage"] != nil {
-		u := decodeAnthropicUsage(msg["usage"])
-		d.usage = u
-		out = append(out, StreamEvent{Type: EventUsage, Usage: &u})
+	if msg != nil {
+		if obs, ok := decodeAnthropicUsageObs(msg["usage"]); ok {
+			out = append(out, newUsageEvent(obs))
+		}
 	}
 	return out
 }
 
 func (d *anthropicStreamDecoder) decodeBlockStart(ev map[string]any) []StreamEvent {
 	cb, ok := ev["content_block"].(map[string]any)
-	if !ok {
+	if !ok || strVal(cb["type"]) != "tool_use" {
 		return nil
 	}
-	if strVal(cb["type"]) == "tool_use" {
-		blockIdx := intFromAny(ev["index"])
-		tIdx := d.toolIdx
-		d.toolIdx++
-		d.blockToTool[blockIdx] = tIdx
-		return []StreamEvent{{
-			Type:     EventToolStart,
-			Index:    tIdx,
-			ToolID:   DecodeToolID(strVal(cb["id"])),
-			ToolName: strVal(cb["name"]),
-		}}
-	}
-	return nil
+	tIdx := d.toolIdx
+	d.toolIdx++
+	d.blockToTool[intFromAny(ev["index"])] = tIdx
+	return []StreamEvent{{
+		Type:     EventToolStart,
+		Index:    tIdx,
+		ToolID:   DecodeToolID(strVal(cb["id"])),
+		ToolName: strVal(cb["name"]),
+	}}
 }
 
 func (d *anthropicStreamDecoder) decodeBlockDelta(ev map[string]any) []StreamEvent {
@@ -183,25 +165,21 @@ func (d *anthropicStreamDecoder) decodeBlockDelta(ev map[string]any) []StreamEve
 
 func (d *anthropicStreamDecoder) decodeMessageDelta(ev map[string]any) []StreamEvent {
 	var out []StreamEvent
-	if ev["usage"] != nil {
-		u := decodeAnthropicUsage(ev["usage"])
-		if u.InputTokens == 0 {
-			u.InputTokens = d.usage.InputTokens
-		}
-		if u.CacheReadTokens == 0 {
-			u.CacheReadTokens = d.usage.CacheReadTokens
-		}
-		if u.CacheWriteTokens == 0 {
-			u.CacheWriteTokens = d.usage.CacheWriteTokens
-		}
-		d.usage = u
-		out = append(out, StreamEvent{Type: EventUsage, Usage: &u})
+	if obs, ok := decodeAnthropicUsageObs(ev["usage"]); ok {
+		out = append(out, newUsageEvent(obs))
 	}
 	delta, _ := ev["delta"].(map[string]any)
 	if sr := strVal(delta["stop_reason"]); sr != "" {
 		out = append(out, StreamEvent{Type: EventDone, StopReason: normalizeAnthropicStop(sr)})
 	}
 	return out
+}
+
+type anthropicToolBuf struct {
+	id      string
+	name    string
+	args    bytes.Buffer
+	emitted bool
 }
 
 type anthropicStreamEncoder struct {
@@ -240,7 +218,7 @@ func (e *anthropicStreamEncoder) Encode(ev StreamEvent) [][]byte {
 		return e.encodeToolEvent(ev)
 	case EventUsage:
 		if ev.Usage != nil {
-			e.usage = mergeUsage(e.usage, *ev.Usage)
+			e.usage = *ev.Usage
 		}
 		return nil
 	case EventDone:
@@ -274,10 +252,75 @@ func (e *anthropicStreamEncoder) encodeContentDelta(ev StreamEvent) [][]byte {
 	if e.openKind != "thinking" || (ev.Issuer != "" && ev.Issuer != "anthropic") {
 		return nil
 	}
-	return [][]byte{sseNamedFrame("content_block_delta", map[string]any{
-		"type": "content_block_delta", "index": e.blockIdx,
-		"delta": map[string]any{"type": "signature_delta", "signature": ev.Signature},
-	})}
+	return [][]byte{anthropicBlockDelta(e.blockIdx, map[string]any{"type": "signature_delta", "signature": ev.Signature})}
+}
+
+func (e *anthropicStreamEncoder) encodeToolEvent(ev StreamEvent) [][]byte {
+	if ev.Type == EventToolStart {
+		return e.encodeToolStart(ev)
+	}
+	if e.openKind == "tool" && ev.Index == e.activeToolIdx {
+		return [][]byte{anthropicBlockDelta(e.blockIdx, map[string]any{"type": "input_json_delta", "partial_json": ev.ToolArgsDelta})}
+	}
+	if tb := e.tools[ev.Index]; tb != nil && !tb.emitted {
+		tb.args.WriteString(ev.ToolArgsDelta)
+	}
+	return nil
+}
+
+func (e *anthropicStreamEncoder) encodeToolStart(ev StreamEvent) [][]byte {
+	if e.tools[ev.Index] != nil {
+		return nil
+	}
+	if e.openKind == "tool" {
+		e.tools[ev.Index] = &anthropicToolBuf{id: ev.ToolID, name: ev.ToolName}
+		e.toolOrder = append(e.toolOrder, ev.Index)
+		return nil
+	}
+	out := e.ensureMessageStart()
+	out = append(out, e.closeOpenBlock()...)
+	e.openKind = "tool"
+	e.activeToolIdx = ev.Index
+	e.tools[ev.Index] = &anthropicToolBuf{id: ev.ToolID, name: ev.ToolName, emitted: true}
+	return append(out, anthropicToolStartFrame(e.blockIdx, ev.ToolID, ev.ToolName))
+}
+
+func (e *anthropicStreamEncoder) flushPendingTools() [][]byte {
+	if len(e.toolOrder) == 0 {
+		return nil
+	}
+	var out [][]byte
+	for _, idx := range e.toolOrder {
+		tb := e.tools[idx]
+		if tb == nil || tb.emitted {
+			continue
+		}
+		tb.emitted = true
+		out = append(out, anthropicToolStartFrame(e.blockIdx, tb.id, tb.name))
+		if tb.args.Len() > 0 {
+			out = append(out, anthropicBlockDelta(e.blockIdx, map[string]any{"type": "input_json_delta", "partial_json": tb.args.String()}))
+		}
+		out = append(out, sseNamedFrame("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.blockIdx}))
+		e.blockIdx++
+	}
+	e.toolOrder = nil
+	return out
+}
+
+func anthropicToolStartFrame(blockIdx int, id, name string) []byte {
+	return sseNamedFrame("content_block_start", map[string]any{
+		"type": "content_block_start", "index": blockIdx,
+		"content_block": map[string]any{
+			"type": "tool_use", "id": EncodeToolID(id, maxSafeToolID),
+			"name": name, "input": map[string]any{},
+		},
+	})
+}
+
+func anthropicBlockDelta(blockIdx int, delta map[string]any) []byte {
+	return sseNamedFrame("content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": blockIdx, "delta": delta,
+	})
 }
 
 func (e *anthropicStreamEncoder) Flush() [][]byte {
@@ -313,38 +356,26 @@ func (e *anthropicStreamEncoder) closeOpenBlock() [][]byte {
 	return out
 }
 
-func (e *anthropicStreamEncoder) encodeThinkingDelta(txt string) [][]byte {
+func (e *anthropicStreamEncoder) openBlock(kind string, block map[string]any) [][]byte {
 	out := e.ensureMessageStart()
-	if e.openKind != "thinking" {
+	if e.openKind != kind {
 		out = append(out, e.closeOpenBlock()...)
-		e.openKind = "thinking"
+		e.openKind = kind
 		out = append(out, sseNamedFrame("content_block_start", map[string]any{
-			"type": "content_block_start", "index": e.blockIdx,
-			"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
+			"type": "content_block_start", "index": e.blockIdx, "content_block": block,
 		}))
 	}
-	out = append(out, sseNamedFrame("content_block_delta", map[string]any{
-		"type": "content_block_delta", "index": e.blockIdx,
-		"delta": map[string]any{"type": "thinking_delta", "thinking": txt},
-	}))
 	return out
 }
 
+func (e *anthropicStreamEncoder) encodeThinkingDelta(txt string) [][]byte {
+	out := e.openBlock("thinking", map[string]any{"type": "thinking", "thinking": "", "signature": ""})
+	return append(out, anthropicBlockDelta(e.blockIdx, map[string]any{"type": "thinking_delta", "thinking": txt}))
+}
+
 func (e *anthropicStreamEncoder) encodeTextDelta(txt string) [][]byte {
-	out := e.ensureMessageStart()
-	if e.openKind != "text" {
-		out = append(out, e.closeOpenBlock()...)
-		e.openKind = "text"
-		out = append(out, sseNamedFrame("content_block_start", map[string]any{
-			"type": "content_block_start", "index": e.blockIdx,
-			"content_block": map[string]any{"type": "text", "text": ""},
-		}))
-	}
-	out = append(out, sseNamedFrame("content_block_delta", map[string]any{
-		"type": "content_block_delta", "index": e.blockIdx,
-		"delta": map[string]any{"type": "text_delta", "text": txt},
-	}))
-	return out
+	out := e.openBlock("text", map[string]any{"type": "text", "text": ""})
+	return append(out, anthropicBlockDelta(e.blockIdx, map[string]any{"type": "text_delta", "text": txt}))
 }
 
 func (e *anthropicStreamEncoder) finish() [][]byte {
@@ -357,9 +388,8 @@ func (e *anthropicStreamEncoder) finish() [][]byte {
 	out = append(out, e.flushPendingTools()...)
 	out = append(out, sseNamedFrame("message_delta", map[string]any{
 		"type":  "message_delta",
-		"delta": map[string]any{"stop_reason": anthropicStopReason(e.stopReason), "stop_sequence": nil},
+		"delta": map[string]any{"stop_reason": normalizeAnthropicStop(e.stopReason), "stop_sequence": nil},
 		"usage": encodeAnthropicUsage(e.usage),
 	}))
-	out = append(out, sseNamedFrame("message_stop", map[string]any{"type": "message_stop"}))
-	return out
+	return append(out, sseNamedFrame("message_stop", map[string]any{"type": "message_stop"}))
 }

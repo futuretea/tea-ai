@@ -71,20 +71,8 @@ func populateConfigAndVaultHealth(ctx context.Context, home, cfgPath string, ioC
 	}
 	report.ProviderCount = len(cfg.Providers)
 	report.Warnings = collectDoctorWarnings(cfg)
-	if configUsesVault(cfg) {
-		v, vErr := openVaultReadOnlyForCLI(ctx, home, "", ioCfg)
-		if vErr != nil {
-			return vErr
-		}
-		for _, secretID := range collectEnabledVaultIDs(cfg) {
-			sec, getErr := v.Get(ctx, secretID)
-			if getErr != nil {
-				return getErr
-			}
-			ioCfg.Redactor.Add(sec)
-		}
-	}
-	return nil
+	resolver := newSecretResolver(home, "", ioCfg)
+	return resolver.EnsureReady(ctx, cfg)
 }
 
 func collectDoctorWarnings(cfg *config.Config) []doctorWarning {
@@ -177,8 +165,8 @@ func checkGroupDoctorWarnings(cfg *config.Config) []doctorWarning {
 }
 
 func hasLoopbackEndpoint(ep config.EndpointsConfig) bool {
-	for _, raw := range []string{ep.Chat, ep.Responses, ep.Anthropic, ep.Gemini} {
-		if strings.TrimSpace(raw) != "" && config.IsLoopbackEndpoint(raw) {
+	for _, raw := range ep.All() {
+		if config.IsLoopbackEndpoint(raw) {
 			return true
 		}
 	}
@@ -187,12 +175,11 @@ func hasLoopbackEndpoint(ep config.EndpointsConfig) bool {
 
 func groupHasPassthroughMember(g config.RouteGroupConfig, providers map[string]config.ProviderConfig) bool {
 	for _, member := range g.Members {
-		base, _, _ := strings.Cut(strings.TrimSpace(member), "#")
-		provID, _, ok := strings.Cut(base, "/")
-		if !ok {
+		gm, err := config.ParseGroupMember(member)
+		if err != nil {
 			continue
 		}
-		if p, exists := providers[provID]; exists && p.IsEnabled() && p.PassthroughOnly {
+		if p, exists := providers[gm.ProviderID]; exists && p.IsEnabled() && p.PassthroughOnly {
 			return true
 		}
 	}
@@ -247,9 +234,6 @@ func inspectConfig(cfgPath string) (*config.Config, bool, error) {
 	}
 	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
-		return nil, true, err
-	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
 		return nil, true, err
 	}
 	return cfg, true, nil

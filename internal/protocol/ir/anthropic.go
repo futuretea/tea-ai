@@ -8,8 +8,7 @@ import (
 
 const defaultAnthropicMaxTokens = 8192
 
-// ParseAnthropicRequest decodes an Anthropic Messages API JSON request into star IR.
-func ParseAnthropicRequest(body []byte) (*Request, error) {
+func parseAnthropicRequest(body []byte) (*Request, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse anthropic request: %w", err)
@@ -193,9 +192,7 @@ func parseAnthropicThinking(raw any) *ThinkingSpec {
 	}
 }
 
-// BuildAnthropicRequest encodes star IR into an Anthropic Messages API JSON
-// request, enforcing valid cache_control host rules and <=4 breakpoints.
-func BuildAnthropicRequest(req *Request) ([]byte, error) {
+func buildAnthropicRequest(req *Request) ([]byte, error) {
 	aligned := AlignMessages(req.Messages, "anthropic", true)
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {

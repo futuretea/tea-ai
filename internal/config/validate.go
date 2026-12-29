@@ -47,25 +47,12 @@ func IsLoopbackEndpoint(rawURL string) bool {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
-	if host == "localhost" {
-		return true
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	return addr.WithZone("").Unmap().IsLoopback()
+	return foundation.IsLoopbackHost(u.Hostname())
 }
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP.
 func IsLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
-	if h == "localhost" {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.WithZone("").Unmap().IsLoopback()
+	return foundation.IsLoopbackHost(host)
 }
 
 func validateServerConfig(sc ServerConfig) error {
@@ -150,7 +137,7 @@ func (c *Config) Validate() error {
 		return err
 	}
 	for id, p := range c.Providers {
-		if err := validateProvider(id, p); err != nil {
+		if err := ValidateProvider(id, p); err != nil {
 			return err
 		}
 	}
@@ -162,7 +149,9 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateProvider(id string, p ProviderConfig) error {
+// ValidateProvider validates a single provider configuration, expanding its
+// declared preset defaults before validating endpoints and api_key: none rules.
+func ValidateProvider(id string, p ProviderConfig) error {
 	if !providerIDRe.MatchString(id) {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid provider id %q", id))
 	}
@@ -176,7 +165,7 @@ func validateProvider(id string, p ProviderConfig) error {
 	if err := validateAuthHeaderMode(id, p.AuthHeader); err != nil {
 		return err
 	}
-	if err := validateProviderEndpoints(id, p, hasNoneKey); err != nil {
+	if err := validateProviderEndpoints(id, p.Effective(), hasNoneKey); err != nil {
 		return err
 	}
 	if err := validateHeaders(id, p.Headers); err != nil {
@@ -250,12 +239,7 @@ func validateAuthHeaderMode(id, mode string) error {
 }
 
 func validateProviderEndpoints(id string, p ProviderConfig, hasNoneKey bool) error {
-	urls := []string{p.Endpoints.Chat, p.Endpoints.Responses, p.Endpoints.Anthropic, p.Endpoints.Gemini}
-	for _, raw := range urls {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
+	for _, trimmed := range p.Endpoints.All() {
 		if err := validateEndpointURL(id, trimmed); err != nil {
 			return err
 		}

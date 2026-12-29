@@ -2,8 +2,41 @@ package ir
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"strings"
 )
+
+// IsInlineErrorJSON reports whether a raw JSON payload (HTTP 200 body or SSE
+// data line) represents an upstream inline error across any supported protocol.
+func IsInlineErrorJSON(payload []byte) bool {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return false
+	}
+	if !bytes.Contains(trimmed, []byte("error")) && !bytes.Contains(trimmed, []byte("response.failed")) {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) != nil || obj == nil {
+		return false
+	}
+	return isInlineStreamError(obj)
+}
+
+// ExtractErrorMessageJSON extracts a human-readable error message from a raw
+// JSON error payload, falling back to "upstream error" when none is found.
+func ExtractErrorMessageJSON(payload []byte) string {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return "upstream error"
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) != nil || obj == nil {
+		return "upstream error"
+	}
+	return extractErrorMessage(obj)
+}
 
 func isInlineStreamError(ev map[string]any) bool {
 	if hasTruthyError(ev["error"]) {
@@ -37,6 +70,9 @@ func extractErrorMessage(ev map[string]any) string {
 			return msg
 		}
 	}
+	if s := strings.TrimSpace(strVal(ev["error"])); s != "" {
+		return s
+	}
 	if resp, ok := ev["response"].(map[string]any); ok {
 		if em, ok := resp["error"].(map[string]any); ok {
 			if msg := strVal(em["message"]); msg != "" {
@@ -56,114 +92,226 @@ func isSubstantiveEvent(et StreamEventType) bool {
 	}
 }
 
-func mergeUsage(prev, next Usage) Usage {
-	if next.InputTokens > prev.InputTokens {
-		prev.InputTokens = next.InputTokens
-	}
-	if next.OutputTokens > prev.OutputTokens {
-		prev.OutputTokens = next.OutputTokens
-	}
-	if next.CacheReadTokens > prev.CacheReadTokens {
-		prev.CacheReadTokens = next.CacheReadTokens
-	}
-	if next.CacheWriteTokens > prev.CacheWriteTokens {
-		prev.CacheWriteTokens = next.CacheWriteTokens
-	}
-	if next.ReasoningTokens > prev.ReasoningTokens {
-		prev.ReasoningTokens = next.ReasoningTokens
-	}
-	return prev
+// usageObservation holds raw protocol token counters prior to cross-chunk reconciliation.
+type usageObservation struct {
+	hasDirectInput   bool
+	directInput      int64
+	promptTotal      int64
+	outputTokens     int64
+	outputExclReason bool // true for Gemini where total output = candidates + thoughts
+	cacheRead        int64
+	cacheWrite       int64
+	reasoning        int64
 }
 
-func mergeUsagePtr(dst **Usage, src *Usage) {
-	if src == nil {
-		return
-	}
-	if *dst == nil {
-		u := *src
-		*dst = &u
-		return
-	}
-	merged := mergeUsage(**dst, *src)
-	*dst = &merged
+func (o usageObservation) toUsage() Usage {
+	var acc usageAccumulator
+	return acc.observe(o)
 }
 
-type anthropicToolBuf struct {
-	id      string
-	name    string
-	args    bytes.Buffer
-	emitted bool
+func newUsageEvent(obs usageObservation) StreamEvent {
+	u := obs.toUsage()
+	obsCopy := obs
+	return StreamEvent{Type: EventUsage, Usage: &u, rawUsage: &obsCopy}
 }
 
-func (e *anthropicStreamEncoder) encodeToolEvent(ev StreamEvent) [][]byte {
-	if ev.Type == EventToolStart {
-		return e.encodeToolStart(ev)
+// usageAccumulator reconciles multi-chunk streaming usage by taking field-wise
+// maxima on raw protocol counters before deriving non-cached InputTokens
+// (max(promptTotal - cacheRead, 0)) and inclusive OutputTokens.
+type usageAccumulator struct {
+	hasDirectInput   bool
+	directInput      int64
+	promptTotal      int64
+	outputTokens     int64
+	outputExclReason bool
+	cacheRead        int64
+	cacheWrite       int64
+	reasoning        int64
+}
+
+func (a *usageAccumulator) observe(obs usageObservation) Usage {
+	if obs.hasDirectInput {
+		a.hasDirectInput = true
+		a.directInput = max(a.directInput, obs.directInput)
+	} else {
+		a.promptTotal = max(a.promptTotal, obs.promptTotal)
 	}
-	if e.openKind == "tool" && ev.Index == e.activeToolIdx {
-		return [][]byte{sseNamedFrame("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": e.blockIdx,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": ev.ToolArgsDelta},
-		})}
+	if obs.outputExclReason {
+		a.outputExclReason = true
 	}
-	if tb := e.tools[ev.Index]; tb != nil && !tb.emitted {
-		tb.args.WriteString(ev.ToolArgsDelta)
+	a.outputTokens = max(a.outputTokens, obs.outputTokens)
+	a.cacheRead = max(a.cacheRead, obs.cacheRead)
+	a.cacheWrite = max(a.cacheWrite, obs.cacheWrite)
+	a.reasoning = max(a.reasoning, obs.reasoning)
+	return a.reconciled()
+}
+
+func (a *usageAccumulator) reconciled() Usage {
+	in := a.directInput
+	if !a.hasDirectInput {
+		in = max(a.promptTotal-a.cacheRead, 0)
+	}
+	out := a.outputTokens
+	if a.outputExclReason {
+		out += a.reasoning
+	}
+	return Usage{
+		InputTokens:      in,
+		OutputTokens:     out,
+		CacheReadTokens:  a.cacheRead,
+		CacheWriteTokens: a.cacheWrite,
+		ReasoningTokens:  a.reasoning,
+	}
+}
+
+// toolAcc accumulates streaming tool-call metadata and arguments for encoders
+// that emit completed tool items (Gemini and OpenAI Responses).
+type toolAcc struct {
+	outIdx int
+	callID string
+	name   string
+	args   bytes.Buffer
+}
+
+func sseDataFrame(payload any) []byte {
+	raw, _ := json.Marshal(payload)
+	return fmt.Appendf(nil, "data: %s\n\n", raw)
+}
+
+func sseNamedFrame(event string, payload any) []byte {
+	raw, _ := json.Marshal(payload)
+	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, raw)
+}
+
+// Small pure helpers shared across protocol codecs.
+func strVal(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func boolVal(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func optFloat(v any) *float64 {
+	if f, ok := v.(float64); ok {
+		cp := f
+		return &cp
 	}
 	return nil
 }
 
-func (e *anthropicStreamEncoder) encodeToolStart(ev StreamEvent) [][]byte {
-	if e.tools[ev.Index] != nil {
+func firstPosInt(a, b int) int {
+	if a > 0 {
+		return a
+	}
+	return b
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseStopField(raw any) []string {
+	if s, ok := raw.(string); ok && s != "" {
+		return []string{s}
+	}
+	arr, ok := raw.([]any)
+	if !ok {
 		return nil
 	}
-	if e.openKind == "tool" {
-		e.tools[ev.Index] = &anthropicToolBuf{id: ev.ToolID, name: ev.ToolName}
-		e.toolOrder = append(e.toolOrder, ev.Index)
-		return nil
+	var out []string
+	for _, item := range arr {
+		if s := strVal(item); s != "" {
+			out = append(out, s)
+		}
 	}
-	out := e.ensureMessageStart()
-	out = append(out, e.closeOpenBlock()...)
-	e.openKind = "tool"
-	e.activeToolIdx = ev.Index
-	e.tools[ev.Index] = &anthropicToolBuf{id: ev.ToolID, name: ev.ToolName, emitted: true}
-	out = append(out, sseNamedFrame("content_block_start", map[string]any{
-		"type": "content_block_start", "index": e.blockIdx,
-		"content_block": map[string]any{
-			"type": "tool_use", "id": EncodeToolID(ev.ToolID, maxSafeToolID),
-			"name": ev.ToolName, "input": map[string]any{},
-		},
-	}))
 	return out
 }
 
-func (e *anthropicStreamEncoder) flushPendingTools() [][]byte {
-	if len(e.toolOrder) == 0 {
-		return nil
+func extractPlainText(raw any) string {
+	if s, ok := raw.(string); ok {
+		return s
 	}
-	var out [][]byte
-	for _, idx := range e.toolOrder {
-		tb := e.tools[idx]
-		if tb == nil || tb.emitted {
+	arr, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	var sb strings.Builder
+	for _, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			sb.WriteString(strVal(m["text"]))
+		}
+	}
+	return sb.String()
+}
+
+func splitDataURI(uri string) (mediaType, data string, ok bool) {
+	rest, found := strings.CutPrefix(uri, "data:")
+	if !found {
+		return "", "", false
+	}
+	meta, b64, found := strings.Cut(rest, ",")
+	if !found || !strings.Contains(meta, ";base64") {
+		return "", "", false
+	}
+	mt, _, _ := strings.Cut(meta, ";")
+	return defaultMediaType(mt), b64, true
+}
+
+func defaultMediaType(mt string) string {
+	if strings.TrimSpace(mt) == "" {
+		return "image/png"
+	}
+	return mt
+}
+
+func defaultJSONArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return "{}"
+	}
+	return raw
+}
+
+func unmarshalJSONObjectArgs(raw string) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal([]byte(defaultJSONArgs(raw)), &obj) != nil || obj == nil {
+		return map[string]any{}
+	}
+	return obj
+}
+
+func defaultJSONSchema(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	return m
+}
+
+func defaultRespID(id, prefix string) string {
+	if strings.TrimSpace(id) != "" {
+		return id
+	}
+	return prefix + "tea_ai"
+}
+
+func joinSystemParts(parts []SystemPart) string {
+	var sb strings.Builder
+	for _, p := range parts {
+		if strings.TrimSpace(p.Text) == "" {
 			continue
 		}
-		tb.emitted = true
-		out = append(out, sseNamedFrame("content_block_start", map[string]any{
-			"type": "content_block_start", "index": e.blockIdx,
-			"content_block": map[string]any{
-				"type": "tool_use", "id": EncodeToolID(tb.id, maxSafeToolID),
-				"name": tb.name, "input": map[string]any{},
-			},
-		}))
-		if tb.args.Len() > 0 {
-			out = append(out, sseNamedFrame("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": e.blockIdx,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": tb.args.String()},
-			}))
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
 		}
-		out = append(out, sseNamedFrame("content_block_stop", map[string]any{
-			"type": "content_block_stop", "index": e.blockIdx,
-		}))
-		e.blockIdx++
+		sb.WriteString(p.Text)
 	}
-	e.toolOrder = nil
-	return out
+	return sb.String()
 }

@@ -1,12 +1,15 @@
 package gateway_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,7 +58,7 @@ func TestGatewayFailoverOnHTTP200SSEInlineErrorToOneByteBackup(t *testing.T) {
 	})
 	defer func() { _ = h.Close() }()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"group/coding","messages":[{"role":"user","content":"hi"}]}`))
+	req := newLocalRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"group/coding","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -104,7 +107,7 @@ func TestGatewayContextOverflowStopsWithoutRetryOrCooldown(t *testing.T) {
 	h := gateway.NewHandler(gateway.Options{Snapshot: config.NewSnapshot(cfg), AuthToken: "tok"})
 	defer func() { _ = h.Close() }()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/chat","messages":[]}`))
+	req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/chat","messages":[]}`))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -112,7 +115,7 @@ func TestGatewayContextOverflowStopsWithoutRetryOrCooldown(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || p1Hits.Load() != 1 || p2Hits.Load() != 0 {
 		t.Fatalf("overflow should stop immediately: code=%d p1=%d p2=%d", rec.Code, p1Hits.Load(), p2Hits.Load())
 	}
-	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
 		t.Fatalf("context overflow should not cool candidate: %+v", snaps)
 	}
 }
@@ -140,7 +143,7 @@ func TestGatewayCapsRetryAfterOnExhaustedCandidates(t *testing.T) {
 	h := gateway.NewHandler(gateway.Options{Snapshot: config.NewSnapshot(cfg), AuthToken: "tok"})
 	defer func() { _ = h.Close() }()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-5","messages":[]}`))
+	req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-5","messages":[]}`))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -201,7 +204,7 @@ func TestGatewayGroupAffinitySurvivesTransient503Failover(t *testing.T) {
 
 	post := func(ts string) int {
 		body := `{"model":"group/coding","system":"now=` + ts + `","messages":[{"role":"user","content":"solve"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req := newLocalRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer tok")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -254,7 +257,7 @@ func TestGatewayClientDisconnectNeverCoolsUpstream(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/chat","messages":[]}`)).WithContext(ctx)
+		req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/chat","messages":[]}`)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer tok")
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}()
@@ -262,7 +265,7 @@ func TestGatewayClientDisconnectNeverCoolsUpstream(t *testing.T) {
 	cancel()
 	<-done
 
-	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
 		t.Fatalf("client cancel improperly cooled upstream: %+v", snaps)
 	}
 }
@@ -337,7 +340,7 @@ func TestGatewayCrossProtocolRoutingThinkingSuffixAndPayloadRules(t *testing.T) 
 	defer func() { _ = h.Close() }()
 
 	reqBody := `{"model":"anth/claude-sonnet-4-6(high)","top_p":0.9,"messages":[{"role":"user","content":"hello"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -380,7 +383,7 @@ func TestNativeFastPathSkipsIRTranslationAndPreservesUnknownFields(t *testing.T)
 	defer func() { _ = h.Close() }()
 
 	reqBody := `{"model":"oa/gpt-5","x_vendor_flag":{"k":1},"messages":[{"role":"user","content":"hi"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
+	req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(reqBody))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -404,7 +407,7 @@ func TestGatewayInvalidCrossProtocolBodyReturns400WithoutCoolingUpstream(t *test
 	h := gateway.NewHandler(gateway.Options{Snapshot: config.NewSnapshot(cfg), AuthToken: "tok"})
 	defer func() { _ = h.Close() }()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/anth/claude-sonnet-4-6:generateContent", strings.NewReader("{bad json"))
+	req := newLocalRequest(http.MethodPost, "/v1beta/models/anth/claude-sonnet-4-6:generateContent", strings.NewReader("{bad json"))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -412,11 +415,11 @@ func TestGatewayInvalidCrossProtocolBodyReturns400WithoutCoolingUpstream(t *test
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("malformed cross-protocol body status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
 		t.Fatalf("invalid client request improperly cooled upstream: %+v", snaps)
 	}
 
-	ctReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/anth/claude-sonnet-4-6:countTokens", strings.NewReader(`{"contents":[]}`))
+	ctReq := newLocalRequest(http.MethodPost, "/v1beta/models/anth/claude-sonnet-4-6:countTokens", strings.NewReader(`{"contents":[]}`))
 	ctReq.Header.Set("Authorization", "Bearer tok")
 	ctRec := httptest.NewRecorder()
 	h.ServeHTTP(ctRec, ctReq)
@@ -476,7 +479,7 @@ func TestPassthroughOnlyGuardrailsRetryAfterPreservationAndChannelTrust(t *testi
 	if got := nativeRec.Header().Get("X-Should-Retry"); got != "false" {
 		t.Fatalf("passthrough_only X-Should-Retry = %q, want false", got)
 	}
-	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
 		t.Fatalf("passthrough_only cooled down by default: %+v", snaps)
 	}
 
@@ -558,19 +561,19 @@ func TestMalformedGeminiModelDoesNotCoolSharedKeyAnd3xxFailsOver(t *testing.T) {
 	defer func() { _ = h.Close() }()
 
 	// Bad Gemini model ID -> 400, zero cooldowns on shared key.
-	badReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gem/..bad","messages":[{"role":"user","content":"hi"}]}`))
+	badReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gem/..bad","messages":[{"role":"user","content":"hi"}]}`))
 	badReq.Header.Set("Authorization", "Bearer tok")
 	badRec := httptest.NewRecorder()
 	h.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("malformed Gemini model status = %d, want 400 (body=%s)", badRec.Code, badRec.Body.String())
 	}
-	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
 		t.Fatalf("malformed Gemini model poisoned shared key cooldown: %+v", snaps)
 	}
 
 	// 302 primary -> fails over to backup 200.
-	foReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/redir-test","messages":[{"role":"user","content":"hi"}]}`))
+	foReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/redir-test","messages":[{"role":"user","content":"hi"}]}`))
 	foReq.Header.Set("Authorization", "Bearer tok")
 	foRec := httptest.NewRecorder()
 	h.ServeHTTP(foRec, foReq)
@@ -579,11 +582,277 @@ func TestMalformedGeminiModelDoesNotCoolSharedKeyAnd3xxFailsOver(t *testing.T) {
 	}
 
 	// Group with invalid Gemini member skips invalid member cleanly and succeeds on healthy backup.
-	grpReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/bad-gem-fallback","messages":[{"role":"user","content":"hi"}]}`))
+	grpReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/bad-gem-fallback","messages":[{"role":"user","content":"hi"}]}`))
 	grpReq.Header.Set("Authorization", "Bearer tok")
 	grpRec := httptest.NewRecorder()
 	h.ServeHTTP(grpRec, grpReq)
 	if grpRec.Code != http.StatusOK || !strings.Contains(grpRec.Body.String(), "recovered") {
 		t.Fatalf("group with invalid Gemini member did not skip to healthy backup: code=%d body=%s", grpRec.Code, grpRec.Body.String())
+	}
+}
+
+func TestCooldownChangeTelemetryOnAllFailurePaths(t *testing.T) {
+	sseUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"rate limit\"}}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer sseUp.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["badproxy"] = config.ProviderConfig{
+		APIKey:    "none",
+		ProxyURL:  "ftp://bad-proxy.invalid:21",
+		Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:1/v1"},
+	}
+	cfg.Providers["badkey"] = config.ProviderConfig{
+		APIKey:    "${MISSING_ENV_VAR}",
+		Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:1/v1"},
+	}
+	cfg.Providers["sseerr"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: sseUp.URL + "/v1"},
+	}
+
+	h := gateway.NewHandler(gateway.Options{
+		Snapshot:  config.NewSnapshot(cfg),
+		AuthToken: "tok",
+		Getenv:    func(string) string { return "" },
+	})
+	defer func() { _ = h.Close() }()
+
+	srv := httptest.NewServer(h)
+	defer func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	}()
+
+	evCtx, evCancel := context.WithCancel(context.Background())
+	evReq, err := http.NewRequestWithContext(evCtx, http.MethodGet, srv.URL+"/v1/tea-ai/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evReq.Header.Set("Authorization", "Bearer tok")
+	evResp, err := srv.Client().Do(evReq)
+	if err != nil {
+		t.Fatalf("subscribe /v1/tea-ai/events failed: %v", err)
+	}
+	if evResp.StatusCode != http.StatusOK {
+		_ = evResp.Body.Close()
+		t.Fatalf("/v1/tea-ai/events status = %d, want 200", evResp.StatusCode)
+	}
+
+	snapshotReady := make(chan struct{})
+	allDone := make(chan struct{})
+	readerDone := make(chan struct{})
+	var (
+		evMu        sync.Mutex
+		cooldownEvs []gateway.TelemetryEvent
+	)
+	go func() {
+		defer close(readerDone)
+		reader := bufio.NewReader(evResp.Body)
+		var curEvent, curData string
+		var snapOnce, doneOnce sync.Once
+		doneCount := 0
+		for {
+			line, readErr := reader.ReadString('\n')
+			trimmed := strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(trimmed, "event:"):
+				curEvent = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			case strings.HasPrefix(trimmed, "data:"):
+				curData = strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			case trimmed == "":
+				if curEvent == "snapshot" {
+					snapOnce.Do(func() { close(snapshotReady) })
+				} else if curData != "" {
+					var ev gateway.TelemetryEvent
+					if json.Unmarshal([]byte(curData), &ev) == nil {
+						if ev.Type == "cooldown_change" {
+							evMu.Lock()
+							cooldownEvs = append(cooldownEvs, ev)
+							evMu.Unlock()
+						}
+						if ev.Type == "request_done" {
+							doneCount++
+							if doneCount >= 3 {
+								doneOnce.Do(func() { close(allDone) })
+								return
+							}
+						}
+					}
+				}
+				curEvent, curData = "", ""
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		evCancel()
+		<-readerDone
+		_ = evResp.Body.Close()
+	}()
+
+	select {
+	case <-snapshotReady:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for initial SSE snapshot")
+	}
+
+	postChat := func(body string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	// (a) invalid proxy_url -> proxyPool.ClientFor error
+	postChat(`{"model":"badproxy/gpt-5","messages":[{"role":"user","content":"hi"}]}`)
+	// (b) missing env var -> buildTargetSpec key_resolve_error
+	postChat(`{"model":"badkey/gpt-5","messages":[{"role":"user","content":"hi"}]}`)
+	// (c) post-commit HTTP 200 SSE inline error (single candidate, hold.Enabled=false)
+	postChat(`{"model":"sseerr/gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for 3 request_done telemetry events")
+	}
+
+	evMu.Lock()
+	got := append([]gateway.TelemetryEvent(nil), cooldownEvs...)
+	evMu.Unlock()
+
+	want := []struct {
+		provider string
+		reason   string
+	}{
+		{provider: "badproxy", reason: "invalid_proxy_url"},
+		{provider: "badkey", reason: "key_resolve_error"},
+		{provider: "sseerr", reason: "inline_stream_error"},
+	}
+	for _, w := range want {
+		found := false
+		for _, ev := range got {
+			if ev.Provider == w.provider && ev.Reason == w.reason {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing cooldown_change event for provider=%q reason=%q (received %d cooldown_change events: %+v)", w.provider, w.reason, len(got), got)
+		}
+	}
+}
+
+func TestProxyPoolPreservesCustomBaseTransport(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "proxied-ok")
+	}))
+	defer proxySrv.Close()
+
+	var dialCalls atomic.Int32
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	customTr := http.DefaultTransport.(*http.Transport).Clone()
+	customTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCalls.Add(1)
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	pool := gateway.NewProxyPool(&http.Client{Transport: customTr})
+	defer pool.CloseIdleConnections()
+
+	client, err := pool.ClientFor(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("ClientFor(%q) failed: %v", proxySrv.URL, err)
+	}
+	resp, err := client.Get("http://upstream.invalid/v1/models")
+	if err != nil {
+		t.Fatalf("proxied GET failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("proxied status = %d, want 200", resp.StatusCode)
+	}
+	if dialCalls.Load() == 0 {
+		t.Fatalf("custom base Transport.DialContext was not invoked (ProxyPool dropped base transport)")
+	}
+}
+
+func TestRemoteChannelFailClosedWithoutContextTag(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.AllowRemote = true
+
+	h := gateway.NewHandler(gateway.Options{
+		Snapshot:  config.NewSnapshot(cfg),
+		AuthToken: "local-daemon-secret",
+	})
+	defer func() { _ = h.Close() }()
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("Authorization", "Bearer local-daemon-secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("allow_remote without WithLocalDaemonChannel status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Default httptest synthetic RemoteAddr (192.0.2.1:1234) is rejected even in local mode.
+	localCfg := config.DefaultConfig()
+	var dynamicSafe atomic.Bool
+	dynamicSafe.Store(true)
+	localH := gateway.NewHandler(gateway.Options{
+		Snapshot:   config.NewSnapshot(localCfg),
+		AuthToken:  "local-daemon-secret",
+		Version:    "test-snap",
+		SafeModeFn: dynamicSafe.Load,
+	})
+	defer func() { _ = localH.Close() }()
+
+	synReq := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/status", nil)
+	synReq.Header.Set("Authorization", "Bearer local-daemon-secret")
+	synRec := httptest.NewRecorder()
+	localH.ServeHTTP(synRec, synReq)
+	if synRec.Code != http.StatusUnauthorized {
+		t.Fatalf("synthetic 192.0.2.1:1234 RemoteAddr status = %d, want 401", synRec.Code)
+	}
+
+	okReq := newLocalRequest(http.MethodGet, "/v1/tea-ai/status", nil)
+	okReq.Header.Set("Authorization", "Bearer local-daemon-secret")
+	okRec := httptest.NewRecorder()
+	localH.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("loopback status = %d, want 200", okRec.Code)
+	}
+	var snap gateway.StatusSnapshot
+	if err := json.Unmarshal(okRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("unmarshal StatusSnapshot: %v", err)
+	}
+	if snap.Status != "ok" || snap.Version != "test-snap" || !snap.SafeMode || snap.Cooldowns == nil || snap.InFlight == nil {
+		t.Fatalf("unexpected StatusSnapshot: %+v", snap)
 	}
 }

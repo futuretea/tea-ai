@@ -9,7 +9,6 @@ import (
 	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/protocol"
-	"github.com/futuretea/tea-ai/internal/protocol/ir"
 	"github.com/futuretea/tea-ai/internal/store"
 )
 
@@ -60,28 +59,50 @@ func ResolveModelForCaller(caller *CallerIdentity, rawModel string) (string, boo
 	if caller == nil || caller.IsLocalDaemon || caller.Key == nil {
 		return rawModel, true
 	}
-	base, callerSpec := ir.ParseModelThinkingSuffix(rawModel)
-	callerSuffix := ""
-	if callerSpec != nil {
-		callerSuffix = strings.TrimPrefix(strings.TrimSpace(rawModel), base)
+	ref, ok := resolveModelRefForCaller(caller, rawModel)
+	if !ok {
+		return "", false
 	}
-	target := base
-	targetSuffix := ""
-	if alias, ok := caller.Key.ModelAliases[base]; ok && strings.TrimSpace(alias) != "" {
-		aBase, aSpec := ir.ParseModelThinkingSuffix(strings.TrimSpace(alias))
-		target = aBase
-		if aSpec != nil {
-			targetSuffix = strings.TrimPrefix(strings.TrimSpace(alias), aBase)
+	return ref.Base + ref.RawSuffix, true
+}
+
+func resolveModelRefForCaller(caller *CallerIdentity, rawModel string) (protocol.ModelRef, bool) {
+	ref := protocol.ParseModelRef(rawModel)
+	if caller == nil || caller.IsLocalDaemon || caller.Key == nil {
+		return ref, true
+	}
+	target := ref.Base
+	targetThinking := ref.Thinking
+	targetSuffix := ref.RawSuffix
+	if alias, ok := caller.Key.ModelAliases[ref.Base]; ok && strings.TrimSpace(alias) != "" {
+		aRef := protocol.ParseModelRef(alias)
+		target = aRef.Base
+		if targetThinking == nil {
+			targetThinking = aRef.Thinking
+			targetSuffix = aRef.RawSuffix
 		}
 	}
 	if !isModelAllowed(caller.Key.AllowedModels, target) {
-		return "", false
+		return protocol.ModelRef{}, false
 	}
-	effectiveSuffix := callerSuffix
-	if effectiveSuffix == "" {
-		effectiveSuffix = targetSuffix
+	return protocol.ModelRef{
+		Base:      target,
+		Thinking:  targetThinking,
+		RawSuffix: targetSuffix,
+	}, true
+}
+
+func filterModelsForCaller(caller *CallerIdentity, all []catalog.ModelEntry) []catalog.ModelEntry {
+	if caller == nil || caller.IsLocalDaemon || caller.Key == nil || len(caller.Key.AllowedModels) == 0 {
+		return all
 	}
-	return target + effectiveSuffix, true
+	out := make([]catalog.ModelEntry, 0, len(all))
+	for _, m := range all {
+		if isModelAllowed(caller.Key.AllowedModels, m.ID) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func isModelAllowed(patterns []string, model string) bool {
@@ -305,9 +326,9 @@ func maxFloat(a, b float64) float64 {
 func EstimateMaxRequestUSD(cands []Candidate, estTokens int64) float64 {
 	var maxInRate float64
 	for _, c := range cands {
-		inP, _, _, _ := modelPricingPerMillion(c.ModelID, c.Provider)
-		if inP > maxInRate {
-			maxInRate = inP
+		price, _ := catalog.ResolvePricing(c.ModelID, c.Provider.Models)
+		if price.Input > maxInRate {
+			maxInRate = price.Input
 		}
 	}
 	if maxInRate <= 0 {
@@ -324,11 +345,11 @@ func EstimateMaxRequestUSD(cands []Candidate, estTokens int64) float64 {
 // provider overrides. OutputTokens is already inclusive of ReasoningTokens across
 // all 4 protocols, avoiding OpenAI double-billing while including Gemini thoughts.
 func ComputeActualCostUSD(modelID string, p config.ProviderConfig, u protocol.Usage) float64 {
-	inP, outP, crP, cwP := modelPricingPerMillion(modelID, p)
-	total := (float64(u.InputTokens)*inP +
-		float64(u.OutputTokens)*outP +
-		float64(u.CacheReadTokens)*crP +
-		float64(u.CacheWriteTokens)*cwP) / 1_000_000.0
+	price, _ := catalog.ResolvePricing(modelID, p.Models)
+	total := (float64(u.InputTokens)*price.Input +
+		float64(u.OutputTokens)*price.Output +
+		float64(u.CacheReadTokens)*price.CacheRead +
+		float64(u.CacheWriteTokens)*price.CacheWrite) / 1_000_000.0
 	if total < 0 {
 		return 0
 	}
@@ -336,34 +357,9 @@ func ComputeActualCostUSD(modelID string, p config.ProviderConfig, u protocol.Us
 }
 
 func estimateBlendedCost(modelID string, p config.ProviderConfig) float64 {
-	inP, outP, _, _ := modelPricingPerMillion(modelID, p)
-	if inP == 0 && outP == 0 {
-		if meta, ok := catalog.LookupMetadata(modelID); !ok || meta.Pricing == nil {
-			if ov, has := config.LookupModelOverride(p.Models, modelID); !has || ov.Pricing == nil || (ov.Pricing.Input == nil && ov.Pricing.Output == nil) {
-				return 1e9
-			}
-		}
+	price, known := catalog.ResolvePricing(modelID, p.Models)
+	if !known {
+		return 1e9
 	}
-	return (inP + 3*outP) / 4
-}
-
-func modelPricingPerMillion(modelID string, p config.ProviderConfig) (inP, outP, crP, cwP float64) {
-	if meta, ok := catalog.LookupMetadata(modelID); ok && meta.Pricing != nil {
-		inP, outP, crP, cwP = meta.Pricing.Input, meta.Pricing.Output, meta.Pricing.CacheRead, meta.Pricing.CacheWrite
-	}
-	if ov, ok := config.LookupModelOverride(p.Models, modelID); ok && ov.Pricing != nil {
-		if ov.Pricing.Input != nil {
-			inP = *ov.Pricing.Input
-		}
-		if ov.Pricing.Output != nil {
-			outP = *ov.Pricing.Output
-		}
-		if ov.Pricing.CacheRead != nil {
-			crP = *ov.Pricing.CacheRead
-		}
-		if ov.Pricing.CacheWrite != nil {
-			cwP = *ov.Pricing.CacheWrite
-		}
-	}
-	return inP, outP, crP, cwP
+	return (price.Input + 3*price.Output) / 4
 }

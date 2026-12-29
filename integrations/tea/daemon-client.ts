@@ -16,6 +16,7 @@ export const API_KEY_ENV = "TEA_AI_API_KEY" as const;
 export const STORED_MARKER_ENV = "TEA_AI_AUTH_STORED" as const;
 export const BIN_ENV = "TEA_AI_BIN" as const;
 export const HOME_ENV = "TEA_AI_HOME" as const;
+export const CONFIG_ENV = "TEA_AI_CONFIG" as const;
 export const DEFAULT_GATEWAY_ROOT = "http://127.0.0.1:3435" as const;
 
 export const HTTP_TIMEOUT_MS = 8_000;
@@ -26,6 +27,7 @@ export const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MAX_ERROR_BODY_BYTES = 8 * 1024;
 
 const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const IPV4_MAPPED_LOOPBACK_RE = /^::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})$/;
 
 export type FetchImpl = typeof fetch;
 
@@ -105,7 +107,9 @@ export function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   return explicit || path.join(os.homedir(), ".tea-ai");
 }
 
-export function isGatewayInitialized(homeDir: string): boolean {
+export function isGatewayInitialized(homeDir: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const explicitCfg = env[CONFIG_ENV]?.trim();
+  if (explicitCfg && fs.existsSync(explicitCfg)) return true;
   return ["config.yaml", "daemon.json", "usage.db"].some((name) => fs.existsSync(path.join(homeDir, name)));
 }
 
@@ -136,7 +140,7 @@ export function normalizeRoot(raw: string | undefined): string | undefined {
 export function isLoopbackRoot(root: string): boolean {
   try {
     const host = new URL(root).hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    return host === "localhost" || host === "::1" || host === "::ffff:7f00:1" || IPV4_LOOPBACK_RE.test(host);
+    return host === "localhost" || host === "::1" || IPV4_LOOPBACK_RE.test(host) || IPV4_MAPPED_LOOPBACK_RE.test(host);
   } catch {
     return false;
   }
@@ -262,7 +266,7 @@ async function resolveLiveOrSpawnMeta(state: DaemonRuntimeState, allowSpawn: boo
     }
     meta = null;
   }
-  if (!meta && allowSpawn && isGatewayInitialized(state.homeDir)) {
+  if (!meta && allowSpawn && isGatewayInitialized(state.homeDir, state.env)) {
     meta = await runSerializedSpawn(state);
   }
   return meta;

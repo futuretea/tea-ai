@@ -817,3 +817,141 @@ func TestCLIDoctorCatchesDualVaultMissingSecretAndRemotePresetNone(t *testing.T)
 		t.Fatalf("doctor on missing vault secret exited %d (want ExitNotFound 3), stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestDisabledProviderVaultRefDoesNotUnlockVault(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" && r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"llama3.2"}]}`)
+	}))
+	defer upstream.Close()
+
+	home := t.TempDir()
+	cfgYAML := fmt.Sprintf(`version: 1
+providers:
+  ollama:
+    api_key: none
+    endpoints:
+      chat: %s
+  disabled-remote:
+    enabled: false
+    api_key: vault:missing_secret
+    endpoints:
+      chat: https://api.example.com/v1
+`, upstream.URL)
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Encrypted-file mode with NO passphrase configured: any attempt to unlock
+	// the vault for the disabled provider fails closed with ExitSecurity.
+	getenv := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		default:
+			return ""
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"provider", "test", "ollama"}, cli.IO{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: getenv,
+	})
+	if code != foundation.ExitOK {
+		t.Fatalf("provider test ollama exited %d (want 0); stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestDisabledProviderVaultRefSkipsDoctorModelsAndServeUnlock(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"llama3.2"}]}`)
+	}))
+	defer upstream.Close()
+
+	home := t.TempDir()
+	cfgYAML := fmt.Sprintf(`version: 1
+server:
+  listen: 127.0.0.1:0
+providers:
+  ollama:
+    api_key: none
+    endpoints:
+      chat: %s
+  disabled-remote:
+    enabled: false
+    api_key: vault:missing_secret
+    endpoints:
+      chat: https://api.example.com/v1
+`, upstream.URL)
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		default:
+			return ""
+		}
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("doctor exited %d (want 0); stderr=%q", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"models", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("models exited %d (want 0); stderr=%q", code, errBuf.String())
+	}
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan int, 1)
+	go func() {
+		serveDone <- cli.Run(serveCtx, []string{"serve"}, cli.IO{
+			Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard, Getenv: getenv, Version: "0.6.1-test",
+		})
+	}()
+	defer func() {
+		cancelServe()
+		<-serveDone
+	}()
+
+	var ready bool
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, meta, err := daemon.Probe(context.Background(), home); err == nil && meta != nil {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("serve failed to start with disabled vault provider and no passphrase")
+	}
+}
+
+func TestDetachedDaemonRejectsMalformedBootstrapFrame(t *testing.T) {
+	home := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"__daemon", "--home", home, "--json"}, cli.IO{
+		Stdin:  strings.NewReader("{bad json"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(string) string { return "" },
+	})
+	if code != foundation.ExitUsage || stdout.Len() != 0 {
+		t.Fatalf("malformed bootstrap frame exit=%d stdout=%q stderr=%q, want ExitUsage", code, stdout.String(), stderr.String())
+	}
+}

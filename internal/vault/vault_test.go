@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/redact"
 	"github.com/futuretea/tea-ai/internal/vault"
 )
 
@@ -437,5 +439,120 @@ func TestResolvePassphrasePreservesSpacesAcrossSources(t *testing.T) {
 	})
 	if err != nil || gotEnv != want {
 		t.Fatalf("env ResolvePassphrase = %q (err=%v), want %q", gotEnv, err, want)
+	}
+}
+
+func TestVaultDeleteMissingIsNoOpAndOpenReadOnlyAndSecretResolver(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Delete on a fresh home (no vault file on disk yet) must NOT create credentials.enc or vault.lock.
+	freshHome := t.TempDir()
+	efVault, err := vault.Open(ctx, vault.Options{
+		HomeDir:    freshHome,
+		Mode:       vault.ModeEncryptedFile,
+		Passphrase: "test-delete-noop",
+	})
+	if err != nil {
+		t.Fatalf("Open encrypted-file failed: %v", err)
+	}
+	if err := efVault.Delete(ctx, "absent/key"); err != nil {
+		t.Fatalf("Delete on non-existent vault file failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(freshHome, "credentials.enc")); !os.IsNotExist(err) {
+		t.Fatalf("Delete on absent secret created credentials.enc (err=%v)", err)
+	}
+
+	// 2. Delete of missing ID on existing vault file must NOT re-encrypt or rewrite disk file.
+	if err := efVault.Set(ctx, "kept/key", "sk-keep-me-123456"); err != nil {
+		t.Fatal(err)
+	}
+	vaultFile := filepath.Join(freshHome, "credentials.enc")
+	beforeBytes, err := os.ReadFile(vaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := efVault.Delete(ctx, "missing/key"); err != nil {
+		t.Fatalf("Delete missing key failed: %v", err)
+	}
+	afterBytes, err := os.ReadFile(vaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeBytes) != string(afterBytes) {
+		t.Fatalf("Delete of missing secret rewrote credentials.enc")
+	}
+
+	// 3. OpenReadOnly reads existing secrets and blocks mutations.
+	ro, err := vault.OpenReadOnly(ctx, vault.Options{
+		HomeDir:    freshHome,
+		Mode:       vault.ModeEncryptedFile,
+		Passphrase: "test-delete-noop",
+	})
+	if err != nil {
+		t.Fatalf("OpenReadOnly failed: %v", err)
+	}
+	if got, err := ro.Get(ctx, "kept/key"); err != nil || got != "sk-keep-me-123456" {
+		t.Fatalf("OpenReadOnly.Get = (%q, %v)", got, err)
+	}
+	if err := ro.Delete(ctx, "missing/key"); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("OpenReadOnly.Delete = %v, want ExitSecurity", err)
+	}
+
+	// 4. SecretResolver.EnsureReady skips disabled vault refs, redacts env refs, and lazily opens read-only.
+	disabled := false
+	redactor := redact.NewRegistry()
+	resolver := vault.NewSecretResolver(vault.ResolverOptions{
+		HomeDir: freshHome,
+		Mode:    vault.ModeEncryptedFile,
+		Getenv: func(k string) string {
+			if k == "MY_ENV_SECRET" {
+				return "sk-env-secret-value-999"
+			}
+			return ""
+		},
+		Redactor: redactor,
+	})
+	cfgNoEnabledVault := config.DefaultConfig()
+	cfgNoEnabledVault.Providers["envp"] = config.ProviderConfig{APIKey: "${MY_ENV_SECRET}"}
+	cfgNoEnabledVault.Providers["disabledp"] = config.ProviderConfig{Enabled: &disabled, APIKey: "vault:missing/disabled"}
+	if err := resolver.EnsureReady(ctx, cfgNoEnabledVault); err != nil {
+		t.Fatalf("EnsureReady unlocked vault for disabled provider: %v", err)
+	}
+	if strings.Contains(redactor.Text("leak sk-env-secret-value-999"), "sk-env-secret-value-999") {
+		t.Fatalf("EnsureReady did not register env secret in Redactor")
+	}
+
+	// Now with passphrase + enabled vault ref: opens read-only, validates secret, and redacts it.
+	redactor2 := redact.NewRegistry()
+	resolver2 := vault.NewSecretResolver(vault.ResolverOptions{
+		HomeDir:    freshHome,
+		Mode:       vault.ModeEncryptedFile,
+		Passphrase: "test-delete-noop",
+		Redactor:   redactor2,
+	})
+	cfgEnabledVault := config.DefaultConfig()
+	cfgEnabledVault.Providers["kept"] = config.ProviderConfig{APIKey: "vault:kept/key"}
+	if err := resolver2.EnsureReady(ctx, cfgEnabledVault); err != nil {
+		t.Fatalf("EnsureReady with valid vault secret failed: %v", err)
+	}
+	if strings.Contains(redactor2.Text("leak sk-keep-me-123456"), "sk-keep-me-123456") {
+		t.Fatalf("EnsureReady did not register vault secret in Redactor")
+	}
+
+	// 5. DeleteIfPresent on empty keychain home must NOT create a keychain master key or vault file.
+	kcHome := t.TempDir()
+	kcStore := &countingKeyStore{}
+	if err := vault.DeleteIfPresent(ctx, vault.Options{
+		HomeDir:       kcHome,
+		Mode:          vault.ModeKeychain,
+		KeychainStore: kcStore,
+	}, "ghost/key"); err != nil {
+		t.Fatalf("DeleteIfPresent on empty keychain home failed: %v", err)
+	}
+	if kcStore.setCalls != 0 {
+		t.Fatalf("DeleteIfPresent created keychain master key (%d calls), want 0", kcStore.setCalls)
+	}
+	if _, err := os.Lstat(filepath.Join(kcHome, "keychain-vault.enc")); !os.IsNotExist(err) {
+		t.Fatalf("DeleteIfPresent created keychain-vault.enc (err=%v)", err)
 	}
 }

@@ -1,14 +1,12 @@
 package ir
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 )
 
-// DecodeOpenAIChatResponse decodes a non-streaming OpenAI Chat response into star IR.
-func DecodeOpenAIChatResponse(body []byte) (*Response, error) {
+func decodeOpenAIChatResponse(body []byte) (*Response, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode openai chat response: %w", err)
@@ -25,8 +23,7 @@ func DecodeOpenAIChatResponse(body []byte) (*Response, error) {
 	return res, nil
 }
 
-// EncodeOpenAIChatResponse encodes star IR Response into OpenAI Chat Completions JSON.
-func EncodeOpenAIChatResponse(res *Response) ([]byte, error) {
+func encodeOpenAIChatResponse(res *Response) ([]byte, error) {
 	built := buildOpenAIChatMessages(Message{Role: "assistant", Parts: res.Parts})
 	msg := map[string]any{"role": "assistant", "content": ""}
 	if len(built) > 0 {
@@ -43,22 +40,30 @@ func EncodeOpenAIChatResponse(res *Response) ([]byte, error) {
 	})
 }
 
-func decodeOpenAIChatUsage(raw any) Usage {
+func decodeOpenAIChatUsageObs(raw any) (usageObservation, bool) {
 	u, ok := raw.(map[string]any)
+	if !ok {
+		return usageObservation{}, false
+	}
+	obs := usageObservation{
+		promptTotal:  int64(intFromAny(u["prompt_tokens"])),
+		outputTokens: int64(intFromAny(u["completion_tokens"])),
+	}
+	if pd, ok := u["prompt_tokens_details"].(map[string]any); ok {
+		obs.cacheRead = int64(intFromAny(pd["cached_tokens"]))
+	}
+	if cd, ok := u["completion_tokens_details"].(map[string]any); ok {
+		obs.reasoning = int64(intFromAny(cd["reasoning_tokens"]))
+	}
+	return obs, true
+}
+
+func decodeOpenAIChatUsage(raw any) Usage {
+	obs, ok := decodeOpenAIChatUsageObs(raw)
 	if !ok {
 		return Usage{}
 	}
-	prompt := int64(intFromAny(u["prompt_tokens"]))
-	comp := int64(intFromAny(u["completion_tokens"]))
-	var cached, reasoning int64
-	if pd, ok := u["prompt_tokens_details"].(map[string]any); ok {
-		cached = int64(intFromAny(pd["cached_tokens"]))
-	}
-	if cd, ok := u["completion_tokens_details"].(map[string]any); ok {
-		reasoning = int64(intFromAny(cd["reasoning_tokens"]))
-	}
-	inDirect := max(prompt-cached, 0)
-	return Usage{InputTokens: inDirect, OutputTokens: comp, CacheReadTokens: cached, ReasoningTokens: reasoning}
+	return obs.toUsage()
 }
 
 func encodeOpenAIChatUsage(u Usage) map[string]any {
@@ -108,21 +113,7 @@ type openAIChatStreamDecoder struct {
 	startedTools map[int]bool
 }
 
-func (d *openAIChatStreamDecoder) DecodeData(payload []byte) []StreamEvent {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	if bytes.Equal(trimmed, []byte("[DONE]")) {
-		return d.FlushEvents()
-	}
-	var chunk map[string]any
-	if json.Unmarshal(trimmed, &chunk) != nil {
-		return nil
-	}
-	if isInlineStreamError(chunk) {
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(chunk)}}
-	}
+func (d *openAIChatStreamDecoder) DecodeEvent(chunk map[string]any) []StreamEvent {
 	var events []StreamEvent
 	if !d.started {
 		d.started = true
@@ -130,9 +121,8 @@ func (d *openAIChatStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 		d.model = strVal(chunk["model"])
 		events = append(events, StreamEvent{Type: EventStart, ID: d.id, Model: d.model})
 	}
-	if chunk["usage"] != nil {
-		u := decodeOpenAIChatUsage(chunk["usage"])
-		events = append(events, StreamEvent{Type: EventUsage, Usage: &u})
+	if obs, ok := decodeOpenAIChatUsageObs(chunk["usage"]); ok {
+		events = append(events, newUsageEvent(obs))
 	}
 	if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
 		if c0, ok := choices[0].(map[string]any); ok {
@@ -237,7 +227,10 @@ func (e *openAIChatStreamEncoder) Encode(ev StreamEvent) [][]byte {
 	case EventToolStart, EventToolDelta:
 		return e.encodeToolEvent(ev)
 	case EventUsage:
-		mergeUsagePtr(&e.usage, ev.Usage)
+		if ev.Usage != nil {
+			u := *ev.Usage
+			e.usage = &u
+		}
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -341,14 +334,4 @@ func (e *openAIChatStreamEncoder) makeChunk(delta map[string]any, finish any, us
 		payload["usage"] = usage
 	}
 	return sseDataFrame(payload)
-}
-
-func sseDataFrame(payload any) []byte {
-	raw, _ := json.Marshal(payload)
-	return fmt.Appendf(nil, "data: %s\n\n", raw)
-}
-
-func sseNamedFrame(event string, payload any) []byte {
-	raw, _ := json.Marshal(payload)
-	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, raw)
 }

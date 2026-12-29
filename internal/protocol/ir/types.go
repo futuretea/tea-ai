@@ -106,11 +106,11 @@ type Request struct {
 
 // Usage captures normalized token accounting across all 4 protocols.
 type Usage struct {
-	InputTokens      int64
-	OutputTokens     int64
-	CacheReadTokens  int64
-	CacheWriteTokens int64
-	ReasoningTokens  int64
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int64 `json:"reasoning_tokens,omitempty"`
 }
 
 // Response is the center star-IR representation of a non-streaming completion.
@@ -151,6 +151,14 @@ type StreamEvent struct {
 	ToolArgsDelta string
 	StopReason    string
 	Usage         *Usage
+	rawUsage      *usageObservation
 	ErrorType     string
 	ErrorMessage  string
+}
+
+// FeedResult is the structured outcome of feeding one SSE data payload into StreamTranslator.
+type FeedResult struct {
+	Frames      [][]byte
+	Substantive bool
+	InlineError bool
 }

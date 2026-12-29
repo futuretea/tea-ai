@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -58,19 +58,7 @@ func LockPath(homeDir string) string { return filepath.Join(homeDir, lockFileNam
 
 // IsLoopbackListenAddr validates that addr is host:port targeting loopback only.
 func IsLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return false
-	}
-	clean := strings.ToLower(strings.Trim(host, "[]"))
-	if clean == "localhost" {
-		return true
-	}
-	ip, err := netip.ParseAddr(clean)
-	if err != nil {
-		return false
-	}
-	return ip.WithZone("").Unmap().IsLoopback()
+	return foundation.IsLoopbackAddr(addr)
 }
 
 // ReadMeta loads daemon.json without acquiring daemon.lock (read-only probe).
@@ -159,4 +147,84 @@ func writeStatusJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func spawnDetachedProcess(opts SpawnOptions) error {
+	exe, err := resolveSpawnExecutable(opts.Executable)
+	if err != nil {
+		return err
+	}
+	frameBytes, err := marshalBootstrapFrame(opts.Bootstrap)
+	if err != nil {
+		return err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("create daemon stdin pipe: %v", err)).WithCause(err)
+	}
+	cmd := exec.Command(exe, buildDaemonSpawnArgs(opts)...)
+	cmd.Env = paths.ScrubSensitiveEnv(os.Environ())
+	cmd.Stdin = pr
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	configureDetachedSysProcAttr(cmd)
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("spawn detached daemon: %v", err)).WithCause(err)
+	}
+	err = writeBootstrapPipe(pr, pw, frameBytes)
+	_ = cmd.Process.Release()
+	return err
+}
+
+func resolveSpawnExecutable(explicit string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("resolve executable: %v", err))
+	}
+	return exe, nil
+}
+
+func buildDaemonSpawnArgs(opts SpawnOptions) []string {
+	args := []string{"__daemon", "--home", opts.HomeDir}
+	if opts.ConfigPath != "" {
+		args = append(args, "--config", opts.ConfigPath)
+	}
+	if opts.ListenAddr != "" {
+		args = append(args, "--listen", opts.ListenAddr)
+	}
+	if opts.StoreMode != "" {
+		args = append(args, "--credential-store", opts.StoreMode)
+	}
+	return args
+}
+
+func marshalBootstrapFrame(frame BootstrapFrame) ([]byte, error) {
+	frameBytes, err := json.Marshal(frame)
+	if err != nil {
+		return nil, err
+	}
+	frameBytes = append(frameBytes, '\n')
+	if len(frameBytes) > maxBootstrapFrameBytes {
+		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryDaemon, "daemon bootstrap payload exceeds 16 KiB limit")
+	}
+	return frameBytes, nil
+}
+
+func writeBootstrapPipe(pr, pw *os.File, frameBytes []byte) error {
+	_ = pr.Close()
+	_, writeErr := pw.Write(frameBytes)
+	closeErr := pw.Close()
+	if writeErr != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("write daemon bootstrap frame: %v", writeErr)).WithCause(writeErr)
+	}
+	if closeErr != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("close daemon bootstrap pipe: %v", closeErr)).WithCause(closeErr)
+	}
+	return nil
 }

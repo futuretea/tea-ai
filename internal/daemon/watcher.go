@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"os"
 	"sync"
 	"time"
@@ -28,8 +27,7 @@ type ConfigWatcher struct {
 	applyFn      func(*config.Config) error
 
 	applyMu  sync.Mutex
-	lastHash [32]byte
-	hasHash  bool
+	lastETag string
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -60,12 +58,12 @@ func StartConfigWatcher(opts WatcherOptions) *ConfigWatcher {
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 	}
-	w.seedInitialHash()
+	w.seedInitialETag()
 	go w.loop()
 	return w
 }
 
-func (w *ConfigWatcher) seedInitialHash() {
+func (w *ConfigWatcher) seedInitialETag() {
 	if err := paths.RefuseSymlink(w.path); err != nil {
 		return
 	}
@@ -73,8 +71,7 @@ func (w *ConfigWatcher) seedInitialHash() {
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return
 	}
-	w.lastHash = sha256.Sum256(raw)
-	w.hasHash = true
+	w.lastETag = config.ComputeETag(raw)
 }
 
 // Close stops the background watcher goroutine and waits for exit.
@@ -101,8 +98,8 @@ func (w *ConfigWatcher) ReloadNow(force bool) (bool, error) {
 	if err != nil || skip {
 		return false, err
 	}
-	sum := sha256.Sum256(raw)
-	if !force && w.hasHash && sum == w.lastHash {
+	etag := config.ComputeETag(raw)
+	if !force && w.lastETag != "" && etag == w.lastETag {
 		return false, nil
 	}
 	cfg, err := config.DecodeBytes(raw)
@@ -114,8 +111,7 @@ func (w *ConfigWatcher) ReloadNow(force bool) (bool, error) {
 			return false, err
 		}
 	}
-	w.lastHash = sum
-	w.hasHash = true
+	w.lastETag = etag
 	return true, nil
 }
 
@@ -138,12 +134,7 @@ func (w *ConfigWatcher) SaveRawCAS(
 	if onApplied != nil {
 		onApplied(next)
 	}
-	normalized := append([]byte(nil), rawYAML...)
-	if len(normalized) > 0 && normalized[len(normalized)-1] != '\n' {
-		normalized = append(normalized, '\n')
-	}
-	w.lastHash = sha256.Sum256(normalized)
-	w.hasHash = true
+	w.lastETag = newETag
 	return newETag, nil
 }
 

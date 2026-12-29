@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/http"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -17,56 +16,10 @@ import (
 
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/gateway"
 )
 
 const maxTopPayloadBytes = 4 << 20
-
-type topStatusSnapshot struct {
-	Status         string           `json:"status"`
-	Version        string           `json:"version"`
-	UptimeSeconds  int64            `json:"uptime_seconds"`
-	Mode           string           `json:"mode"`
-	SafeMode       bool             `json:"safe_mode"`
-	ProvidersCount int              `json:"providers_count"`
-	GroupsCount    int              `json:"groups_count"`
-	Cooldowns      []topCooldown    `json:"cooldowns"`
-	InFlight       []topInFlight    `json:"in_flight"`
-	Usage24h       *topUsageSummary `json:"usage_24h,omitempty"`
-}
-
-type topCooldown struct {
-	Provider         string    `json:"provider"`
-	KeyID            string    `json:"key_id"`
-	Model            string    `json:"model"`
-	Reason           string    `json:"reason"`
-	Until            time.Time `json:"until,omitempty"`
-	RemainingSeconds int64     `json:"remaining_seconds,omitempty"`
-}
-
-type topInFlight struct {
-	ID          string `json:"id"`
-	ClientKeyID string `json:"client_key_id"`
-	Provider    string `json:"provider"`
-	Model       string `json:"model"`
-	Protocol    string `json:"protocol"`
-	ElapsedMs   int64  `json:"elapsed_ms"`
-}
-
-type topUsageSummary struct {
-	Requests     int64   `json:"requests"`
-	InputTokens  int64   `json:"input_tokens"`
-	OutputTokens int64   `json:"output_tokens"`
-	CostUSD      float64 `json:"cost_usd"`
-}
-
-type topTelemetryEvent struct {
-	Type       string `json:"type"`
-	Timestamp  int64  `json:"ts"`
-	Provider   string `json:"provider"`
-	Model      string `json:"model"`
-	StatusCode int    `json:"status_code"`
-	Reason     string `json:"reason"`
-}
 
 func runTop(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	fs := flag.NewFlagSet("top", flag.ContinueOnError)
@@ -82,108 +35,59 @@ func runTop(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if err != nil {
 		return err
 	}
-	meta, err := daemon.ReadMeta(home)
+	client, err := daemon.NewClientFromHome(home, ioCfg.Redactor)
 	if err != nil {
 		if errors.Is(err, daemon.ErrNotRunning) {
 			return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, "tea-ai daemon is not running (run `tea-ai daemon start` first)")
 		}
 		return err
 	}
-	ioCfg.Redactor.Add(meta.Token)
-	client := foundation.DefaultOutboundHTTPClient(0)
 	if *once || jsonMode {
-		return runTopOnce(ctx, client, meta, jsonMode, ioCfg.Stdout)
+		return runTopOnce(ctx, client, jsonMode, ioCfg.Stdout)
 	}
-	return runTopLive(ctx, client, meta, ioCfg.Stdout)
+	return runTopLive(ctx, client, ioCfg.Stdout)
 }
 
-func runTopOnce(ctx context.Context, client *http.Client, meta *daemon.Meta, jsonMode bool, out io.Writer) error {
-	snap, err := fetchTopStatus(ctx, client, meta)
+func runTopOnce(ctx context.Context, client *daemon.Client, jsonMode bool, out io.Writer) error {
+	snap, err := client.FetchStatus(ctx)
 	if err != nil {
 		return err
 	}
 	if jsonMode {
 		return foundation.WriteJSON(out, snap)
 	}
-	return renderTopView(out, snap, nil, false)
+	return renderTopView(out, *snap, nil, false)
 }
 
-func runTopLive(ctx context.Context, client *http.Client, meta *daemon.Meta, out io.Writer) error {
+func runTopLive(ctx context.Context, client *daemon.Client, out io.Writer) error {
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	snap, err := fetchTopStatus(sigCtx, client, meta)
+	snap, err := client.FetchStatus(sigCtx)
 	if err != nil {
 		return err
 	}
 	var events []string
-	if err := renderTopView(out, snap, events, true); err != nil {
+	if err := renderTopView(out, *snap, events, true); err != nil {
 		return err
 	}
-	return streamTopEvents(sigCtx, client, meta, out, &snap, &events)
-}
-
-func fetchTopStatus(ctx context.Context, client *http.Client, meta *daemon.Meta) (topStatusSnapshot, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+meta.Addr+"/v1/tea-ai/status", nil)
+	resp, err := client.OpenEvents(sigCtx, "")
 	if err != nil {
-		return topStatusSnapshot{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return topStatusSnapshot{}, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("query daemon status: %v", err)).WithCause(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return topStatusSnapshot{}, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("daemon status returned HTTP %d", resp.StatusCode))
-	}
-	var snap topStatusSnapshot
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTopPayloadBytes)).Decode(&snap); err != nil {
-		return topStatusSnapshot{}, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("decode daemon status: %v", err)).WithCause(err)
-	}
-	for i := range snap.Cooldowns {
-		snap.Cooldowns[i].RemainingSeconds = cooldownRemainingSeconds(snap.Cooldowns[i])
-	}
-	return snap, nil
-}
-
-func streamTopEvents(
-	ctx context.Context,
-	client *http.Client,
-	meta *daemon.Meta,
-	out io.Writer,
-	snap *topStatusSnapshot,
-	events *[]string,
-) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+meta.Addr+"/v1/tea-ai/events", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	req.Header.Set("Accept", "text/event-stream")
-	resp, err := client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
+		if sigCtx.Err() != nil {
 			return nil
 		}
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("connect telemetry stream: %v", err)).WithCause(err)
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("telemetry stream returned HTTP %d", resp.StatusCode))
-	}
-	return readTopSSELoop(ctx, client, meta, resp.Body, out, snap, events)
+	return readTopSSELoop(sigCtx, client, resp.Body, out, snap, &events)
 }
 
 func readTopSSELoop(
 	ctx context.Context,
-	client *http.Client,
-	meta *daemon.Meta,
+	client *daemon.Client,
 	body io.Reader,
 	out io.Writer,
-	snap *topStatusSnapshot,
+	snap *gateway.StatusSnapshot,
 	events *[]string,
 ) error {
 	scanner := bufio.NewScanner(body)
@@ -202,7 +106,7 @@ func readTopSSELoop(
 		line := scanner.Text()
 		if line == "" {
 			if !frameOversized {
-				applyTopSSEFrame(ctx, client, meta, evType, strings.Join(dataLines, "\n"), out, snap, events, &lastStatusFetch)
+				applyTopSSEFrame(ctx, client, evType, strings.Join(dataLines, "\n"), out, snap, events, &lastStatusFetch)
 			}
 			evType = ""
 			dataLines = dataLines[:0]
@@ -234,11 +138,10 @@ func readTopSSELoop(
 
 func applyTopSSEFrame(
 	ctx context.Context,
-	client *http.Client,
-	meta *daemon.Meta,
+	client *daemon.Client,
 	evType, payload string,
 	out io.Writer,
-	snap *topStatusSnapshot,
+	snap *gateway.StatusSnapshot,
 	events *[]string,
 	lastStatusFetch *time.Time,
 ) {
@@ -246,7 +149,7 @@ func applyTopSSEFrame(
 		return
 	}
 	if evType == "snapshot" {
-		var next topStatusSnapshot
+		var next gateway.StatusSnapshot
 		if json.Unmarshal([]byte(payload), &next) == nil {
 			*snap = next
 			*lastStatusFetch = time.Now()
@@ -254,13 +157,13 @@ func applyTopSSEFrame(
 		}
 		return
 	}
-	var ev topTelemetryEvent
+	var ev gateway.TelemetryEvent
 	if json.Unmarshal([]byte(payload), &ev) != nil {
 		return
 	}
 	if time.Since(*lastStatusFetch) >= time.Second {
-		if fresh, err := fetchTopStatus(ctx, client, meta); err == nil {
-			*snap = fresh
+		if fresh, err := client.FetchStatus(ctx); err == nil {
+			*snap = *fresh
 			*lastStatusFetch = time.Now()
 		}
 	}
@@ -276,7 +179,7 @@ func applyTopSSEFrame(
 	_ = renderTopView(out, *snap, *events, true)
 }
 
-func renderTopView(out io.Writer, snap topStatusSnapshot, events []string, clearScreen bool) error {
+func renderTopView(out io.Writer, snap gateway.StatusSnapshot, events []string, clearScreen bool) error {
 	var b strings.Builder
 	if clearScreen {
 		b.WriteString("\x1b[H\x1b[2J")
@@ -298,7 +201,7 @@ func renderTopView(out io.Writer, snap topStatusSnapshot, events []string, clear
 	return err
 }
 
-func cooldownRemainingSeconds(c topCooldown) int64 {
+func cooldownRemainingSeconds(c gateway.StatusCooldown) int64 {
 	if !c.Until.IsZero() {
 		if d := time.Until(c.Until); d > 0 {
 			return int64(math.Ceil(d.Seconds()))
@@ -308,7 +211,7 @@ func cooldownRemainingSeconds(c topCooldown) int64 {
 	return max(c.RemainingSeconds, 0)
 }
 
-func writeTopCooldowns(b *strings.Builder, items []topCooldown) {
+func writeTopCooldowns(b *strings.Builder, items []gateway.StatusCooldown) {
 	if len(items) == 0 {
 		return
 	}

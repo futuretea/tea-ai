@@ -13,10 +13,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
@@ -217,12 +220,12 @@ func TestSSELineCapRejectsOversize(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	rec := httptest.NewRecorder()
-	_, err := forwardWithSSELimit(context.Background(), rec, req, []byte(`{"model":"a/b"}`), TargetSpec{
+	_, err := forwardAttemptWithLimit(context.Background(), rec, req, []byte(`{"model":"a/b"}`), TargetSpec{
 		Protocol:      ProtoOpenAIChat,
 		UpstreamURL:   upstream.URL,
 		UpstreamModel: "b",
 		RewriteBody:   true,
-	}, upstream.Client(), 512)
+	}, upstream.Client(), HoldOptions{Enabled: false}, 512)
 	if !errors.Is(err, ErrSSELineTooLarge) {
 		t.Fatalf("expected ErrSSELineTooLarge, got %v", err)
 	}
@@ -523,3 +526,210 @@ func TestBatch2HeaderStripNestedNullUsageAndGeminiDotPath(t *testing.T) {
 	}
 }
 
+func TestForwardSameProtocolAnthropicTTLRetryAndInlineError(t *testing.T) {
+	t.Run("anthropic_ttl_downgrade_retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		var mu sync.Mutex
+		var seenTTLs []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			switch {
+			case strings.Contains(string(raw), `"1h"`):
+				seenTTLs = append(seenTTLs, "1h")
+			case strings.Contains(string(raw), `"5m"`):
+				seenTTLs = append(seenTTLs, "5m")
+			}
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"cache_control ttl 1h is not supported"}}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"recovered"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`)
+		}))
+		defer srv.Close()
+
+		body := `{"model":"anthropic/claude-sonnet-4-6","max_tokens":1024,"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		rec := httptest.NewRecorder()
+		res, err := Forward(context.Background(), rec, req, []byte(body), TargetSpec{
+			Protocol:      ProtoAnthropicMessages,
+			UpstreamURL:   srv.URL,
+			UpstreamModel: "claude-sonnet-4-6",
+			RewriteBody:   true,
+		}, srv.Client())
+		if err != nil {
+			t.Fatalf("Forward failed: %v", err)
+		}
+		if res.StatusCode != http.StatusOK || rec.Code != http.StatusOK {
+			t.Errorf("Forward status = (res=%d, rec=%d), want 200 (body=%s)", res.StatusCode, rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		gotTTLs := strings.Join(seenTTLs, ",")
+		mu.Unlock()
+		if attempts.Load() != 2 || gotTTLs != "1h,5m" {
+			t.Errorf("upstream attempts=%d seenTTLs=%q, want 2 \"1h,5m\"", attempts.Load(), gotTTLs)
+		}
+		if !strings.Contains(rec.Body.String(), "recovered") {
+			t.Errorf("expected recovered body after TTL downgrade retry, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("sse_inline_error_observed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"overloaded\"}}\n\n")
+		}))
+		defer srv.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		rec := httptest.NewRecorder()
+		res, err := Forward(context.Background(), rec, req, []byte(`{"model":"a/b","stream":true}`), TargetSpec{
+			Protocol:      ProtoOpenAIChat,
+			UpstreamURL:   srv.URL,
+			UpstreamModel: "b",
+			RewriteBody:   true,
+		}, srv.Client())
+		if err != nil {
+			t.Fatalf("Forward SSE failed: %v", err)
+		}
+		if res.StatusCode != http.StatusOK || !res.Streamed || !res.HeadersWritten {
+			t.Fatalf("unexpected Forward SSE result: %+v", res)
+		}
+		if !res.InlineErrorSeen {
+			t.Errorf("Forward res.InlineErrorSeen = false, want true for SSE inline error frame")
+		}
+		if !strings.Contains(rec.Body.String(), "overloaded") {
+			t.Errorf("expected inline error frame in client body, got %q", rec.Body.String())
+		}
+	})
+}
+
+func TestParseModelRefAndInspectInboundRequest(t *testing.T) {
+	ref := ParseModelRef("  anthropic/claude-sonnet-4-6(high) ")
+	if ref.Base != "anthropic/claude-sonnet-4-6" || ref.RawSuffix != "(high)" || ref.Thinking == nil || ref.Thinking.Mode != ThinkingLevel || ref.Thinking.Level != "high" {
+		t.Fatalf("ParseModelRef(high) = %+v", ref)
+	}
+	plain := ParseModelRef("openai/gpt-5(preview)")
+	if plain.Base != "openai/gpt-5(preview)" || plain.RawSuffix != "" || plain.Thinking != nil {
+		t.Fatalf("ParseModelRef(unrecognized paren) = %+v", plain)
+	}
+
+	// OpenAI Chat: stream + developer system fallback + tool continuation + X-Tea-Session-Id priority.
+	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	chatReq.Header.Set(SessionHeaderName, "tea-sess-1")
+	chatReq.Header.Set("X-Session-Id", "ignored-lower-priority")
+	chatBody := []byte(`{"stream":true,"prompt_cache_key":"body-sess","messages":[{"role":"developer","content":"dev sys"},{"role":"user","content":"first u"},{"role":"tool","content":"out"}]}`)
+	chatSig := InspectInboundRequest(ProtoOpenAIChat, chatReq, chatBody, "/chat/completions")
+	if !chatSig.Stream || !chatSig.WithinTurn || chatSig.ExplicitSessionID != "tea-sess-1" || chatSig.SessionSource != "hdr" {
+		t.Fatalf("OpenAI Chat signals mismatch: %+v", chatSig)
+	}
+	if !reflect.DeepEqual(chatSig.PrefixTexts, []string{"dev sys", "first u"}) {
+		t.Fatalf("OpenAI Chat prefix texts = %#v", chatSig.PrefixTexts)
+	}
+
+	// Anthropic Messages: metadata.user_id + tool_result block + block array system/user text.
+	anthBody := []byte(`{"metadata":{"user_id":"anth-u-9"},"system":[{"type":"text","text":"sysA"}],"messages":[{"role":"user","content":[{"type":"text","text":"u1"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`)
+	anthSig := InspectInboundRequest(ProtoAnthropicMessages, nil, anthBody, "/messages")
+	if anthSig.Stream || !anthSig.WithinTurn || anthSig.ExplicitSessionID != "anth-u-9" || anthSig.SessionSource != "body" {
+		t.Fatalf("Anthropic signals mismatch: %+v", anthSig)
+	}
+	if !reflect.DeepEqual(anthSig.PrefixTexts, []string{"sysA", "u1"}) {
+		t.Fatalf("Anthropic prefix texts = %#v", anthSig.PrefixTexts)
+	}
+
+	// OpenAI Responses: instructions + function_call_output.
+	respBody := []byte(`{"stream":true,"instructions":"inst","input":[{"role":"user","content":"ask"},{"type":"function_call_output","output":"42"}]}`)
+	respSig := InspectInboundRequest(ProtoOpenAIResponses, nil, respBody, "/responses")
+	if !respSig.Stream || !respSig.WithinTurn || !reflect.DeepEqual(respSig.PrefixTexts, []string{"inst", "ask"}) {
+		t.Fatalf("Responses signals mismatch: %+v", respSig)
+	}
+
+	// Gemini: stream from suffix + functionResponse + systemInstruction/contents parts.
+	gemBody := []byte(`{"systemInstruction":{"parts":[{"text":"gsys"}]},"contents":[{"parts":[{"text":"gu"}]},{"role":"user","parts":[{"functionResponse":{"name":"fn"}}]}]}`)
+	gemSig := InspectInboundRequest(ProtoGemini, nil, gemBody, ":streamGenerateContent")
+	if !gemSig.Stream || !gemSig.WithinTurn || !reflect.DeepEqual(gemSig.PrefixTexts, []string{"gsys", "gu"}) {
+		t.Fatalf("Gemini signals mismatch: %+v", gemSig)
+	}
+}
+
+func TestBuildUpstreamEndpointAndProtocolSelection(t *testing.T) {
+	ep := config.EndpointsConfig{
+		Chat:      "https://api.example.com/v1/",
+		Anthropic: "https://anth.example.com",
+		Gemini:    "https://gem.example.com/v1beta/",
+	}
+
+	// Cross-protocol OpenAI Chat -> Anthropic appends /v1/messages and uses x-api-key.
+	anthOut, err := BuildUpstreamEndpoint(EndpointOptions{
+		ClientProtocol:   ProtoOpenAIChat,
+		UpstreamProtocol: ProtoAnthropicMessages,
+		Endpoints:        ep,
+		UpstreamModel:    "claude-sonnet-4-6",
+		Suffix:           "/chat/completions",
+		RawQuery:         "key=leak&foo=bar",
+		APIKey:           "sk-anth",
+		Stream:           true,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpstreamEndpoint anthropic failed: %v", err)
+	}
+	if anthOut.URL != "https://anth.example.com/v1/messages" || anthOut.AuthHeaderName != "x-api-key" || anthOut.AuthHeaderValue != "sk-anth" || anthOut.GeminiStream {
+		t.Fatalf("unexpected anthropic endpoint: %+v", anthOut)
+	}
+
+	// Cross-protocol OpenAI Chat -> Gemini streaming sets :streamGenerateContent?alt=sse and escapes model segments.
+	gemOut, err := BuildUpstreamEndpoint(EndpointOptions{
+		ClientProtocol:   ProtoOpenAIChat,
+		UpstreamProtocol: ProtoGemini,
+		Endpoints:        ep,
+		UpstreamModel:    "google/gemini-2.5-pro",
+		Suffix:           "/chat/completions",
+		APIKey:           "gkey",
+		Stream:           true,
+	})
+	if err != nil {
+		t.Fatalf("BuildUpstreamEndpoint gemini cross-proto failed: %v", err)
+	}
+	if gemOut.URL != "https://gem.example.com/v1beta/models/google/gemini-2.5-pro:streamGenerateContent?alt=sse" || gemOut.AuthHeaderName != "x-goog-api-key" || gemOut.AuthHeaderValue != "gkey" {
+		t.Fatalf("unexpected gemini cross-proto endpoint: %+v", gemOut)
+	}
+
+	// Same-protocol Gemini strips ?key= while keeping ?alt=sse and sets GeminiStream.
+	sameGem, err := BuildUpstreamEndpoint(EndpointOptions{
+		ClientProtocol:   ProtoGemini,
+		UpstreamProtocol: ProtoGemini,
+		Endpoints:        ep,
+		UpstreamModel:    "gemini-2.5-pro",
+		Suffix:           ":streamGenerateContent",
+		RawQuery:         "key=secret&alt=sse",
+		APIKey:           "gkey",
+		Stream:           true,
+	})
+	if err != nil || sameGem.URL != "https://gem.example.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" || !sameGem.GeminiStream {
+		t.Fatalf("unexpected same-protocol gemini endpoint: out=%+v err=%v", sameGem, err)
+	}
+
+	// Invalid Gemini model identifier fails closed with ErrInvalidRequest.
+	if _, err := BuildUpstreamEndpoint(EndpointOptions{
+		ClientProtocol:   ProtoOpenAIChat,
+		UpstreamProtocol: ProtoGemini,
+		Endpoints:        ep,
+		UpstreamModel:    "../escape",
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for traversal model, got %v", err)
+	}
+	if err := ValidateUpstreamModel(ProtoGemini, "../escape"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("ValidateUpstreamModel expected ErrInvalidRequest, got %v", err)
+	}
+	if up, err := SelectUpstreamProtocol(ProtoOpenAIResponses, ep, true); err != nil || up != ProtoAnthropicMessages {
+		t.Fatalf("SelectUpstreamProtocol fallback = (%q, %v), want anthropic-messages", up, err)
+	}
+}

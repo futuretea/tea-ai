@@ -1,14 +1,12 @@
 package ir
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
 )
 
-// DecodeGeminiResponse decodes a non-streaming Gemini generateContent response into star IR.
-func DecodeGeminiResponse(body []byte, model string) (*Response, error) {
+func decodeGeminiResponse(body []byte, model string) (*Response, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode gemini response: %w", err)
@@ -37,8 +35,7 @@ func DecodeGeminiResponse(body []byte, model string) (*Response, error) {
 	return res, nil
 }
 
-// EncodeGeminiResponse encodes star IR Response into Gemini generateContent JSON.
-func EncodeGeminiResponse(res *Response) ([]byte, error) {
+func encodeGeminiResponse(res *Response) ([]byte, error) {
 	parts := buildGeminiParts(res.Parts)
 	if len(parts) == 0 {
 		parts = []any{map[string]any{"text": ""}}
@@ -62,27 +59,15 @@ type geminiStreamDecoder struct {
 	model   string
 }
 
-func (d *geminiStreamDecoder) DecodeData(payload []byte) []StreamEvent {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	var chunk map[string]any
-	if json.Unmarshal(trimmed, &chunk) != nil {
-		return nil
-	}
-	if isInlineStreamError(chunk) {
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(chunk)}}
-	}
+func (d *geminiStreamDecoder) DecodeEvent(chunk map[string]any) []StreamEvent {
 	var out []StreamEvent
 	if !d.started {
 		d.started = true
 		d.model = firstNonEmptyStr(strVal(chunk["modelVersion"]), d.model)
 		out = append(out, StreamEvent{Type: EventStart, ID: strVal(chunk["responseId"]), Model: d.model})
 	}
-	if chunk["usageMetadata"] != nil {
-		u := decodeGeminiUsage(chunk["usageMetadata"])
-		out = append(out, StreamEvent{Type: EventUsage, Usage: &u})
+	if obs, ok := decodeGeminiUsageObs(chunk["usageMetadata"]); ok {
+		out = append(out, newUsageEvent(obs))
 	}
 	if cands, ok := chunk["candidates"].([]any); ok && len(cands) > 0 {
 		if c0, ok := cands[0].(map[string]any); ok {
@@ -150,11 +135,11 @@ type geminiStreamEncoder struct {
 	done       bool
 	usage      *Usage
 	stopReason string
-	tools      map[int]*responsesToolAcc
+	tools      map[int]*toolAcc
 }
 
 func newGeminiStreamEncoder(model string) *geminiStreamEncoder {
-	return &geminiStreamEncoder{model: model, tools: make(map[int]*responsesToolAcc)}
+	return &geminiStreamEncoder{model: model, tools: make(map[int]*toolAcc)}
 }
 
 func (e *geminiStreamEncoder) Encode(ev StreamEvent) [][]byte {
@@ -173,7 +158,10 @@ func (e *geminiStreamEncoder) Encode(ev StreamEvent) [][]byte {
 		e.recordToolEvent(ev)
 		return nil
 	case EventUsage:
-		mergeUsagePtr(&e.usage, ev.Usage)
+		if ev.Usage != nil {
+			u := *ev.Usage
+			e.usage = &u
+		}
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -201,7 +189,10 @@ func (e *geminiStreamEncoder) encodeContentEvent(ev StreamEvent) [][]byte {
 
 func (e *geminiStreamEncoder) recordToolEvent(ev StreamEvent) {
 	if ev.Type == EventToolStart {
-		e.tools[ev.Index] = &responsesToolAcc{callID: EncodeToolID(ev.ToolID, maxSafeToolID), name: ev.ToolName}
+		if e.tools[ev.Index] != nil {
+			return
+		}
+		e.tools[ev.Index] = &toolAcc{callID: EncodeToolID(ev.ToolID, maxSafeToolID), name: ev.ToolName}
 		return
 	}
 	if acc := e.tools[ev.Index]; acc != nil {
@@ -257,17 +248,26 @@ func (e *geminiStreamEncoder) finish() [][]byte {
 	return [][]byte{sseDataFrame(payload)}
 }
 
-func decodeGeminiUsage(raw any) Usage {
+func decodeGeminiUsageObs(raw any) (usageObservation, bool) {
 	u, ok := raw.(map[string]any)
+	if !ok {
+		return usageObservation{}, false
+	}
+	return usageObservation{
+		promptTotal:      int64(intFromAny(u["promptTokenCount"])),
+		outputTokens:     int64(intFromAny(u["candidatesTokenCount"])),
+		outputExclReason: true,
+		cacheRead:        int64(intFromAny(u["cachedContentTokenCount"])),
+		reasoning:        int64(intFromAny(u["thoughtsTokenCount"])),
+	}, true
+}
+
+func decodeGeminiUsage(raw any) Usage {
+	obs, ok := decodeGeminiUsageObs(raw)
 	if !ok {
 		return Usage{}
 	}
-	prompt := int64(intFromAny(u["promptTokenCount"]))
-	out := int64(intFromAny(u["candidatesTokenCount"]))
-	cached := int64(intFromAny(u["cachedContentTokenCount"]))
-	thoughts := int64(intFromAny(u["thoughtsTokenCount"]))
-	inDirect := max(prompt-cached, 0)
-	return Usage{InputTokens: inDirect, OutputTokens: out + thoughts, CacheReadTokens: cached, ReasoningTokens: thoughts}
+	return obs.toUsage()
 }
 
 func encodeGeminiUsage(u Usage) map[string]any {

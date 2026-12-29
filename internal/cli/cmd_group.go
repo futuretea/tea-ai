@@ -66,8 +66,7 @@ func runGroupAdd(args []string, jsonMode bool, ioCfg IO) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.LoadFile(cfgPath)
-	if err != nil {
+	if err := requireConfigExists(cfgPath); err != nil {
 		return err
 	}
 	grp := config.RouteGroupConfig{
@@ -81,8 +80,10 @@ func runGroupAdd(args []string, jsonMode bool, ioCfg IO) error {
 			TTLSeconds: *affTTL,
 		},
 	}
-	cfg.Groups[id] = grp
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
+	if _, err := config.UpdateFile(cfgPath, func(cfg *config.Config) error {
+		cfg.Groups[id] = grp
+		return nil
+	}); err != nil {
 		return err
 	}
 	if jsonMode {
@@ -174,15 +175,16 @@ func runGroupRemove(args []string, jsonMode bool, ioCfg IO) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.LoadFile(cfgPath)
-	if err != nil {
+	if err := requireConfigExists(cfgPath); err != nil {
 		return err
 	}
-	if _, exists := cfg.Groups[id]; !exists {
-		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("group %q not found", id))
-	}
-	delete(cfg.Groups, id)
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
+	if _, err := config.UpdateFile(cfgPath, func(cfg *config.Config) error {
+		if _, exists := cfg.Groups[id]; !exists {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("group %q not found", id))
+		}
+		delete(cfg.Groups, id)
+		return nil
+	}); err != nil {
 		return err
 	}
 	if jsonMode {

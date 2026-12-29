@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
 	"github.com/futuretea/tea-ai/internal/redact"
@@ -166,4 +169,101 @@ func openVaultForCLI(ctx context.Context, home string, explicitPass string, ioCf
 		Passphrase: explicitPass,
 		Getenv:     ioCfg.Getenv,
 	})
+}
+
+func loadOrDefaultConfig(cfgPath string) (*config.Config, error) {
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || foundation.ExitCode(err) == foundation.ExitNotFound {
+			return config.DefaultConfig(), nil
+		}
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func requireConfigExists(cfgPath string) error {
+	if err := paths.RefuseSymlink(cfgPath); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, err.Error()).WithCause(err)
+	}
+	if _, err := os.Lstat(cfgPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryConfig, fmt.Sprintf("config file not found: %s", cfgPath)).WithCause(err)
+		}
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("stat config file: %v", err)).WithCause(err)
+	}
+	return nil
+}
+
+func newSecretResolver(home, explicitPass string, ioCfg IO) *vault.SecretResolver {
+	return vault.NewSecretResolver(vault.ResolverOptions{
+		HomeDir:    home,
+		Passphrase: explicitPass,
+		Getenv:     ioCfg.Getenv,
+		Redactor:   ioCfg.Redactor,
+	})
+}
+
+type keyRefSource struct {
+	noAuth      bool
+	apiKeyEnv   string
+	apiKeyStdin bool
+	secretID    string
+}
+
+func planKeyRef(src keyRefSource) string {
+	if src.noAuth {
+		return "none"
+	}
+	if envName := strings.TrimSpace(src.apiKeyEnv); envName != "" {
+		return fmt.Sprintf("${%s}", envName)
+	}
+	return "vault:" + src.secretID
+}
+
+func storeKeyRefSecret(ctx context.Context, home string, src keyRefSource, ioCfg IO) (string, error) {
+	if src.noAuth || strings.TrimSpace(src.apiKeyEnv) != "" {
+		return planKeyRef(src), nil
+	}
+	secret, err := readSecretKey(src.apiKeyStdin, ioCfg)
+	if err != nil {
+		return "", err
+	}
+	ioCfg.Redactor.Add(secret)
+	v, err := openVaultForCLI(ctx, home, "", ioCfg)
+	if err != nil {
+		return "", err
+	}
+	if err := v.Set(ctx, src.secretID, secret); err != nil {
+		return "", err
+	}
+	return "vault:" + src.secretID, nil
+}
+
+func cleanupProviderVaultSecrets(ctx context.Context, home string, cfg *config.Config, p config.ProviderConfig, ioCfg IO) error {
+	if p.APIKey != "" {
+		if err := cleanupUnusedVaultSecret(ctx, home, cfg, p.APIKey, ioCfg); err != nil {
+			return err
+		}
+	}
+	for _, k := range p.Keys {
+		if err := cleanupUnusedVaultSecret(ctx, home, cfg, k.APIKey, ioCfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanupUnusedVaultSecret(ctx context.Context, home string, cfg *config.Config, keyRef string, ioCfg IO) error {
+	ref, err := config.ParseKeyRef(keyRef)
+	if err != nil {
+		return err
+	}
+	if ref.Kind != config.KeyRefVault || slices.Contains(cfg.VaultSecretIDs(false), ref.Name) {
+		return nil
+	}
+	return vault.DeleteIfPresent(ctx, vault.Options{
+		HomeDir: home,
+		Getenv:  ioCfg.Getenv,
+	}, ref.Name)
 }

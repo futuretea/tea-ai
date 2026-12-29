@@ -249,8 +249,8 @@ func TestScenarioAGoldenReverseProxyAndAntiBanTransparency(t *testing.T) {
 		t.Fatalf("passthrough_only 429 mismatch: hits=%d status=%d retry-after=%q x-should-retry=%q",
 			cpaHits.Load(), rlResp.StatusCode, rlResp.Header.Get("Retry-After"), rlResp.Header.Get("X-Should-Retry"))
 	}
-	if len(gwRef.Cooldown().Snapshot()) != 0 {
-		t.Fatalf("passthrough_only provider unexpectedly cooled down: %+v", gwRef.Cooldown().Snapshot())
+	if len(gwRef.CooldownSnapshot()) != 0 {
+		t.Fatalf("passthrough_only provider unexpectedly cooled down: %+v", gwRef.CooldownSnapshot())
 	}
 
 	// 5. Public listener rejects daemon.json token; external IP ban never locks out local CLI on ctrlListener.

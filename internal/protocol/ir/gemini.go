@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// ParseGeminiRequest decodes a Gemini generateContent JSON request into star IR.
-func ParseGeminiRequest(body []byte, model string, stream bool) (*Request, error) {
+func parseGeminiRequest(body []byte, model string, stream bool) (*Request, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse gemini request: %w", err)
@@ -224,8 +223,7 @@ func parseGeminiThinking(raw any) *ThinkingSpec {
 	return &ThinkingSpec{Mode: ThinkingBudget, Budget: b}
 }
 
-// BuildGeminiRequest encodes star IR into a Gemini generateContent JSON body.
-func BuildGeminiRequest(req *Request) ([]byte, error) {
+func buildGeminiRequest(req *Request) ([]byte, error) {
 	aligned := AlignMessages(req.Messages, "gemini", true)
 	out := map[string]any{
 		"contents": buildGeminiContents(aligned),

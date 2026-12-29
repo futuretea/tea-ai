@@ -1,16 +1,24 @@
 package gateway
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
-	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/protocol"
-	"github.com/futuretea/tea-ai/internal/protocol/ir"
+)
+
+const maxLCPSampleBytes = 4096
+
+var (
+	isoTimestampRe = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	uuidMaskRe     = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	epochMaskRe    = regexp.MustCompile(`\b1[6789]\d{8}(?:\d{3})?\b`)
 )
 
 type resolvedRoute struct {
@@ -19,33 +27,31 @@ type resolvedRoute struct {
 	Affinity                config.AffinityConfig
 	BootstrapTimeout        time.Duration
 	DisableBootstrapTimeout bool
-	ThinkingOverride        *ir.ThinkingSpec
+	ThinkingOverride        *protocol.ThinkingSpec
 	Candidates              []Candidate
 }
 
 func (h *Handler) resolveRoute(
 	cfg *config.Config,
 	proto protocol.Protocol,
-	rawModel string,
+	modelRef protocol.ModelRef,
 	suffix string,
-	rawQuery string,
 ) (resolvedRoute, int, error) {
 	if cfg == nil {
 		return resolvedRoute{}, http.StatusServiceUnavailable, fmt.Errorf("gateway config is not loaded")
 	}
-	cleanModel, thinkingOverride := ir.ParseModelThinkingSuffix(rawModel)
-	prefix, rest, ok := splitModelRef(cleanModel)
+	prefix, rest, ok := splitModelRef(modelRef.Base)
 	if !ok {
-		return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("model %q must use <provider>/<model> or group/<id> format", rawModel)
+		return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("model %q must use <provider>/<model> or group/<id> format", modelRef.Base+modelRef.RawSuffix)
 	}
-	allowCross := isCrossProtocolEligible(proto, suffix)
+	allowCross := protocol.IsCrossProtocolEligible(proto, suffix)
 	if prefix == "group" {
 		route, code, err := resolveGroupRoute(cfg, proto, rest, allowCross)
-		route.ThinkingOverride = thinkingOverride
+		route.ThinkingOverride = modelRef.Thinking
 		return route, code, err
 	}
 	route, code, err := resolvePhysicalRoute(cfg, proto, prefix, rest, allowCross)
-	route.ThinkingOverride = thinkingOverride
+	route.ThinkingOverride = modelRef.Thinking
 	return route, code, err
 }
 
@@ -59,24 +65,19 @@ func resolvePhysicalRoute(
 	if !exists {
 		return resolvedRoute{}, http.StatusNotFound, fmt.Errorf("unknown provider %q", providerID)
 	}
-	p := catalog.ApplyPresetDefaults(rawProvider)
+	p := rawProvider.Effective()
 	if !p.IsEnabled() {
 		return resolvedRoute{}, http.StatusForbidden, fmt.Errorf("provider %q is disabled", providerID)
 	}
-	if err := catalog.ValidateEffectiveProvider(providerID, rawProvider); err != nil {
-		return resolvedRoute{}, http.StatusForbidden, err
-	}
-	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
+	upProto, err := protocol.SelectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
 	if err != nil {
 		if p.PassthroughOnly {
 			return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("provider %q is passthrough_only and does not configure a native %s endpoint", providerID, proto)
 		}
 		return resolvedRoute{}, http.StatusBadRequest, err
 	}
-	if upProto == protocol.ProtoGemini {
-		if _, ok := protocol.EscapeModelPathSegments(modelID); !ok {
-			return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("%w: invalid Gemini model identifier %q", protocol.ErrInvalidRequest, modelID)
-		}
+	if err := protocol.ValidateUpstreamModel(upProto, modelID); err != nil {
+		return resolvedRoute{}, http.StatusBadRequest, err
 	}
 	cands := expandProviderCandidates(providerID, modelID, "", upProto, p)
 	if len(cands) == 0 {
@@ -135,59 +136,23 @@ func expandGroupCandidates(cfg *config.Config, members []string, proto protocol.
 }
 
 func expandSingleGroupMember(cfg *config.Config, member string, proto protocol.Protocol, allowCross bool) []Candidate {
-	base, keyFilter, _ := strings.Cut(strings.TrimSpace(member), "#")
-	provID, modelID, ok := splitModelRef(base)
-	if !ok {
-		return nil
-	}
-	rawProv, ok := cfg.Providers[provID]
-	if !ok {
-		return nil
-	}
-	p := catalog.ApplyPresetDefaults(rawProv)
-	if !p.IsEnabled() || catalog.ValidateEffectiveProvider(provID, rawProv) != nil {
-		return nil
-	}
-	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
+	gm, err := config.ParseGroupMember(member)
 	if err != nil {
 		return nil
 	}
-	if upProto == protocol.ProtoGemini {
-		if _, ok := protocol.EscapeModelPathSegments(modelID); !ok {
-			return nil
-		}
+	rawProv, ok := cfg.Providers[gm.ProviderID]
+	if !ok {
+		return nil
 	}
-	return expandProviderCandidates(provID, modelID, keyFilter, upProto, p)
-}
-
-func isCrossProtocolEligible(proto protocol.Protocol, suffix string) bool {
-	if suffix == "/messages/count_tokens" {
-		return false
+	p := rawProv.Effective()
+	if !p.IsEnabled() {
+		return nil
 	}
-	if proto == protocol.ProtoGemini {
-		return suffix == ":generateContent" || suffix == ":streamGenerateContent"
+	upProto, err := protocol.SelectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
+	if err != nil || protocol.ValidateUpstreamModel(upProto, gm.ModelID) != nil {
+		return nil
 	}
-	return true
-}
-
-func selectUpstreamProtocol(clientProto protocol.Protocol, ep config.EndpointsConfig, allowCross bool) (protocol.Protocol, error) {
-	if _, err := selectProtocolBaseURL(clientProto, ep); err == nil {
-		return clientProto, nil
-	}
-	if !allowCross {
-		return "", fmt.Errorf("provider does not configure a native %s endpoint", clientProto)
-	}
-	for _, fallback := range []protocol.Protocol{
-		protocol.ProtoAnthropicMessages,
-		protocol.ProtoOpenAIResponses,
-		protocol.ProtoOpenAIChat,
-		protocol.ProtoGemini,
-	} {
-		if _, err := selectProtocolBaseURL(fallback, ep); err == nil {
-			return fallback, nil
-		}
-	}
-	return "", fmt.Errorf("provider has no configured upstream protocol endpoints")
+	return expandProviderCandidates(gm.ProviderID, gm.ModelID, gm.KeyID, upProto, p)
 }
 
 func expandProviderCandidates(providerID, modelID, keyFilter string, upProto protocol.Protocol, p config.ProviderConfig) []Candidate {
@@ -218,22 +183,12 @@ func expandProviderCandidates(providerID, modelID, keyFilter string, upProto pro
 
 func (h *Handler) buildTargetSpec(
 	cand Candidate,
-	clientProto protocol.Protocol,
-	body []byte,
-	suffix string,
-	rawQuery string,
-	rewriteBody bool,
-	thinkingOverride *ir.ThinkingSpec,
+	in inboundRequest,
+	thinkingOverride *protocol.ThinkingSpec,
 ) (protocol.TargetSpec, error) {
 	upProto := cand.UpstreamProtocol
 	if upProto == "" {
-		upProto = clientProto
-	}
-	streamReq := detectStreamRequest(clientProto, body, suffix)
-	upSuffix, upQuery := resolveUpstreamSuffixAndQuery(clientProto, upProto, suffix, rawQuery, streamReq)
-	upstreamURL, err := buildUpstreamURL(upProto, cand.Provider.Endpoints, cand.ModelID, upSuffix, upQuery)
-	if err != nil {
-		return protocol.TargetSpec{}, err
+		upProto = in.Proto
 	}
 	apiKey, err := config.ResolveKeyRef(cand.APIKeyRef, h.opts.Getenv, h.opts.VaultGet)
 	if err != nil {
@@ -242,16 +197,29 @@ func (h *Handler) buildTargetSpec(
 	if apiKey != "" && h.opts.Redactor != nil {
 		h.opts.Redactor.Add(apiKey)
 	}
-	authName, authVal := resolveAuthHeader(upProto, cand.Provider.AuthHeader, apiKey)
-	return protocol.TargetSpec{
-		Protocol:         clientProto,
+	ep, err := protocol.BuildUpstreamEndpoint(protocol.EndpointOptions{
+		ClientProtocol:   in.Proto,
 		UpstreamProtocol: upProto,
-		UpstreamURL:      upstreamURL,
+		Endpoints:        cand.Provider.Endpoints,
 		UpstreamModel:    cand.ModelID,
-		AuthHeaderName:   authName,
-		AuthHeaderValue:  authVal,
+		Suffix:           in.Suffix,
+		RawQuery:         in.RawQuery,
+		AuthHeader:       cand.Provider.AuthHeader,
+		APIKey:           apiKey,
+		Stream:           in.Signals.Stream,
+	})
+	if err != nil {
+		return protocol.TargetSpec{}, err
+	}
+	return protocol.TargetSpec{
+		Protocol:         in.Proto,
+		UpstreamProtocol: upProto,
+		UpstreamURL:      ep.URL,
+		UpstreamModel:    cand.ModelID,
+		AuthHeaderName:   ep.AuthHeaderName,
+		AuthHeaderValue:  ep.AuthHeaderValue,
 		ExtraHeaders:     cand.Provider.Headers,
-		RewriteBody:      rewriteBody,
+		RewriteBody:      in.RewriteBody,
 		PassthroughOnly:  cand.Provider.PassthroughOnly,
 		ThinkingOverride: thinkingOverride,
 		PayloadRules: protocol.PayloadRules{
@@ -259,40 +227,8 @@ func (h *Handler) buildTargetSpec(
 			Override: cand.Provider.Payload.Override,
 			Filter:   cand.Provider.Payload.Filter,
 		},
-		GeminiStream: clientProto == protocol.ProtoGemini && strings.Contains(strings.ToLower(suffix), "stream"),
+		GeminiStream: ep.GeminiStream,
 	}, nil
-}
-
-func detectStreamRequest(proto protocol.Protocol, body []byte, suffix string) bool {
-	if proto == protocol.ProtoGemini {
-		return strings.Contains(strings.ToLower(suffix), "stream")
-	}
-	var top struct {
-		Stream bool `json:"stream"`
-	}
-	_ = json.Unmarshal(body, &top)
-	return top.Stream
-}
-
-func resolveUpstreamSuffixAndQuery(clientProto, upProto protocol.Protocol, suffix, rawQuery string, streamReq bool) (string, string) {
-	if clientProto == upProto {
-		return suffix, rawQuery
-	}
-	switch upProto {
-	case protocol.ProtoOpenAIChat:
-		return "/chat/completions", ""
-	case protocol.ProtoOpenAIResponses:
-		return "/responses", ""
-	case protocol.ProtoAnthropicMessages:
-		return "/messages", ""
-	case protocol.ProtoGemini:
-		if streamReq {
-			return ":streamGenerateContent", "alt=sse"
-		}
-		return ":generateContent", ""
-	default:
-		return suffix, rawQuery
-	}
 }
 
 func splitModelRef(raw string) (providerID, upstreamModel string, ok bool) {
@@ -304,80 +240,69 @@ func splitModelRef(raw string) (providerID, upstreamModel string, ok bool) {
 	return strings.TrimSpace(prov), strings.TrimSpace(rest), true
 }
 
-func buildUpstreamURL(proto protocol.Protocol, ep config.EndpointsConfig, upstreamModel, suffix, rawQuery string) (string, error) {
-	base, err := selectProtocolBaseURL(proto, ep)
-	if err != nil {
-		return "", err
+// ExtractSessionSignal derives a stable session identifier and whether the
+// current request is a tool-result continuation inside an active turn.
+func ExtractSessionSignal(r *http.Request, body []byte, proto protocol.Protocol) (sessionID string, withinTurn bool) {
+	return sessionSignalFromSignals(protocol.InspectInboundRequest(proto, r, body, ""))
+}
+
+// SessionFingerprint computes a deterministic cross-protocol LCP hash over the
+// masked system prompt and initial user message so changing timestamps/UUIDs
+// never bust prompt-cache session affinity.
+func SessionFingerprint(body []byte, proto protocol.Protocol) string {
+	if len(body) == 0 {
+		return ""
 	}
-	var target string
-	switch proto {
-	case protocol.ProtoOpenAIChat, protocol.ProtoOpenAIResponses:
-		target = base + suffix
-	case protocol.ProtoAnthropicMessages:
-		if strings.HasSuffix(base, "/v1") {
-			target = base + suffix
-		} else {
-			target = base + "/v1" + suffix
+	return fingerprintPrefixTexts(protocol.InspectInboundRequest(proto, nil, body, "").PrefixTexts)
+}
+
+func sessionSignalFromSignals(sig protocol.InboundSignals) (string, bool) {
+	if sig.ExplicitSessionID != "" {
+		prefix := sig.SessionSource
+		if prefix == "" {
+			prefix = "hdr"
 		}
-	case protocol.ProtoGemini:
-		escaped, ok := protocol.EscapeModelPathSegments(upstreamModel)
-		if !ok {
-			return "", fmt.Errorf("%w: invalid Gemini model identifier %q", protocol.ErrInvalidRequest, upstreamModel)
+		return prefix + ":" + sig.ExplicitSessionID, sig.WithinTurn
+	}
+	if fp := fingerprintPrefixTexts(sig.PrefixTexts); fp != "" {
+		return "lcp:" + fp, sig.WithinTurn
+	}
+	return "", sig.WithinTurn
+}
+
+func fingerprintPrefixTexts(texts []string) string {
+	if len(texts) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	anyNonEmpty := false
+	for i, text := range texts {
+		if text != "" {
+			anyNonEmpty = true
 		}
-		target = base + "/models/" + escaped + suffix
-	default:
-		return "", fmt.Errorf("unsupported protocol %q", proto)
+		if i > 0 {
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte(maskDynamicTokens(sampleBounded(text))))
 	}
-	if cleanQuery := protocol.StripQueryAuth(rawQuery); cleanQuery != "" {
-		target += "?" + cleanQuery
+	if !anyNonEmpty {
+		return ""
 	}
-	return target, nil
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-func selectProtocolBaseURL(proto protocol.Protocol, ep config.EndpointsConfig) (string, error) {
-	var raw string
-	switch proto {
-	case protocol.ProtoOpenAIChat:
-		raw = ep.Chat
-	case protocol.ProtoOpenAIResponses:
-		raw = ep.Responses
-	case protocol.ProtoAnthropicMessages:
-		raw = ep.Anthropic
-	case protocol.ProtoGemini:
-		raw = ep.Gemini
-	}
-	clean := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if clean == "" {
-		return "", fmt.Errorf("provider does not configure a native %s endpoint", proto)
-	}
-	return clean, nil
+func maskDynamicTokens(s string) string {
+	s = isoTimestampRe.ReplaceAllString(s, "<TS>")
+	s = uuidMaskRe.ReplaceAllString(s, "<UUID>")
+	s = epochMaskRe.ReplaceAllString(s, "<EPOCH>")
+	return strings.TrimSpace(s)
 }
 
-func resolveAuthHeader(proto protocol.Protocol, mode, apiKey string) (string, string) {
-	if apiKey == "" {
-		return "", ""
+func sampleBounded(s string) string {
+	if len(s) <= maxLCPSampleBytes {
+		return s
 	}
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "x-api-key":
-		return "x-api-key", apiKey
-	case "x-goog-api-key":
-		return "x-goog-api-key", apiKey
-	case "bearer":
-		return "Authorization", "Bearer " + apiKey
-	default:
-		return defaultAuthHeaderForProtocol(proto, apiKey)
-	}
-}
-
-func defaultAuthHeaderForProtocol(proto protocol.Protocol, apiKey string) (string, string) {
-	switch proto {
-	case protocol.ProtoAnthropicMessages:
-		return "x-api-key", apiKey
-	case protocol.ProtoGemini:
-		return "x-goog-api-key", apiKey
-	case protocol.ProtoOpenAIChat, protocol.ProtoOpenAIResponses:
-		return "Authorization", "Bearer " + apiKey
-	default:
-		return "Authorization", "Bearer " + apiKey
-	}
+	third := maxLCPSampleBytes / 3
+	mid := len(s) / 2
+	return s[:third] + "|" + s[mid-third/2:mid+third/2] + "|" + s[len(s)-third:]
 }

@@ -173,3 +173,46 @@ func TestStoreOpenHandlesHashPathAndRefusesWalSymlink(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyWindowTotalsFlushesAsyncQueue(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ck, _, err := st.CreateClientKey(store.CreateKeyInput{
+		Name: "async-totals-user",
+		Role: "user",
+	})
+	if err != nil {
+		t.Fatalf("CreateClientKey failed: %v", err)
+	}
+
+	now := time.Now().UTC()
+	ok := st.RecordUsageAsync(store.UsageRecord{
+		Timestamp:    now.Unix(),
+		ClientKeyID:  ck.ID,
+		Provider:     "openai",
+		KeyID:        "default",
+		Model:        "gpt-5",
+		Protocol:     "openai-chat",
+		StatusCode:   200,
+		InputTokens:  120,
+		OutputTokens: 30,
+		CostUSD:      0.042,
+		DurationMs:   50,
+	})
+	if !ok {
+		t.Fatalf("RecordUsageAsync dropped record")
+	}
+
+	// Call KeyWindowTotals immediately without manual st.Flush().
+	wt, err := st.KeyWindowTotals(ck.ID, now)
+	if err != nil {
+		t.Fatalf("KeyWindowTotals failed: %v", err)
+	}
+	if wt.Day.Tokens != 150 || math.Abs(wt.Total.USD-0.042) > 1e-9 {
+		t.Fatalf("KeyWindowTotals missed queued async record: got day.tokens=%d total.usd=%.6f, want day.tokens=150 total.usd=0.042", wt.Day.Tokens, wt.Total.USD)
+	}
+}

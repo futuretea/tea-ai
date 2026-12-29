@@ -13,6 +13,7 @@ import fs from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SUPPORTED_TARGETS } from "../npm/tea-ai/targets.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_URL = "git+https://github.com/futuretea/tea-ai.git";
@@ -20,13 +21,7 @@ const HOMEPAGE_URL = "https://github.com/futuretea/tea-ai#readme";
 const BUGS_URL = "https://github.com/futuretea/tea-ai/issues";
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
-export const ALL_TARGETS = Object.freeze([
-  { id: "darwin-arm64", os: "darwin", cpu: "arm64", pkg: "@futuretea/tea-ai-darwin-arm64", binName: "tea-ai" },
-  { id: "darwin-x64", os: "darwin", cpu: "x64", pkg: "@futuretea/tea-ai-darwin-x64", binName: "tea-ai" },
-  { id: "linux-x64-gnu", os: "linux", cpu: "x64", pkg: "@futuretea/tea-ai-linux-x64-gnu", binName: "tea-ai" },
-  { id: "linux-arm64-gnu", os: "linux", cpu: "arm64", pkg: "@futuretea/tea-ai-linux-arm64-gnu", binName: "tea-ai" },
-  { id: "win32-x64-msvc", os: "win32", cpu: "x64", pkg: "@futuretea/tea-ai-win32-x64-msvc", binName: "tea-ai.exe" },
-]);
+export const ALL_TARGETS = SUPPORTED_TARGETS;
 
 const EXT_SOURCE_FILES = [
   "fs-atomic.ts",
@@ -137,7 +132,7 @@ function stageAggregatePackage(version, outDir) {
   fs.mkdirSync(path.join(pkgDir, "bin"), { recursive: true });
 
   const tplDir = path.join(REPO_ROOT, "npm", "tea-ai");
-  for (const name of ["index.mjs", "index.d.ts", "README.md"]) {
+  for (const name of ["index.mjs", "targets.mjs", "index.d.ts", "README.md"]) {
     fs.copyFileSync(path.join(tplDir, name), path.join(pkgDir, name));
   }
   const destShim = path.join(pkgDir, "bin", "tea-ai.mjs");
@@ -174,7 +169,7 @@ function stageAggregatePackage(version, outDir) {
       "tea-ai": "./bin/tea-ai.mjs",
     },
     optionalDependencies,
-    files: ["index.mjs", "index.d.ts", "bin/tea-ai.mjs", "ext/", "LICENSE", "README.md"],
+    files: ["index.mjs", "targets.mjs", "index.d.ts", "bin/tea-ai.mjs", "ext/", "LICENSE", "README.md"],
   });
   return pkgDir;
 }

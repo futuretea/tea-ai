@@ -170,6 +170,9 @@ func (s *Store) KeyWindowTotals(keyID string, now time.Time) (WindowTotals, erro
 	if s == nil {
 		return WindowTotals{}, nil
 	}
+	if err := s.Flush(); err != nil {
+		return WindowTotals{}, err
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}

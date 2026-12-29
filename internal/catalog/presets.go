@@ -1,16 +1,14 @@
 package catalog
 
 import (
-	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
-	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
-// Preset defines built-in defaults for a well-known API key provider or Coding Plan.
+// Preset defines built-in defaults and catalog metadata for a well-known API
+// key provider or Coding Plan.
 type Preset struct {
 	ID            string
 	Name          string
@@ -20,217 +18,57 @@ type Preset struct {
 	DefaultModels []string
 }
 
-var builtinPresets = []Preset{
-	{
-		ID:         "openai",
-		Name:       "OpenAI",
-		Endpoints:  config.EndpointsConfig{Chat: "https://api.openai.com/v1", Responses: "https://api.openai.com/v1"},
-		AuthHeader: "bearer",
-		DefaultModels: []string{
-			"gpt-5", "gpt-5-mini", "gpt-4.1", "o3", "o4-mini",
-		},
-	},
-	{
-		ID:         "anthropic",
-		Name:       "Anthropic",
-		Endpoints:  config.EndpointsConfig{Anthropic: "https://api.anthropic.com"},
-		AuthHeader: "x-api-key",
-		DefaultModels: []string{
-			"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5",
-		},
-	},
-	{
-		ID:         "gemini",
-		Name:       "Google Gemini",
-		Endpoints:  config.EndpointsConfig{Gemini: "https://generativelanguage.googleapis.com/v1beta"},
-		AuthHeader: "x-goog-api-key",
-		DefaultModels: []string{
-			"gemini-2.5-pro", "gemini-2.5-flash",
-		},
-	},
-	{
-		ID:   "deepseek",
-		Name: "DeepSeek",
-		Endpoints: config.EndpointsConfig{
-			Chat:      "https://api.deepseek.com/v1",
-			Responses: "https://api.deepseek.com/v1",
-			Anthropic: "https://api.deepseek.com/anthropic",
-		},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"deepseek-chat", "deepseek-reasoner"},
-	},
-	{
-		ID:            "kimi",
-		Name:          "Kimi (Moonshot)",
-		Endpoints:     config.EndpointsConfig{Chat: "https://api.moonshot.cn/v1"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"kimi-k2-0905-preview", "kimi-k2.5"},
-	},
-	{
-		ID:   "kimi-code",
-		Name: "Kimi Code Plan",
-		Endpoints: config.EndpointsConfig{
-			Chat:      "https://api.kimi.com/coding/v1",
-			Anthropic: "https://api.kimi.com/coding",
-		},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"kimi-for-coding"},
-	},
-	{
-		ID:            "zhipu",
-		Name:          "Zhipu GLM",
-		Endpoints:     config.EndpointsConfig{Chat: "https://open.bigmodel.cn/api/paas/v4"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"glm-5", "glm-4.5"},
-	},
-	{
-		ID:   "zhipu-coding",
-		Name: "Zhipu GLM Coding Plan",
-		Endpoints: config.EndpointsConfig{
-			Chat:      "https://open.bigmodel.cn/api/coding/paas/v4",
-			Anthropic: "https://open.bigmodel.cn/api/anthropic",
-		},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"glm-5", "glm-4.7"},
-	},
-	{
-		ID:            "ark",
-		Name:          "Volcengine Ark",
-		Endpoints:     config.EndpointsConfig{Chat: "https://ark.cn-beijing.volces.com/api/v3"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"doubao-seed-1-6-250615"},
-	},
-	{
-		ID:            "ark-coding",
-		Name:          "Volcengine Ark Coding Plan",
-		Endpoints:     config.EndpointsConfig{Chat: "https://ark.cn-beijing.volces.com/api/coding/v3"},
-		AuthHeader:    "bearer",
-		NoList:        true,
-		DefaultModels: []string{"ark-code-latest", "deepseek-v3-250324", "kimi-k2-250711"},
-	},
-	{
-		ID:            "dashscope",
-		Name:          "Alibaba DashScope",
-		Endpoints:     config.EndpointsConfig{Chat: "https://dashscope.aliyuncs.com/compatible-mode/v1"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"qwen3-coder-plus", "qwen-max"},
-	},
-	{
-		ID:   "minimax",
-		Name: "MiniMax",
-		Endpoints: config.EndpointsConfig{
-			Chat:      "https://api.minimaxi.com/v1",
-			Anthropic: "https://api.minimaxi.com/anthropic",
-		},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{"MiniMax-M2", "MiniMax-M1"},
-	},
-	{
-		ID:            "openrouter",
-		Name:          "OpenRouter",
-		Endpoints:     config.EndpointsConfig{Chat: "https://openrouter.ai/api/v1"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{},
-	},
-	{
-		ID:            "ollama",
-		Name:          "Ollama (Local)",
-		Endpoints:     config.EndpointsConfig{Chat: "http://127.0.0.1:11434/v1"},
-		AuthHeader:    "bearer",
-		DefaultModels: []string{},
-	},
+type catalogPresetExtra struct {
+	NoList        bool
+	DefaultModels []string
 }
 
-// ListPresets returns a copy of all built-in provider presets.
+var catalogPresetExtras = map[string]catalogPresetExtra{
+	"openai":       {DefaultModels: []string{"gpt-5", "gpt-5-mini", "gpt-4.1", "o3", "o4-mini"}},
+	"anthropic":    {DefaultModels: []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"}},
+	"gemini":       {DefaultModels: []string{"gemini-2.5-pro", "gemini-2.5-flash"}},
+	"deepseek":     {DefaultModels: []string{"deepseek-chat", "deepseek-reasoner"}},
+	"kimi":         {DefaultModels: []string{"kimi-k2-0905-preview", "kimi-k2.5"}},
+	"kimi-code":    {DefaultModels: []string{"kimi-for-coding"}},
+	"zhipu":        {DefaultModels: []string{"glm-5", "glm-4.5"}},
+	"zhipu-coding": {DefaultModels: []string{"glm-5", "glm-4.7"}},
+	"ark":          {DefaultModels: []string{"doubao-seed-1-6-250615"}},
+	"ark-coding":   {NoList: true, DefaultModels: []string{"ark-code-latest", "deepseek-v3-250324", "kimi-k2-250711"}},
+	"dashscope":    {DefaultModels: []string{"qwen3-coder-plus", "qwen-max"}},
+	"minimax":      {DefaultModels: []string{"MiniMax-M2", "MiniMax-M1"}},
+	"openrouter":   {DefaultModels: []string{}},
+	"ollama":       {DefaultModels: []string{}},
+}
+
+func presetFromConfig(cp config.ProviderPreset) Preset {
+	extra := catalogPresetExtras[cp.ID]
+	return Preset{
+		ID:            cp.ID,
+		Name:          cp.Name,
+		Endpoints:     cp.Endpoints,
+		AuthHeader:    cp.AuthHeader,
+		NoList:        extra.NoList,
+		DefaultModels: append([]string(nil), extra.DefaultModels...),
+	}
+}
+
+// ListPresets returns a copy of all built-in provider presets with catalog metadata.
 func ListPresets() []Preset {
-	out := make([]Preset, len(builtinPresets))
-	copy(out, builtinPresets)
+	base := config.ListPresets()
+	out := make([]Preset, 0, len(base))
+	for _, cp := range base {
+		out = append(out, presetFromConfig(cp))
+	}
 	return out
 }
 
 // LookupPreset resolves a preset by ID (case-insensitive).
 func LookupPreset(id string) (Preset, bool) {
-	needle := strings.ToLower(strings.TrimSpace(id))
-	for _, p := range builtinPresets {
-		if p.ID == needle {
-			return p, true
-		}
-	}
-	return Preset{}, false
-}
-
-// ApplyPresetDefaults fills unset endpoint URLs and auth_header from the
-// provider's declared preset without overwriting explicit user settings.
-func ApplyPresetDefaults(p config.ProviderConfig) config.ProviderConfig {
-	preset, ok := LookupPreset(p.Preset)
+	cp, ok := config.LookupPreset(id)
 	if !ok {
-		return p
+		return Preset{}, false
 	}
-	out := p
-	if strings.TrimSpace(out.AuthHeader) == "" {
-		out.AuthHeader = preset.AuthHeader
-	}
-	if !hasAnyEndpoint(out.Endpoints) {
-		out.Endpoints = preset.Endpoints
-	}
-	return out
-}
-
-// ValidateEffectiveProvider expands preset defaults and refuses api_key: none
-// against any non-loopback endpoint unless allow_unauthenticated_remote is true.
-func ValidateEffectiveProvider(id string, raw config.ProviderConfig) error {
-	if !providerHasNoneKey(raw) || raw.AllowUnauthenticatedRemote {
-		return nil
-	}
-	eff := ApplyPresetDefaults(raw)
-	for _, ep := range []string{eff.Endpoints.Chat, eff.Endpoints.Responses, eff.Endpoints.Anthropic, eff.Endpoints.Gemini} {
-		trimmed := strings.TrimSpace(ep)
-		if trimmed != "" && !config.IsLoopbackEndpoint(trimmed) {
-			return foundation.NewError(
-				foundation.ExitSecurity,
-				foundation.CategorySecurity,
-				fmt.Sprintf("provider %q uses api_key: none with non-loopback endpoint %q without allow_unauthenticated_remote: true", id, trimmed),
-			)
-		}
-	}
-	return nil
-}
-
-// ValidateEffectiveProviders validates every configured provider after expanding preset defaults.
-func ValidateEffectiveProviders(cfg *config.Config) error {
-	if cfg == nil {
-		return nil
-	}
-	ids := make([]string, 0, len(cfg.Providers))
-	for id := range cfg.Providers {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if err := ValidateEffectiveProvider(id, cfg.Providers[id]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func providerHasNoneKey(p config.ProviderConfig) bool {
-	if ref, err := config.ParseKeyRef(p.APIKey); err == nil && ref.Kind == config.KeyRefNone {
-		return true
-	}
-	for _, k := range p.Keys {
-		if ref, err := config.ParseKeyRef(k.APIKey); err == nil && ref.Kind == config.KeyRefNone {
-			return true
-		}
-	}
-	return false
-}
-
-func hasAnyEndpoint(ep config.EndpointsConfig) bool {
-	return strings.TrimSpace(ep.Chat) != "" ||
-		strings.TrimSpace(ep.Responses) != "" ||
-		strings.TrimSpace(ep.Anthropic) != "" ||
-		strings.TrimSpace(ep.Gemini) != ""
+	return presetFromConfig(cp), true
 }
 
 // NativeEndpointsFor computes the gateway paths that can relay natively

@@ -279,9 +279,9 @@ func SaveFile(path string, cfg *Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	lock, err := paths.AcquireFileLock(path+".lock", false)
+	lock, err := prepareAndLockConfig(path)
 	if err != nil {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryConfig, fmt.Sprintf("lock config file: %v", err)).WithCause(err)
+		return err
 	}
 	defer func() { _ = lock.Unlock() }()
 

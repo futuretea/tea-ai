@@ -386,9 +386,11 @@ func TestGatewayRemoteTokenRestrictionIsolationAliasAndMidStreamAbortBudget(t *t
 	})
 	defer func() { _ = h.Close() }()
 
-	// P1-6: local daemon token must be rejected from non-loopback IP in remote mode, allowed on loopback/IPv4-mapped loopback.
+	// P1-6: local daemon token must be rejected from non-loopback IP (even if channel-tagged)
+	// and from untagged loopback in remote mode; allowed only with WithLocalDaemonChannel + loopback/IPv4-mapped loopback.
 	remoteReq := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/me", nil)
 	remoteReq.RemoteAddr = "203.0.113.42:5555"
+	remoteReq = remoteReq.WithContext(gateway.WithLocalDaemonChannel(remoteReq.Context()))
 	remoteReq.Header.Set("Authorization", "Bearer local-daemon-secret")
 	remoteRec := httptest.NewRecorder()
 	h.ServeHTTP(remoteRec, remoteReq)
@@ -397,11 +399,12 @@ func TestGatewayRemoteTokenRestrictionIsolationAliasAndMidStreamAbortBudget(t *t
 	}
 	v4MappedReq := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/me", nil)
 	v4MappedReq.RemoteAddr = "[::ffff:127.0.0.1]:5555"
+	v4MappedReq = v4MappedReq.WithContext(gateway.WithLocalDaemonChannel(v4MappedReq.Context()))
 	v4MappedReq.Header.Set("Authorization", "Bearer local-daemon-secret")
 	v4MappedRec := httptest.NewRecorder()
 	h.ServeHTTP(v4MappedRec, v4MappedReq)
 	if v4MappedRec.Code != http.StatusOK {
-		t.Fatalf("local token from ::ffff:127.0.0.1 = %d, want 200", v4MappedRec.Code)
+		t.Fatalf("local token from ::ffff:127.0.0.1 with WithLocalDaemonChannel = %d, want 200", v4MappedRec.Code)
 	}
 
 	// P2-4 & P2-7: /v1/models filters by AllowedModels; /v1/tea-ai/usage isolates user to own client_key_id; alias target thinking suffix resolves.

@@ -11,6 +11,7 @@ import {
   buildAICompletions,
   buildThinkingLevelMap,
   ensureLocalDaemon,
+  isGatewayInitialized,
   isLoopbackRoot,
   isOlderDaemonVersion,
   MAX_HTTP_RESPONSE_BYTES,
@@ -917,4 +918,25 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   assert.equal(dom.get("btn-config-save").disabled, true, "safe_mode must disable save button");
   assert.equal(dom.get("btn-reload").disabled, true, "safe_mode must disable reload button");
   assert.equal(dom.get("btn-config-load").disabled, false, "safe_mode must keep read-only config load enabled");
+});
+
+test("isLoopbackRoot accepts full IPv4-mapped loopback range and rejects non-loopback", () => {
+  assert.equal(isLoopbackRoot("http://[::ffff:127.0.0.1]:3435"), true);
+  assert.equal(isLoopbackRoot("http://[::ffff:127.0.0.2]:3435"), true);
+  assert.equal(isLoopbackRoot("http://[::ffff:192.0.2.1]:3435"), false);
+});
+
+test("isGatewayInitialized recognizes external TEA_AI_CONFIG path outside empty homeDir", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tea-ai-cfg-env-"));
+  const emptyHome = path.join(tmp, "empty-home");
+  const extCfg = path.join(tmp, "custom-config.yaml");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  fs.writeFileSync(extCfg, "version: 1\n", { mode: 0o600 });
+  try {
+    assert.equal(isGatewayInitialized(emptyHome, {}), false);
+    assert.equal(isGatewayInitialized(emptyHome, { TEA_AI_CONFIG: path.join(tmp, "missing.yaml") }), false);
+    assert.equal(isGatewayInitialized(emptyHome, { TEA_AI_CONFIG: extCfg }), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

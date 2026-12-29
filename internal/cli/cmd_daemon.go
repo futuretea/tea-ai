@@ -6,8 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
-	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
@@ -68,9 +68,6 @@ func resolveDaemonStartConfig(listenOverride string, ioCfg IO) (string, string, 
 	if err != nil {
 		return "", "", nil, "", err
 	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
-		return "", "", nil, "", err
-	}
 	listenAddr := cfg.EffectiveListen()
 	if listenOverride != "" {
 		listenAddr = listenOverride
@@ -104,7 +101,7 @@ func prepareDaemonVaultBootstrap(ctx context.Context, home string, cfg *config.C
 	if err != nil {
 		return "", "", err
 	}
-	if !configUsesVault(cfg) {
+	if len(cfg.VaultSecretIDs(true)) == 0 {
 		return mode, "", nil
 	}
 	var pass string
@@ -115,7 +112,12 @@ func prepareDaemonVaultBootstrap(ctx context.Context, home string, cfg *config.C
 		}
 		ioCfg.Redactor.Add(pass)
 	}
-	if _, err := openVaultReadOnlyForCLI(ctx, home, pass, ioCfg); err != nil {
+	if _, err := vault.OpenReadOnly(ctx, vault.Options{
+		HomeDir:    home,
+		Mode:       mode,
+		Passphrase: pass,
+		Getenv:     ioCfg.Getenv,
+	}); err != nil {
 		return "", "", err
 	}
 	return mode, pass, nil
@@ -192,5 +194,32 @@ func runDaemonStatus(ctx context.Context, jsonMode bool, ioCfg IO) error {
 		return err
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "tea-ai daemon: running (pid=%d, addr=http://%s, version=%s)\n", health.PID, health.Addr, health.Version)
+	return err
+}
+
+func runCooldown(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if len(args) == 0 || args[0] != "reset" {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai cooldown reset [--provider P] [--key K] [--model M]")
+	}
+	fs := flag.NewFlagSet("cooldown reset", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	provider := fs.String("provider", "", "filter by provider ID")
+	keyID := fs.String("key", "", "filter by key slot ID")
+	model := fs.String("model", "", "filter by upstream model ID")
+	if err := fs.Parse(args[1:]); err != nil {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	}
+	home, _, err := resolveHomeAndConfig(ioCfg)
+	if err != nil {
+		return err
+	}
+	cleared, err := daemon.ResetCooldown(ctx, home, strings.TrimSpace(*provider), strings.TrimSpace(*keyID), strings.TrimSpace(*model))
+	if err != nil {
+		return err
+	}
+	if jsonMode {
+		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{"cleared": cleared})
+	}
+	_, err = fmt.Fprintf(ioCfg.Stdout, "Cleared %d active cooldown entries\n", cleared)
 	return err
 }

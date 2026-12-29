@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
@@ -78,11 +77,9 @@ type cacheFile struct {
 }
 
 type Service struct {
-	homeDir      string
-	httpClient   *http.Client
-	cacheTTL     time.Duration
-	mu           sync.Mutex
-	proxyClients map[string]*http.Client
+	homeDir    string
+	clientPool *foundation.OutboundClientPool
+	cacheTTL   time.Duration
 }
 
 type KeyResolver func(providerID string, p config.ProviderConfig) (string, error)
@@ -91,11 +88,20 @@ func NewService(homeDir string, client *http.Client) *Service {
 	if client == nil {
 		client = foundation.DefaultOutboundHTTPClient(defaultFetchTimeout)
 	}
+	timeout := defaultFetchTimeout
+	if client.Timeout > 0 {
+		timeout = client.Timeout
+	}
+	pool := foundation.NewOutboundClientPool(client, func(proxyKey string) foundation.HTTPClientOptions {
+		return foundation.HTTPClientOptions{
+			Timeout:  timeout,
+			ProxyURL: proxyKey,
+		}
+	})
 	return &Service{
-		homeDir:      homeDir,
-		httpClient:   client,
-		cacheTTL:     15 * time.Minute,
-		proxyClients: make(map[string]*http.Client),
+		homeDir:    homeDir,
+		clientPool: pool,
+		cacheTTL:   15 * time.Minute,
 	}
 }
 
@@ -103,10 +109,10 @@ func NewService(homeDir string, client *http.Client) *Service {
 // swallowing errors or falling back to cached/preset lists. For NoList presets
 // it reports skipped=true alongside the preset's static model count.
 func (s *Service) ProbeProvider(ctx context.Context, id string, raw config.ProviderConfig, resolveKey KeyResolver) (int, bool, error) {
-	if err := ValidateEffectiveProvider(id, raw); err != nil {
+	if err := config.ValidateProvider(id, raw); err != nil {
 		return 0, false, err
 	}
-	p := ApplyPresetDefaults(raw)
+	p := raw.Effective()
 	if !p.IsEnabled() {
 		return 0, false, nil
 	}
@@ -137,10 +143,10 @@ func (s *Service) ListModels(ctx context.Context, cfg *config.Config, resolveKey
 	byID := make(map[string]ModelEntry)
 	for _, id := range ids {
 		rawProv := cfg.Providers[id]
-		if ValidateEffectiveProvider(id, rawProv) != nil {
+		if config.ValidateProvider(id, rawProv) != nil {
 			continue
 		}
-		p := ApplyPresetDefaults(rawProv)
+		p := rawProv.Effective()
 		if !p.IsEnabled() {
 			continue
 		}

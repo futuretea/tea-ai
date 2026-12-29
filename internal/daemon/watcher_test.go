@@ -85,6 +85,27 @@ func TestConfigWatcherAtomicRenameInvalidYAMLAndNoLeak(t *testing.T) {
 		t.Fatalf("ReloadNow accepted invalid YAML")
 	}
 
+	// Restore valid config then SaveRawCAS without trailing newline; ReloadNow(false) must deduplicate via newETag.
+	if err := config.SaveFile(cfgPath, cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watcher.ReloadNow(true); err != nil {
+		t.Fatalf("ReloadNow after restore failed: %v", err)
+	}
+	_, curETag, err := config.ReadRawWithETag(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawNoNL := []byte("version: 1\nproviders:\n  p3:\n    api_key: none\n    endpoints:\n      chat: http://127.0.0.1:8082/v1")
+	if _, err := watcher.SaveRawCAS(curETag, rawNoNL, nil, func(next *config.Config) {
+		snap.Store(next)
+	}); err != nil {
+		t.Fatalf("watcher.SaveRawCAS failed: %v", err)
+	}
+	if changed, err := watcher.ReloadNow(false); err != nil || changed {
+		t.Fatalf("ReloadNow(false) after SaveRawCAS = (%v, %v), want (false, nil)", changed, err)
+	}
+
 	if err := watcher.Close(); err != nil {
 		t.Fatal(err)
 	}

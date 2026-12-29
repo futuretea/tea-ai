@@ -2,9 +2,50 @@ package ir
 
 import (
 	"bytes"
-	"encoding/json"
 	"sort"
 )
+
+func decodeResponsesUsageObs(raw any) (usageObservation, bool) {
+	u, ok := raw.(map[string]any)
+	if !ok {
+		return usageObservation{}, false
+	}
+	obs := usageObservation{
+		promptTotal:  int64(intFromAny(u["input_tokens"])),
+		outputTokens: int64(intFromAny(u["output_tokens"])),
+	}
+	if id, ok := u["input_tokens_details"].(map[string]any); ok {
+		obs.cacheRead = int64(intFromAny(id["cached_tokens"]))
+	}
+	if od, ok := u["output_tokens_details"].(map[string]any); ok {
+		obs.reasoning = int64(intFromAny(od["reasoning_tokens"]))
+	}
+	return obs, true
+}
+
+func decodeResponsesUsage(raw any) Usage {
+	obs, ok := decodeResponsesUsageObs(raw)
+	if !ok {
+		return Usage{}
+	}
+	return obs.toUsage()
+}
+
+func encodeResponsesUsage(u Usage) map[string]any {
+	inTotal := u.InputTokens + u.CacheReadTokens
+	out := map[string]any{
+		"input_tokens":  inTotal,
+		"output_tokens": u.OutputTokens,
+		"total_tokens":  inTotal + u.OutputTokens,
+	}
+	if u.CacheReadTokens > 0 {
+		out["input_tokens_details"] = map[string]any{"cached_tokens": u.CacheReadTokens}
+	}
+	if u.ReasoningTokens > 0 {
+		out["output_tokens_details"] = map[string]any{"reasoning_tokens": u.ReasoningTokens}
+	}
+	return out
+}
 
 type openAIResponsesStreamDecoder struct {
 	toolIdx int
@@ -12,22 +53,8 @@ type openAIResponsesStreamDecoder struct {
 	outIdx  map[int]int // output_index -> toolIdx
 }
 
-func (d *openAIResponsesStreamDecoder) DecodeData(payload []byte) []StreamEvent {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[DONE]")) {
-		return nil
-	}
-	var ev map[string]any
-	if json.Unmarshal(trimmed, &ev) != nil {
-		return nil
-	}
-	if isInlineStreamError(ev) {
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
-	}
-	return d.dispatchEvent(strVal(ev["type"]), ev)
-}
-
-func (d *openAIResponsesStreamDecoder) dispatchEvent(evType string, ev map[string]any) []StreamEvent {
+func (d *openAIResponsesStreamDecoder) DecodeEvent(ev map[string]any) []StreamEvent {
+	evType := strVal(ev["type"])
 	switch evType {
 	case "response.created":
 		resp, _ := ev["response"].(map[string]any)
@@ -88,9 +115,10 @@ func (d *openAIResponsesStreamDecoder) decodeItemAdded(ev map[string]any) []Stre
 func (d *openAIResponsesStreamDecoder) decodeCompleted(ev map[string]any) []StreamEvent {
 	var out []StreamEvent
 	resp, _ := ev["response"].(map[string]any)
-	if resp != nil && resp["usage"] != nil {
-		u := decodeResponsesUsage(resp["usage"])
-		out = append(out, StreamEvent{Type: EventUsage, Usage: &u})
+	if resp != nil {
+		if obs, ok := decodeResponsesUsageObs(resp["usage"]); ok {
+			out = append(out, newUsageEvent(obs))
+		}
 	}
 	stop := "end_turn"
 	if d.hasTool {
@@ -123,14 +151,7 @@ type openAIResponsesStreamEncoder struct {
 	hasText         bool
 	textOutIdx      int
 	textBuf         bytes.Buffer
-	tools           map[int]*responsesToolAcc
-}
-
-type responsesToolAcc struct {
-	outIdx int
-	callID string
-	name   string
-	args   bytes.Buffer
+	tools           map[int]*toolAcc
 }
 
 func newOpenAIResponsesStreamEncoder(model string) *openAIResponsesStreamEncoder {
@@ -139,7 +160,7 @@ func newOpenAIResponsesStreamEncoder(model string) *openAIResponsesStreamEncoder
 		model:           model,
 		reasoningOutIdx: -1,
 		textOutIdx:      -1,
-		tools:           make(map[int]*responsesToolAcc),
+		tools:           make(map[int]*toolAcc),
 	}
 }
 
@@ -161,7 +182,10 @@ func (e *openAIResponsesStreamEncoder) Encode(ev StreamEvent) [][]byte {
 	case EventToolStart, EventToolDelta:
 		return e.encodeTool(ev)
 	case EventUsage:
-		mergeUsagePtr(&e.usage, ev.Usage)
+		if ev.Usage != nil {
+			u := *ev.Usage
+			e.usage = &u
+		}
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -216,22 +240,25 @@ func (e *openAIResponsesStreamEncoder) encodeDelta(ev StreamEvent) [][]byte {
 
 func (e *openAIResponsesStreamEncoder) encodeTool(ev StreamEvent) [][]byte {
 	if ev.Type == EventToolStart {
+		if e.tools[ev.Index] != nil {
+			return nil
+		}
 		out := e.ensureCreated()
 		cid := EncodeToolID(ev.ToolID, maxOpenAIToolID)
 		outIdx := e.allocOutputIndex()
-		e.tools[ev.Index] = &responsesToolAcc{outIdx: outIdx, callID: cid, name: ev.ToolName}
+		e.tools[ev.Index] = &toolAcc{outIdx: outIdx, callID: cid, name: ev.ToolName}
 		return append(out, sseNamedFrame("response.output_item.added", map[string]any{
 			"type": "response.output_item.added", "output_index": outIdx,
 			"item": map[string]any{"type": "function_call", "call_id": cid, "name": ev.ToolName, "arguments": ""},
 		}))
 	}
-	outIdx := ev.Index
-	if acc := e.tools[ev.Index]; acc != nil {
-		acc.args.WriteString(ev.ToolArgsDelta)
-		outIdx = acc.outIdx
+	acc := e.tools[ev.Index]
+	if acc == nil {
+		return nil
 	}
+	acc.args.WriteString(ev.ToolArgsDelta)
 	return [][]byte{sseNamedFrame("response.function_call_arguments.delta", map[string]any{
-		"type": "response.function_call_arguments.delta", "output_index": outIdx, "delta": ev.ToolArgsDelta,
+		"type": "response.function_call_arguments.delta", "output_index": acc.outIdx, "delta": ev.ToolArgsDelta,
 	})}
 }
 

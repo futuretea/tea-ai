@@ -121,7 +121,7 @@ func TestAnthropicCacheControlHostRulesAndMaxFour(t *testing.T) {
 			{Role: "user", Parts: []ContentPart{{Kind: PartText, Text: "u3", CacheControl: cc1h}}},
 		},
 	}
-	raw, err := BuildAnthropicRequest(req)
+	raw, err := buildAnthropicRequest(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,25 +277,35 @@ func decodeStreamSummary(t *testing.T, proto Protocol, sse string) (string, stri
 		t.Fatal(err)
 	}
 	var text, think strings.Builder
-	var usage Usage
+	var acc usageAccumulator
 	for _, line := range strings.Split(sse, "\n") {
-		if after, ok := strings.CutPrefix(line, "data: "); ok {
-			for _, ev := range dec.DecodeData([]byte(after)) {
-				switch ev.Type {
-				case EventTextDelta:
-					text.WriteString(ev.Text)
-				case EventThinkingDelta:
-					think.WriteString(ev.Text)
-				case EventUsage:
-					if ev.Usage != nil {
-						usage = mergeUsage(usage, *ev.Usage)
-					}
-				case EventStart, EventThinkingSig, EventToolStart, EventToolDelta, EventDone, EventError:
+		after, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(after)
+		if trimmed == "" || trimmed == "[DONE]" {
+			continue
+		}
+		var evMap map[string]any
+		if json.Unmarshal([]byte(trimmed), &evMap) != nil || evMap == nil {
+			continue
+		}
+		for _, ev := range dec.DecodeEvent(evMap) {
+			switch ev.Type {
+			case EventTextDelta:
+				text.WriteString(ev.Text)
+			case EventThinkingDelta:
+				think.WriteString(ev.Text)
+			case EventUsage:
+				if ev.rawUsage != nil {
+					acc.observe(*ev.rawUsage)
 				}
+			case EventStart, EventThinkingSig, EventToolStart, EventToolDelta, EventDone, EventError:
 			}
 		}
 	}
-	return text.String(), think.String(), usage
+	return text.String(), think.String(), acc.reconciled()
 }
 
 func encodeSampleSSE(t *testing.T, proto Protocol) [][]byte {
@@ -359,7 +369,7 @@ func TestGeminiIDlessToolPairingTextThoughtSignatureAndAnthropicSignatureIsolati
 			{"role":"user","parts":[{"functionResponse":{"name":"get_weather","response":{"temp":21}}}]}
 		]
 	}`
-	parsed, err := ParseGeminiRequest([]byte(gemReq), "gemini-2.5-pro", false)
+	parsed, err := parseGeminiRequest([]byte(gemReq), "gemini-2.5-pro", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +380,7 @@ func TestGeminiIDlessToolPairingTextThoughtSignatureAndAnthropicSignatureIsolati
 
 	// 2. Gemini non-thought answer text carrying thoughtSignature must stay PartText.
 	gemResp := `{"candidates":[{"content":{"role":"model","parts":[{"text":"Final answer","thoughtSignature":"gem_sig_xyz"}]},"finishReason":"STOP"}]}`
-	dec, err := DecodeGeminiResponse([]byte(gemResp), "gemini-2.5-pro")
+	dec, err := decodeGeminiResponse([]byte(gemResp), "gemini-2.5-pro")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +402,7 @@ func TestGeminiIDlessToolPairingTextThoughtSignatureAndAnthropicSignatureIsolati
 		t.Fatalf("Gemini thoughtSignature leaked into Anthropic SSE: %s", sb.String())
 	}
 	// Unsigned cross-protocol thinking blocks must be omitted from outbound Anthropic requests.
-	anthReq, err := BuildAnthropicRequest(&Request{
+	anthReq, err := buildAnthropicRequest(&Request{
 		Model: "claude-sonnet-4-6",
 		Messages: []Message{
 			{Role: "user", Parts: []ContentPart{{Kind: PartText, Text: "hi"}}},
@@ -442,8 +452,11 @@ func TestIRBatch2StreamPrecisionThinkingToolChoiceAndCacheControl(t *testing.T) 
 
 	// P1-14: Gemini multi-chunk unnamed functionCalls get unique IDs gem_call_0 & gem_call_1.
 	gemDec := &geminiStreamDecoder{model: "gemini-2.5-pro"}
-	ev1 := gemDec.DecodeData([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_a","args":{}}}]}}]}`))
-	ev2 := gemDec.DecodeData([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_b","args":{}}}]}}]}`))
+	var gemChunk1, gemChunk2 map[string]any
+	_ = json.Unmarshal([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_a","args":{}}}]}}]}`), &gemChunk1)
+	_ = json.Unmarshal([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_b","args":{}}}]}}]}`), &gemChunk2)
+	ev1 := gemDec.DecodeEvent(gemChunk1)
+	ev2 := gemDec.DecodeEvent(gemChunk2)
 	if len(ev1) == 0 || len(ev2) == 0 || ev1[0].ToolID == ev2[0].ToolID {
 		t.Fatalf("Gemini multi-chunk tool IDs collided: %+v vs %+v", ev1, ev2)
 	}
@@ -523,18 +536,18 @@ func TestIRBatch2StreamPrecisionThinkingToolChoiceAndCacheControl(t *testing.T) 
 
 	// P1-19: Gemini ToolChoice bidirectional round-trip.
 	for _, tc := range []*ToolChoice{{Mode: "auto"}, {Mode: "none"}, {Mode: "required"}, {Mode: "tool", Name: "lookup_weather"}} {
-		built, err := BuildGeminiRequest(&Request{Model: "gemini-2.5-pro", Messages: []Message{{Role: "user", Parts: []ContentPart{{Kind: PartText, Text: "hi"}}}}, ToolChoice: tc})
+		built, err := buildGeminiRequest(&Request{Model: "gemini-2.5-pro", Messages: []Message{{Role: "user", Parts: []ContentPart{{Kind: PartText, Text: "hi"}}}}, ToolChoice: tc})
 		if err != nil {
 			t.Fatal(err)
 		}
-		parsed, err := ParseGeminiRequest(built, "gemini-2.5-pro", false)
+		parsed, err := parseGeminiRequest(built, "gemini-2.5-pro", false)
 		if err != nil || parsed.ToolChoice == nil || parsed.ToolChoice.Mode != tc.Mode || parsed.ToolChoice.Name != tc.Name {
 			t.Fatalf("Gemini ToolChoice round-trip mismatch: got %+v, want %+v (err=%v)", parsed.ToolChoice, tc, err)
 		}
 	}
 
 	// P2-16: parseResponsesRoleMessage merges consecutive assistant items.
-	parsedRespReq, err := ParseOpenAIResponsesRequest([]byte(`{"model":"gpt-5","input":[{"type":"reasoning","summary":[{"text":"think"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part1"}]},{"type":"function_call","call_id":"c1","name":"fn","arguments":"{}"}]}`))
+	parsedRespReq, err := parseOpenAIResponsesRequest([]byte(`{"model":"gpt-5","input":[{"type":"reasoning","summary":[{"text":"think"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part1"}]},{"type":"function_call","call_id":"c1","name":"fn","arguments":"{}"}]}`))
 	if err != nil || len(parsedRespReq.Messages) != 1 || len(parsedRespReq.Messages[0].Parts) != 3 {
 		t.Fatalf("consecutive assistant items not merged: %+v (err=%v)", parsedRespReq.Messages, err)
 	}
@@ -556,5 +569,400 @@ func TestIRBatch2StreamPrecisionThinkingToolChoiceAndCacheControl(t *testing.T) 
 	m3CC := payload["messages"].([]any)[2].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]
 	if sysCC == nil || toolCC == nil || m3CC == nil || m1CC != nil {
 		t.Fatalf("cache_control trim wrong: sys=%v tool=%v m1=%v m3=%v", sysCC, toolCC, m1CC, m3CC)
+	}
+}
+
+func parseSSEDataJSON(frames [][]byte) []map[string]any {
+	var docs []map[string]any
+	for _, frame := range frames {
+		for _, line := range strings.Split(string(frame), "\n") {
+			after, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(after)
+			if trimmed == "" || trimmed == "[DONE]" {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal([]byte(trimmed), &doc) == nil && doc != nil {
+				docs = append(docs, doc)
+			}
+		}
+	}
+	return docs
+}
+
+func TestStreamTranslatorMultiChunkCachedTokensNoDoubleCount(t *testing.T) {
+	chunks := []string{
+		`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hello"}}],"usage":{"prompt_tokens":100,"completion_tokens":5}}`,
+		`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}`,
+		`[DONE]`,
+	}
+
+	feedAll := func(t *testing.T, to Protocol) (*StreamTranslator, []map[string]any) {
+		t.Helper()
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, to, "gpt-4o")
+		if err != nil {
+			t.Fatalf("NewStreamTranslator(openai-chat->%s): %v", to, err)
+		}
+		var frames [][]byte
+		for _, c := range chunks {
+			fs, _ := tr.FeedData([]byte(c))
+			frames = append(frames, fs...)
+		}
+		frames = append(frames, tr.Flush()...)
+		return tr, parseSSEDataJSON(frames)
+	}
+
+	assertTranslatorUsage := func(t *testing.T, tr *StreamTranslator) {
+		t.Helper()
+		u := tr.Usage()
+		if u.InputTokens != 20 || u.CacheReadTokens != 80 || u.OutputTokens != 10 {
+			t.Errorf("tr.Usage() = %+v, want InputTokens=20 CacheReadTokens=80 OutputTokens=10 (total prompt=100, not double-counted 180)", u)
+		}
+	}
+
+	t.Run("openai_chat_to_openai_chat", func(t *testing.T) {
+		tr, docs := feedAll(t, ProtoOpenAIChat)
+		assertTranslatorUsage(t, tr)
+
+		var usageMap map[string]any
+		for _, doc := range docs {
+			if u, ok := doc["usage"].(map[string]any); ok {
+				usageMap = u
+			}
+		}
+		if usageMap == nil {
+			t.Fatalf("emitted OpenAI Chat SSE missing usage frame; docs=%+v", docs)
+		}
+		if got := intFromAny(usageMap["prompt_tokens"]); got != 100 {
+			t.Errorf("wire usage.prompt_tokens = %d, want 100 (must not double-count cached tokens)", got)
+		}
+		if got := intFromAny(usageMap["completion_tokens"]); got != 10 {
+			t.Errorf("wire usage.completion_tokens = %d, want 10", got)
+		}
+		pd, _ := usageMap["prompt_tokens_details"].(map[string]any)
+		if got := intFromAny(pd["cached_tokens"]); got != 80 {
+			t.Errorf("wire usage.prompt_tokens_details.cached_tokens = %d, want 80", got)
+		}
+	})
+
+	t.Run("openai_chat_to_anthropic", func(t *testing.T) {
+		tr, docs := feedAll(t, ProtoAnthropicMessages)
+		assertTranslatorUsage(t, tr)
+
+		var usageMap map[string]any
+		for _, doc := range docs {
+			if strVal(doc["type"]) == "message_delta" {
+				if u, ok := doc["usage"].(map[string]any); ok {
+					usageMap = u
+				}
+			}
+		}
+		if usageMap == nil {
+			t.Fatalf("emitted Anthropic SSE missing message_delta usage frame; docs=%+v", docs)
+		}
+		if got := intFromAny(usageMap["input_tokens"]); got != 20 {
+			t.Errorf("wire message_delta usage.input_tokens = %d, want 20", got)
+		}
+		if got := intFromAny(usageMap["cache_read_input_tokens"]); got != 80 {
+			t.Errorf("wire message_delta usage.cache_read_input_tokens = %d, want 80", got)
+		}
+		if got := intFromAny(usageMap["output_tokens"]); got != 10 {
+			t.Errorf("wire message_delta usage.output_tokens = %d, want 10", got)
+		}
+	})
+
+	t.Run("openai_chat_to_gemini", func(t *testing.T) {
+		tr, docs := feedAll(t, ProtoGemini)
+		assertTranslatorUsage(t, tr)
+
+		var um map[string]any
+		for _, doc := range docs {
+			if m, ok := doc["usageMetadata"].(map[string]any); ok {
+				um = m
+			}
+		}
+		if um == nil {
+			t.Fatalf("emitted Gemini SSE missing usageMetadata frame; docs=%+v", docs)
+		}
+		if got := intFromAny(um["promptTokenCount"]); got != 100 {
+			t.Errorf("wire usageMetadata.promptTokenCount = %d, want 100", got)
+		}
+		if got := intFromAny(um["cachedContentTokenCount"]); got != 80 {
+			t.Errorf("wire usageMetadata.cachedContentTokenCount = %d, want 80", got)
+		}
+		if got := intFromAny(um["candidatesTokenCount"]); got != 10 {
+			t.Errorf("wire usageMetadata.candidatesTokenCount = %d, want 10", got)
+		}
+	})
+}
+
+func TestStreamTranslatorIgnoresTrailingChunksAfterTerminalState(t *testing.T) {
+	bogusTrailing := []byte(`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"late ghost"}}],"usage":{"prompt_tokens":99999,"completion_tokens":99999}}`)
+
+	t.Run("after_done", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, ProtoOpenAIChat, "gpt-4o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tr.FeedData([]byte(`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		_, _ = tr.FeedData([]byte(`[DONE]`))
+
+		usageBefore := tr.Usage()
+		subBefore := tr.SubstantiveSeen()
+		if usageBefore.InputTokens != 10 || usageBefore.OutputTokens != 5 || !subBefore {
+			t.Fatalf("unexpected pre-trailing state: usage=%+v substantive=%v", usageBefore, subBefore)
+		}
+
+		frames, substantive := tr.FeedData(bogusTrailing)
+		if len(frames) != 0 {
+			t.Errorf("trailing FeedData after Done emitted %d frames, want 0", len(frames))
+		}
+		if substantive {
+			t.Errorf("trailing FeedData after Done reported substantive=true, want false")
+		}
+		if got := tr.Usage(); got != usageBefore {
+			t.Errorf("tr.Usage() mutated after Done: got %+v, want %+v", got, usageBefore)
+		}
+		if tr.SubstantiveSeen() != subBefore {
+			t.Errorf("tr.SubstantiveSeen() mutated after Done: got %v, want %v", tr.SubstantiveSeen(), subBefore)
+		}
+		if flushFrames := tr.Flush(); len(flushFrames) != 0 {
+			t.Errorf("Flush() after Done emitted %d frames, want 0", len(flushFrames))
+		}
+	})
+
+	t.Run("after_inline_error_before_text", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, ProtoAnthropicMessages, "claude-sonnet-4-6")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tr.FeedData([]byte(`{"error":{"type":"overloaded_error","message":"upstream overloaded"}}`))
+		if !tr.InlineError() {
+			t.Fatalf("expected InlineError() == true after error payload")
+		}
+
+		usageBefore := tr.Usage()
+		subBefore := tr.SubstantiveSeen()
+
+		frames, substantive := tr.FeedData(bogusTrailing)
+		if len(frames) != 0 {
+			t.Errorf("trailing FeedData after EventError emitted %d frames, want 0", len(frames))
+		}
+		if substantive {
+			t.Errorf("trailing FeedData after EventError reported substantive=true, want false")
+		}
+		if got := tr.Usage(); got != usageBefore {
+			t.Errorf("tr.Usage() mutated after EventError: got %+v, want %+v", got, usageBefore)
+		}
+		if tr.SubstantiveSeen() != subBefore {
+			t.Errorf("tr.SubstantiveSeen() mutated after EventError: got %v, want %v", tr.SubstantiveSeen(), subBefore)
+		}
+		if flushFrames := tr.Flush(); len(flushFrames) != 0 {
+			t.Errorf("Flush() after EventError emitted %d frames, want 0", len(flushFrames))
+		}
+	})
+
+	t.Run("after_text_then_inline_error", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, ProtoOpenAIChat, "gpt-4o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tr.FeedData([]byte(`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"partial"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}`))
+		_, _ = tr.FeedData([]byte(`{"error":{"type":"overloaded_error","message":"midstream failure"}}`))
+		if !tr.InlineError() {
+			t.Fatalf("expected InlineError() == true after midstream error payload")
+		}
+
+		usageBefore := tr.Usage()
+		subBefore := tr.SubstantiveSeen()
+
+		frames, substantive := tr.FeedData(bogusTrailing)
+		if len(frames) != 0 {
+			t.Errorf("trailing FeedData after EventError emitted %d frames, want 0", len(frames))
+		}
+		if substantive {
+			t.Errorf("trailing FeedData after EventError reported substantive=true, want false")
+		}
+		if got := tr.Usage(); got != usageBefore {
+			t.Errorf("tr.Usage() mutated after EventError: got %+v, want %+v", got, usageBefore)
+		}
+		if tr.SubstantiveSeen() != subBefore {
+			t.Errorf("tr.SubstantiveSeen() mutated after EventError: got %v, want %v", tr.SubstantiveSeen(), subBefore)
+		}
+		if flushFrames := tr.Flush(); len(flushFrames) != 0 {
+			t.Errorf("Flush() after EventError emitted %d frames, want 0", len(flushFrames))
+		}
+	})
+}
+
+func TestUsageJSONTagsMatchWireContract(t *testing.T) {
+	raw, err := json.Marshal(Usage{
+		InputTokens:      12,
+		OutputTokens:     34,
+		CacheReadTokens:  56,
+		CacheWriteTokens: 78,
+		ReasoningTokens:  90,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"input_tokens":       12,
+		"output_tokens":      34,
+		"cache_read_tokens":  56,
+		"cache_write_tokens": 78,
+		"reasoning_tokens":   90,
+	}
+	for k, w := range want {
+		if intFromAny(got[k]) != w {
+			t.Fatalf("Usage JSON field %q = %v, want %d (raw=%s)", k, got[k], w, string(raw))
+		}
+	}
+
+	// Zero optional fields must be omitted via omitempty.
+	rawMin, err := json.Marshal(Usage{InputTokens: 1, OutputTokens: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawMin), "cache_read_tokens") || strings.Contains(string(rawMin), "cache_write_tokens") || strings.Contains(string(rawMin), "reasoning_tokens") {
+		t.Fatalf("zero optional fields not omitted: %s", string(rawMin))
+	}
+}
+
+func TestIsInlineErrorJSONAndExtractErrorMessageJSON(t *testing.T) {
+	posCases := []struct {
+		payload string
+		wantMsg string
+	}{
+		{`{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`, "overloaded"},
+		{`{"error":"rate limited"}`, "rate limited"},
+		{`{"type":"response.failed","response":{"error":{"message":"resp failed"}}}`, "resp failed"},
+		{`{"type":"overloaded_error","message":"busy right now"}`, "busy right now"},
+		{`{"error":true}`, "upstream error"},
+	}
+	for _, tc := range posCases {
+		if !IsInlineErrorJSON([]byte(tc.payload)) {
+			t.Errorf("IsInlineErrorJSON(%s) = false, want true", tc.payload)
+		}
+		if got := ExtractErrorMessageJSON([]byte(tc.payload)); got != tc.wantMsg {
+			t.Errorf("ExtractErrorMessageJSON(%s) = %q, want %q", tc.payload, got, tc.wantMsg)
+		}
+	}
+
+	negCases := []string{
+		``,
+		`not json`,
+		`[]`,
+		`{"choices":[{"delta":{"content":"hello error world"}}]}`,
+		`{"error":null}`,
+		`{"error":false}`,
+		`{"error":"   "}`,
+		`{"type":"message_start"}`,
+	}
+	for _, payload := range negCases {
+		if IsInlineErrorJSON([]byte(payload)) {
+			t.Errorf("IsInlineErrorJSON(%s) = true, want false", payload)
+		}
+	}
+}
+
+func TestStreamTranslatorMultiProtocolUsageReconciliationAndFeed(t *testing.T) {
+	t.Run("openai_chat_to_openai_responses_cached_usage", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, ProtoOpenAIResponses, "gpt-5")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var frames [][]byte
+		r1 := tr.Feed([]byte(`{"id":"c1","model":"gpt-5","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":100,"completion_tokens":5}}`))
+		if !r1.Substantive || r1.InlineError {
+			t.Fatalf("r1 = %+v, want Substantive=true InlineError=false", r1)
+		}
+		frames = append(frames, r1.Frames...)
+		r2 := tr.Feed([]byte(`{"id":"c1","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}`))
+		frames = append(frames, r2.Frames...)
+		r3 := tr.Feed([]byte(`[DONE]`))
+		frames = append(frames, r3.Frames...)
+		if tr.Usage().InputTokens != 20 || tr.Usage().CacheReadTokens != 80 || tr.Usage().OutputTokens != 10 {
+			t.Fatalf("tr.Usage() = %+v, want Input=20 CacheRead=80 Output=10", tr.Usage())
+		}
+		docs := parseSSEDataJSON(frames)
+		var respUsage map[string]any
+		for _, doc := range docs {
+			if strVal(doc["type"]) == "response.completed" {
+				resp, _ := doc["response"].(map[string]any)
+				respUsage, _ = resp["usage"].(map[string]any)
+			}
+		}
+		if respUsage == nil || intFromAny(respUsage["input_tokens"]) != 100 || intFromAny(respUsage["output_tokens"]) != 10 {
+			t.Fatalf("responses wire usage = %+v, want input_tokens=100 output_tokens=10", respUsage)
+		}
+		id, _ := respUsage["input_tokens_details"].(map[string]any)
+		if intFromAny(id["cached_tokens"]) != 80 {
+			t.Fatalf("responses cached_tokens = %v, want 80", id["cached_tokens"])
+		}
+	})
+
+	t.Run("gemini_split_cached_and_thoughts_usage", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoGemini, ProtoOpenAIChat, "gemini-2.5-pro")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.Feed([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan"}]}}],"usageMetadata":{"promptTokenCount":120,"thoughtsTokenCount":30}}`))
+		tr.Feed([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":90,"candidatesTokenCount":20}}`))
+		u := tr.Usage()
+		if u.InputTokens != 30 || u.CacheReadTokens != 90 || u.OutputTokens != 50 || u.ReasoningTokens != 30 {
+			t.Fatalf("gemini reconciled usage = %+v, want Input=30 CacheRead=90 Output=50 Reasoning=30", u)
+		}
+	})
+
+	t.Run("inline_error_never_emits_start_before_error", func(t *testing.T) {
+		for _, to := range []Protocol{ProtoOpenAIChat, ProtoOpenAIResponses, ProtoAnthropicMessages, ProtoGemini} {
+			tr, err := NewStreamTranslator(ProtoOpenAIChat, to, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := tr.Feed([]byte(`{"error":{"type":"overloaded_error","message":"boom"}}`))
+			if !res.InlineError || res.Substantive || len(res.Frames) != 1 {
+				t.Fatalf("target=%s Feed(error) = %+v, want InlineError=true Substantive=false 1 frame", to, res)
+			}
+			if strings.Contains(string(res.Frames[0]), "message_start") || strings.Contains(string(res.Frames[0]), "response.created") {
+				t.Fatalf("target=%s emitted start frame before error: %s", to, string(res.Frames[0]))
+			}
+			if flush := tr.Flush(); len(flush) != 0 {
+				t.Fatalf("target=%s Flush after error emitted %d frames", to, len(flush))
+			}
+		}
+	})
+
+	t.Run("repeated_flush_is_idempotent", func(t *testing.T) {
+		tr, err := NewStreamTranslator(ProtoOpenAIChat, ProtoOpenAIChat, "gpt-4o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.Feed([]byte(`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hi"}}]}`))
+		first := tr.Flush()
+		if len(first) == 0 {
+			t.Fatalf("first Flush emitted 0 frames")
+		}
+		if second := tr.Flush(); len(second) != 0 {
+			t.Fatalf("second Flush emitted %d frames, want 0", len(second))
+		}
+		if late := tr.Feed([]byte(`{"id":"c1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"late"}}]}`)); len(late.Frames) != 0 || late.Substantive {
+			t.Fatalf("Feed after Flush emitted %+v, want empty", late)
+		}
+	})
+}
+
+func TestOpenAIResponsesStreamEncoderIgnoresOrphanToolDelta(t *testing.T) {
+	enc := newOpenAIResponsesStreamEncoder("gpt-5")
+	if frames := enc.Encode(StreamEvent{Type: EventToolDelta, Index: 0, ToolArgsDelta: `{"orphan":true}`}); len(frames) != 0 {
+		t.Fatalf("orphan EventToolDelta emitted %d frames, want 0", len(frames))
 	}
 }

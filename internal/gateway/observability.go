@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -186,6 +187,28 @@ func (t *InFlightTracker) Snapshot(now time.Time) []InFlightRequest {
 	return out
 }
 
+// StatusCooldown extends CooldownStatus with the computed remaining seconds
+// for GET /v1/tea-ai/status and `tea-ai top --json`.
+type StatusCooldown struct {
+	CooldownStatus
+	RemainingSeconds int64 `json:"remaining_seconds,omitempty"`
+}
+
+// StatusSnapshot is the strongly-typed payload returned by GET /v1/tea-ai/status
+// and emitted as the initial SSE snapshot event on GET /v1/tea-ai/events.
+type StatusSnapshot struct {
+	Status         string              `json:"status"`
+	Version        string              `json:"version"`
+	UptimeSeconds  int64               `json:"uptime_seconds"`
+	Mode           string              `json:"mode"`
+	SafeMode       bool                `json:"safe_mode"`
+	ProvidersCount int                 `json:"providers_count"`
+	GroupsCount    int                 `json:"groups_count"`
+	Cooldowns      []StatusCooldown    `json:"cooldowns"`
+	InFlight       []InFlightRequest   `json:"in_flight"`
+	Usage24h       *store.UsageSummary `json:"usage_24h,omitempty"`
+}
+
 func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanObserveAll() {
@@ -195,7 +218,7 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.buildStatusSnapshot())
 }
 
-func (h *Handler) buildStatusSnapshot() map[string]any {
+func (h *Handler) buildStatusSnapshot() StatusSnapshot {
 	now := h.nowFn()
 	cfg := h.currentConfig()
 	provCount, groupCount := 0, 0
@@ -207,20 +230,33 @@ func (h *Handler) buildStatusSnapshot() map[string]any {
 			mode = "remote"
 		}
 	}
-	snap := map[string]any{
-		"status":          "ok",
-		"version":         h.opts.Version,
-		"uptime_seconds":  int64(max(int(now.Sub(h.startedAt).Seconds()), 0)),
-		"mode":            mode,
-		"safe_mode":       h.safeMode.Load(),
-		"providers_count": provCount,
-		"groups_count":    groupCount,
-		"cooldowns":       h.cooldown.Snapshot(),
-		"in_flight":       h.inFlight.Snapshot(now),
+	rawCooldowns := h.cooldown.Snapshot()
+	cooldowns := make([]StatusCooldown, 0, len(rawCooldowns))
+	for _, c := range rawCooldowns {
+		var rem int64
+		if d := c.Until.Sub(now); d > 0 {
+			rem = int64(math.Ceil(d.Seconds()))
+		}
+		cooldowns = append(cooldowns, StatusCooldown{
+			CooldownStatus:   c,
+			RemainingSeconds: rem,
+		})
+	}
+	snap := StatusSnapshot{
+		Status:         "ok",
+		Version:        h.opts.Version,
+		UptimeSeconds:  max(int64(now.Sub(h.startedAt).Seconds()), 0),
+		Mode:           mode,
+		SafeMode:       h.isSafeMode(),
+		ProvidersCount: provCount,
+		GroupsCount:    groupCount,
+		Cooldowns:      cooldowns,
+		InFlight:       h.inFlight.Snapshot(now),
 	}
 	if h.opts.Store != nil {
 		if rep, err := h.opts.Store.QueryUsage(store.UsageQuery{Range: "24h", Limit: 1, Now: now}); err == nil {
-			snap["usage_24h"] = rep.Summary
+			sum := rep.Summary
+			snap.Usage24h = &sum
 		}
 	}
 	return snap

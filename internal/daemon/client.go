@@ -7,59 +7,257 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
-	"os/exec"
+	"strings"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/gateway"
 	"github.com/futuretea/tea-ai/internal/paths"
+	"github.com/futuretea/tea-ai/internal/redact"
 )
 
 const (
 	probeTimeout            = 2 * time.Second
+	statusTimeout           = 5 * time.Second
+	modelsTimeout           = 10 * time.Second
 	startWaitBudget         = 4 * time.Second
 	maxControlResponseBytes = 4 << 20
 	maxBootstrapFrameBytes  = 16 << 10
 )
 
-// Probe checks whether a live daemon is serving for homeDir using daemon.json
-// and GET /_internal/health without acquiring daemon.lock.
-func Probe(ctx context.Context, homeDir string) (*HealthStatus, *Meta, error) {
-	meta, err := ReadMeta(homeDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	health, err := fetchHealth(ctx, meta)
-	if err != nil {
-		return nil, meta, ErrNotRunning
-	}
-	return health, meta, nil
+// Client speaks to a live local tea-ai daemon over its loopback control socket
+// using the bearer token from 0600 daemon.json.
+type Client struct {
+	meta       *Meta
+	baseURL    string
+	httpClient *http.Client
 }
 
-func fetchHealth(ctx context.Context, meta *Meta) (*HealthStatus, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
+// NewClient constructs a Client from meta and registers meta.Token with
+// redactor when provided.
+func NewClient(meta *Meta, redactor *redact.Registry) (*Client, error) {
+	if meta == nil || strings.TrimSpace(meta.Addr) == "" || strings.TrimSpace(meta.Token) == "" {
+		return nil, ErrNotRunning
+	}
+	if !IsLoopbackListenAddr(meta.Addr) {
+		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "refusing non-loopback address in daemon.json")
+	}
+	if redactor != nil {
+		redactor.Add(meta.Token)
+	}
+	return &Client{
+		meta:       meta,
+		baseURL:    baseURLFromAddr(meta.Addr),
+		httpClient: foundation.DefaultOutboundHTTPClient(0),
+	}, nil
+}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURLFromAddr(meta.Addr)+"/_internal/health", nil)
+// NewClientFromHome reads daemon.json without acquiring daemon.lock and wraps it in a Client.
+func NewClientFromHome(homeDir string, redactor *redact.Registry) (*Client, error) {
+	meta, err := ReadMeta(homeDir)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
-	resp, err := client.Do(req)
+	return NewClient(meta, redactor)
+}
+
+func (c *Client) Meta() *Meta { return c.meta }
+
+func (c *Client) newRequest(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("health check HTTP %d", resp.StatusCode)
+	req.Header.Set("Authorization", "Bearer "+c.meta.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
+}
+
+func (c *Client) doRequest(ctx context.Context, timeout time.Duration, method, path string, reqBody any) (int, []byte, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := c.newRequest(reqCtx, method, path, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseBytes))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, raw, nil
+}
+
+// Health queries GET /_internal/health.
+func (c *Client) Health(ctx context.Context) (*HealthStatus, error) {
+	code, raw, err := c.doRequest(ctx, probeTimeout, http.MethodGet, "/_internal/health", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("health check HTTP %d", code)
 	}
 	var status HealthStatus
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&status); err != nil {
+	if err := json.Unmarshal(raw, &status); err != nil {
 		return nil, err
 	}
 	return &status, nil
+}
+
+// Shutdown requests graceful termination via POST /_internal/shutdown.
+func (c *Client) Shutdown(ctx context.Context) error {
+	code, _, err := c.doRequest(ctx, probeTimeout, http.MethodPost, "/_internal/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusAccepted && code != http.StatusOK {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("shutdown rejected with HTTP %d", code))
+	}
+	return nil
+}
+
+// Reload triggers an authenticated live config.yaml reload via POST /_internal/reload.
+func (c *Client) Reload(ctx context.Context) (bool, error) {
+	code, raw, err := c.doRequest(ctx, probeTimeout, http.MethodPost, "/_internal/reload", nil)
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Reloaded bool   `json:"reloaded"`
+		Error    string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if code != http.StatusOK {
+		msg := out.Error
+		if msg == "" {
+			msg = fmt.Sprintf("reload rejected with HTTP %d", code)
+		}
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, msg)
+	}
+	return out.Reloaded, nil
+}
+
+// ResetCooldown clears active cooldowns matching optional provider/keyID/model filters.
+func (c *Client) ResetCooldown(ctx context.Context, provider, keyID, model string) (int, error) {
+	payload := map[string]string{"provider": provider, "key_id": keyID, "model": model}
+	code, raw, err := c.doRequest(ctx, probeTimeout, http.MethodPost, "/_internal/cooldown/reset", payload)
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Cleared int    `json:"cleared"`
+		Error   string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if code != http.StatusOK {
+		return 0, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("cooldown reset rejected with HTTP %d", code))
+	}
+	return out.Cleared, nil
+}
+
+// FetchModels fetches the unified /v1/models catalog from the running daemon.
+func (c *Client) FetchModels(ctx context.Context, refresh bool) ([]catalog.ModelEntry, error) {
+	path := "/v1/models"
+	if refresh {
+		path += "?refresh=1"
+	}
+	code, raw, err := c.doRequest(ctx, modelsTimeout, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("daemon /v1/models HTTP %d", code)
+	}
+	var payload struct {
+		Data []catalog.ModelEntry `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Data, nil
+}
+
+// FetchStatus queries GET /v1/tea-ai/status and returns a typed StatusSnapshot.
+func (c *Client) FetchStatus(ctx context.Context) (*gateway.StatusSnapshot, error) {
+	code, raw, err := c.doRequest(ctx, statusTimeout, http.MethodGet, "/v1/tea-ai/status", nil)
+	if err != nil {
+		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("query daemon status: %v", err)).WithCause(err)
+	}
+	if code != http.StatusOK {
+		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("daemon status returned HTTP %d", code))
+	}
+	var snap gateway.StatusSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("decode daemon status: %v", err)).WithCause(err)
+	}
+	for i := range snap.Cooldowns {
+		if !snap.Cooldowns[i].Until.IsZero() {
+			if d := time.Until(snap.Cooldowns[i].Until); d > 0 {
+				snap.Cooldowns[i].RemainingSeconds = int64(math.Ceil(d.Seconds()))
+			} else {
+				snap.Cooldowns[i].RemainingSeconds = 0
+			}
+		}
+	}
+	return &snap, nil
+}
+
+// OpenEvents connects to the long-lived /v1/tea-ai/events SSE stream without a
+// response-body timeout; the caller owns closing the returned Response.Body.
+func (c *Client) OpenEvents(ctx context.Context, lastEventID string) (*http.Response, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, "/v1/tea-ai/events", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if trimmed := strings.TrimSpace(lastEventID); trimmed != "" {
+		req.Header.Set("Last-Event-ID", trimmed)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("connect telemetry stream: %v", err)).WithCause(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("telemetry stream returned HTTP %d", resp.StatusCode))
+	}
+	return resp, nil
+}
+
+// Probe checks whether a live daemon is serving for homeDir using daemon.json
+// and GET /_internal/health without acquiring daemon.lock.
+func Probe(ctx context.Context, homeDir string) (*HealthStatus, *Meta, error) {
+	c, err := NewClientFromHome(homeDir, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	health, err := c.Health(ctx)
+	if err != nil {
+		return nil, c.meta, ErrNotRunning
+	}
+	return health, c.meta, nil
 }
 
 // StopRunning requests an authenticated graceful shutdown of the live daemon.
@@ -71,30 +269,14 @@ func StopRunning(ctx context.Context, homeDir string) (bool, error) {
 		}
 		return false, err
 	}
-	if err := requestShutdown(ctx, meta); err != nil {
+	c, err := NewClient(meta, nil)
+	if err != nil {
+		return false, err
+	}
+	if err := c.Shutdown(ctx); err != nil {
 		return false, err
 	}
 	return true, waitStopped(ctx, homeDir, defaultShutdownTimeout+2*time.Second)
-}
-
-func requestShutdown(ctx context.Context, meta *Meta) error {
-	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURLFromAddr(meta.Addr)+"/_internal/shutdown", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("shutdown rejected with HTTP %d", resp.StatusCode))
-	}
-	return nil
 }
 
 func waitStopped(ctx context.Context, homeDir string, budget time.Duration) error {
@@ -129,33 +311,11 @@ func ReloadRunning(ctx context.Context, homeDir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURLFromAddr(meta.Addr)+"/_internal/reload", nil)
+	c, err := NewClient(meta, nil)
 	if err != nil {
 		return false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-
-	var out struct {
-		Reloaded bool   `json:"reloaded"`
-		Error    string `json:"error"`
-	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&out)
-	if resp.StatusCode != http.StatusOK {
-		msg := out.Error
-		if msg == "" {
-			msg = fmt.Sprintf("reload rejected with HTTP %d", resp.StatusCode)
-		}
-		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, msg)
-	}
-	return out.Reloaded, nil
+	return c.Reload(ctx)
 }
 
 // ResetCooldown clears active cooldowns on the running daemon (empty strings match all).
@@ -164,35 +324,11 @@ func ResetCooldown(ctx context.Context, homeDir, provider, keyID, model string) 
 	if err != nil {
 		return 0, err
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	body, _ := json.Marshal(map[string]string{
-		"provider": provider,
-		"key_id":   keyID,
-		"model":    model,
-	})
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURLFromAddr(meta.Addr)+"/_internal/cooldown/reset", bytes.NewReader(body))
+	c, err := NewClient(meta, nil)
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	req.Header.Set("Content-Type", "application/json")
-	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	var out struct {
-		Cleared int    `json:"cleared"`
-		Error   string `json:"error"`
-	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&out)
-	if resp.StatusCode != http.StatusOK {
-		return 0, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("cooldown reset rejected with HTTP %d", resp.StatusCode))
-	}
-	return out.Cleared, nil
+	return c.ResetCooldown(ctx, provider, keyID, model)
 }
 
 // SpawnOptions configures detached daemon startup.
@@ -219,86 +355,6 @@ func EnsureDetached(ctx context.Context, opts SpawnOptions) (*HealthStatus, bool
 		return nil, false, err
 	}
 	return health, true, nil
-}
-
-func spawnDetachedProcess(opts SpawnOptions) error {
-	exe, err := resolveSpawnExecutable(opts.Executable)
-	if err != nil {
-		return err
-	}
-	frameBytes, err := marshalBootstrapFrame(opts.Bootstrap)
-	if err != nil {
-		return err
-	}
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("create daemon stdin pipe: %v", err)).WithCause(err)
-	}
-	cmd := exec.Command(exe, buildDaemonSpawnArgs(opts)...)
-	cmd.Env = paths.ScrubSensitiveEnv(os.Environ())
-	cmd.Stdin = pr
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	configureDetachedSysProcAttr(cmd)
-
-	if err := cmd.Start(); err != nil {
-		_ = pr.Close()
-		_ = pw.Close()
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("spawn detached daemon: %v", err)).WithCause(err)
-	}
-	err = writeBootstrapPipe(pr, pw, frameBytes)
-	_ = cmd.Process.Release()
-	return err
-}
-
-func resolveSpawnExecutable(explicit string) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("resolve executable: %v", err))
-	}
-	return exe, nil
-}
-
-func buildDaemonSpawnArgs(opts SpawnOptions) []string {
-	args := []string{"__daemon", "--home", opts.HomeDir}
-	if opts.ConfigPath != "" {
-		args = append(args, "--config", opts.ConfigPath)
-	}
-	if opts.ListenAddr != "" {
-		args = append(args, "--listen", opts.ListenAddr)
-	}
-	if opts.StoreMode != "" {
-		args = append(args, "--credential-store", opts.StoreMode)
-	}
-	return args
-}
-
-func marshalBootstrapFrame(frame BootstrapFrame) ([]byte, error) {
-	frameBytes, err := json.Marshal(frame)
-	if err != nil {
-		return nil, err
-	}
-	frameBytes = append(frameBytes, '\n')
-	if len(frameBytes) > maxBootstrapFrameBytes {
-		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryDaemon, "daemon bootstrap payload exceeds 16 KiB limit")
-	}
-	return frameBytes, nil
-}
-
-func writeBootstrapPipe(pr, pw *os.File, frameBytes []byte) error {
-	_ = pr.Close()
-	_, writeErr := pw.Write(frameBytes)
-	closeErr := pw.Close()
-	if writeErr != nil {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("write daemon bootstrap frame: %v", writeErr)).WithCause(writeErr)
-	}
-	if closeErr != nil {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("close daemon bootstrap pipe: %v", closeErr)).WithCause(closeErr)
-	}
-	return nil
 }
 
 func waitHealthy(ctx context.Context, homeDir string, budget time.Duration) (*HealthStatus, error) {

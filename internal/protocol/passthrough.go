@@ -5,15 +5,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/protocol/ir"
 )
 
 var (
@@ -40,13 +40,13 @@ var inboundCredentialHeaders = map[string]struct{}{
 }
 
 var proxyBoundaryStripHeaders = map[string]struct{}{
-	"forwarded":        {},
-	"x-real-ip":        {},
-	"true-client-ip":   {},
-	"x-tea-session-id": {},
-	"cookie":           {},
-	"origin":           {},
-	"referer":          {},
+	"forwarded":                        {},
+	"x-real-ip":                        {},
+	"true-client-ip":                   {},
+	strings.ToLower(SessionHeaderName): {},
+	"cookie":                           {},
+	"origin":                           {},
+	"referer":                          {},
 }
 
 // ReadInboundBody enforces MaxInboundBodyBytes and transparently decompresses
@@ -151,9 +151,8 @@ func connectionHeaderTokens(h http.Header) map[string]struct{} {
 	return tokens
 }
 
-// Forward executes a native fast-path passthrough to spec.UpstreamURL with
-// inbound credential stripping, in-place model rewriting, streaming SSE relay,
-// and passive usage sniffing.
+// Forward executes a single upstream call through ForwardAttempt without
+// pre-commit holding, flushing any uncommitted HeldResponse directly.
 func Forward(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -162,64 +161,59 @@ func Forward(
 	spec TargetSpec,
 	client *http.Client,
 ) (Result, error) {
-	if spec.IsCrossProtocol() {
-		out, err := ForwardAttempt(ctx, w, r, body, spec, client, HoldOptions{Enabled: false})
-		if out.HeldResponse != nil && !out.Committed {
-			_ = out.HeldResponse.WriteTo(w)
-			out.Result.HeadersWritten = true
+	out, err := ForwardAttempt(ctx, w, r, body, spec, client, HoldOptions{Enabled: false})
+	if out.HeldResponse != nil && !out.Committed {
+		werr := out.HeldResponse.WriteTo(w)
+		out.Result.HeadersWritten = true
+		if err == nil {
+			err = werr
 		}
-		return out.Result, err
 	}
-	return forwardWithSSELimit(ctx, w, r, body, spec, client, MaxSSELineBytes)
+	return out.Result, err
 }
 
-func forwardWithSSELimit(
-	ctx context.Context,
-	w http.ResponseWriter,
-	r *http.Request,
-	body []byte,
-	spec TargetSpec,
-	client *http.Client,
-	maxSSELine int,
-) (Result, error) {
-	start := time.Now()
-	outBody, err := prepareOutboundBody(body, spec)
-	if err != nil {
-		return Result{}, err
+func prepareOutboundBody(body []byte, spec TargetSpec) ([]byte, error) {
+	if spec.IsCrossProtocol() {
+		return prepareCrossProtocolBody(body, spec)
 	}
-	req, err := buildUpstreamRequest(ctx, r, outBody, spec)
-	if err != nil {
-		return Result{}, err
-	}
-	if client == nil {
-		client = foundation.DefaultOutboundHTTPClient(0)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return Result{Duration: time.Since(start)}, err
-	}
-	defer resp.Body.Close()
+	return prepareNativeOutboundBody(body, spec)
+}
 
-	sniffer := NewUsageSniffer(spec.Protocol)
-	if isEventStream(resp.Header.Get("Content-Type")) {
-		ttft, written, streamErr := relaySSEStream(w, resp, spec.Protocol, sniffer, start, maxSSELine)
-		return Result{
-			StatusCode:     resp.StatusCode,
-			HeadersWritten: written,
-			Streamed:       true,
-			Usage:          sniffer.Usage(),
-			TTFT:           ttft,
-			Duration:       time.Since(start),
-		}, streamErr
+func prepareCrossProtocolBody(body []byte, spec TargetSpec) ([]byte, error) {
+	if spec.PassthroughOnly {
+		return nil, fmt.Errorf("%w: cross-protocol translation is forbidden for passthrough_only providers", ErrInvalidRequest)
 	}
-	written, err := relayBufferedResponse(w, resp, spec.Protocol, sniffer, maxSSELine)
-	return Result{
-		StatusCode:     resp.StatusCode,
-		HeadersWritten: written,
-		Streamed:       false,
-		Usage:          sniffer.Usage(),
-		Duration:       time.Since(start),
-	}, err
+	translated, _, err := ir.TranslateRequest(
+		spec.Protocol,
+		spec.EffectiveUpstreamProtocol(),
+		body,
+		spec.UpstreamModel,
+		spec.ThinkingOverride,
+		spec.GeminiStream,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	return ApplyPayloadRules(translated, spec.PayloadRules)
+}
+
+func prepareNativeOutboundBody(body []byte, spec TargetSpec) ([]byte, error) {
+	out := body
+	if spec.RewriteBody && len(out) > 0 && spec.UpstreamModel != "" {
+		var err error
+		out, err = RewriteTopLevelModel(out, spec.UpstreamModel)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+	}
+	if spec.ThinkingOverride != nil {
+		var err error
+		out, err = ir.ApplyThinkingToNativeJSON(spec.Protocol, out, spec.ThinkingOverride)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ApplyPayloadRules(out, spec.PayloadRules)
 }
 
 func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byte, spec TargetSpec) (*http.Request, error) {
@@ -249,6 +243,17 @@ func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byt
 	return req, nil
 }
 
+func doUpstreamHTTP(ctx context.Context, r *http.Request, outBody []byte, spec TargetSpec, client *http.Client) (*http.Response, error) {
+	req, err := buildUpstreamRequest(ctx, r, outBody, spec)
+	if err != nil {
+		return nil, err
+	}
+	if client == nil {
+		client = foundation.DefaultOutboundHTTPClient(0)
+	}
+	return client.Do(req)
+}
+
 func isEventStream(contentType string) bool {
 	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
@@ -262,85 +267,6 @@ func WriteSSEHeaders(w http.ResponseWriter, status int) {
 	}
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(status)
-}
-
-func relayBufferedResponse(w http.ResponseWriter, resp *http.Response, proto Protocol, sniffer *UsageSniffer, limit int) (bool, error) {
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
-	if err != nil {
-		return false, err
-	}
-	if len(payload) > limit {
-		return false, ErrSSELineTooLarge
-	}
-	patched, changed := PatchRelayJSON(proto, payload)
-	sniffer.ObserveJSON(patched)
-
-	copySanitizedResponseHeaders(w.Header(), resp.Header, changed)
-	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
-		w.Header().Del("Content-Length")
-		w.WriteHeader(resp.StatusCode)
-		return true, nil
-	}
-	if changed {
-		w.Header().Set("Content-Length", strconv.Itoa(len(patched)))
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, err = w.Write(patched)
-	return true, err
-}
-
-func relaySSEStream(
-	w http.ResponseWriter,
-	resp *http.Response,
-	proto Protocol,
-	sniffer *UsageSniffer,
-	start time.Time,
-	maxLine int,
-) (time.Duration, bool, error) {
-	ttft, written, _, err := relaySSEStreamDetail(w, resp, proto, sniffer, start, maxLine)
-	return ttft, written, err
-}
-
-func relaySSEStreamDetail(
-	w http.ResponseWriter,
-	resp *http.Response,
-	proto Protocol,
-	sniffer *UsageSniffer,
-	start time.Time,
-	maxLine int,
-) (time.Duration, bool, bool, error) {
-	copySanitizedResponseHeaders(w.Header(), resp.Header, true)
-	WriteSSEHeaders(w, resp.StatusCode)
-	rc := http.NewResponseController(w)
-	_ = rc.Flush()
-
-	reader := bufio.NewReaderSize(resp.Body, 32*1024)
-	var ttft time.Duration
-	inlineErr := false
-	for {
-		line, eof, err := readBoundedLine(reader, maxLine)
-		if err != nil {
-			return ttft, true, inlineErr, err
-		}
-		if len(line) > 0 {
-			outLine, payload, hasData := processSSELineDetail(proto, line, sniffer)
-			if hasData {
-				if ttft == 0 {
-					ttft = time.Since(start)
-				}
-				if isInlineErrorJSON(payload) {
-					inlineErr = true
-				}
-			}
-			if _, werr := w.Write(outLine); werr != nil {
-				return ttft, true, inlineErr, werr
-			}
-			_ = rc.Flush()
-		}
-		if eof {
-			return ttft, true, inlineErr, nil
-		}
-	}
 }
 
 func splitSSEDataLine(line []byte) (prefix, payload, ending []byte, ok bool) {
@@ -382,4 +308,21 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 		}
 		return nil, false, err
 	}
+}
+
+func formatClientProtocolErrorJSON(proto Protocol, msg string) []byte {
+	if strings.TrimSpace(msg) == "" {
+		msg = "upstream error"
+	}
+	var payload any
+	switch proto {
+	case ProtoAnthropicMessages:
+		payload = map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": msg}}
+	case ProtoGemini:
+		payload = map[string]any{"error": map[string]any{"code": http.StatusOK, "message": msg, "status": "INTERNAL"}}
+	default:
+		payload = map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}}
+	}
+	raw, _ := json.Marshal(payload)
+	return raw
 }

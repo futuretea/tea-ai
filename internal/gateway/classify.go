@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
@@ -154,6 +155,20 @@ func matchCustomRules(status int, rawBody, lowerBody string, retryAfter time.Dur
 	return FailureDecision{}, false
 }
 
+var customRuleRegexCache sync.Map // map[string]*regexp.Regexp
+
+func compileCachedRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := customRuleRegexCache.Load(pattern); ok {
+		return cached.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := customRuleRegexCache.LoadOrStore(pattern, re)
+	return actual.(*regexp.Regexp), nil
+}
+
 func customRuleMatches(rule config.ErrorActionRule, status int, rawBody, lowerBody string) bool {
 	if rule.Status != 0 && rule.Status != status {
 		return false
@@ -162,7 +177,7 @@ func customRuleMatches(rule config.ErrorActionRule, status int, rawBody, lowerBo
 		return false
 	}
 	if rx := strings.TrimSpace(rule.BodyRegex); rx != "" {
-		re, err := regexp.Compile(rx)
+		re, err := compileCachedRegex(rx)
 		if err != nil || !re.MatchString(rawBody) {
 			return false
 		}

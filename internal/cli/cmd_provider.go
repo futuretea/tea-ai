@@ -71,7 +71,7 @@ func parseProviderAddArgs(args []string) (providerAddOpts, error) {
 		return providerAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
 	}
 	if opts.preset == "" {
-		if _, ok := catalog.LookupPreset(opts.id); ok {
+		if _, ok := config.LookupPreset(opts.id); ok {
 			opts.preset = opts.id
 		}
 	}
@@ -87,24 +87,27 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	if err != nil {
 		return err
 	}
-	cfg, err := loadOrDefaultConfig(cfgPath)
-	if err != nil {
+	keySrc := keyRefSource{
+		noAuth:      opts.noAuth,
+		apiKeyEnv:   opts.apiKeyEnv,
+		apiKeyStdin: opts.apiKeyStdin,
+		secretID:    opts.id + "/default",
+	}
+	p := buildProviderConfig(opts, planKeyRef(keySrc))
+	// Validate provider and readable existing config BEFORE mutating vault so invalid options leave no orphan secrets.
+	if err := config.ValidateProvider(opts.id, p); err != nil {
 		return err
 	}
-	plannedRef := plannedKeyRef(opts)
-	p := buildProviderConfig(opts, plannedRef)
-	cfg.Providers[opts.id] = p
-	// Validate full config draft BEFORE mutating vault so invalid options leave no orphan secrets.
-	if err := cfg.Validate(); err != nil {
+	if _, err := loadOrDefaultConfig(cfgPath); err != nil {
 		return err
 	}
-	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+	if _, err := storeKeyRefSecret(ctx, home, keySrc, ioCfg); err != nil {
 		return err
 	}
-	if _, err := resolveAndStoreKeyRef(ctx, home, opts, ioCfg); err != nil {
-		return err
-	}
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
+	if _, err := config.UpdateFile(cfgPath, func(cfg *config.Config) error {
+		cfg.Providers[opts.id] = p
+		return nil
+	}); err != nil {
 		return err
 	}
 	if jsonMode {
@@ -117,16 +120,6 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Added provider %s (%s) to %s\n", opts.id, p.APIKey, cfgPath)
 	return err
-}
-
-func plannedKeyRef(opts providerAddOpts) string {
-	if opts.noAuth {
-		return "none"
-	}
-	if envName := strings.TrimSpace(opts.apiKeyEnv); envName != "" {
-		return fmt.Sprintf("${%s}", envName)
-	}
-	return "vault:" + opts.id + "/default"
 }
 
 func buildProviderConfig(opts providerAddOpts, keyRef string) config.ProviderConfig {
@@ -142,30 +135,7 @@ func buildProviderConfig(opts providerAddOpts, keyRef string) config.ProviderCon
 			Gemini:    opts.geminiURL,
 		},
 	}
-	return catalog.ApplyPresetDefaults(p)
-}
-
-func resolveAndStoreKeyRef(ctx context.Context, home string, opts providerAddOpts, ioCfg IO) (string, error) {
-	if opts.noAuth {
-		return "none", nil
-	}
-	if envName := strings.TrimSpace(opts.apiKeyEnv); envName != "" {
-		return fmt.Sprintf("${%s}", envName), nil
-	}
-	secret, err := readSecretKey(opts.apiKeyStdin, ioCfg)
-	if err != nil {
-		return "", err
-	}
-	ioCfg.Redactor.Add(secret)
-	v, err := openVaultForCLI(ctx, home, "", ioCfg)
-	if err != nil {
-		return "", err
-	}
-	secretID := opts.id + "/default"
-	if err := v.Set(ctx, secretID, secret); err != nil {
-		return "", err
-	}
-	return "vault:" + secretID, nil
+	return p.Effective()
 }
 
 func readSecretKey(fromStdin bool, ioCfg IO) (string, error) {
@@ -223,7 +193,7 @@ func runProviderList(jsonMode bool, ioCfg IO) error {
 	sort.Strings(ids)
 	rows := make([]row, 0, len(ids))
 	for _, id := range ids {
-		p := catalog.ApplyPresetDefaults(cfg.Providers[id])
+		p := cfg.Providers[id].Effective()
 		rows = append(rows, row{
 			ID:        id,
 			Preset:    p.Preset,
@@ -257,19 +227,23 @@ func runProviderRemove(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	if err != nil {
 		return err
 	}
-	cfg, err := config.LoadFile(cfgPath)
+	if err := requireConfigExists(cfgPath); err != nil {
+		return err
+	}
+	var removed config.ProviderConfig
+	cfg, err := config.UpdateFile(cfgPath, func(cur *config.Config) error {
+		p, exists := cur.Providers[id]
+		if !exists {
+			return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", id))
+		}
+		removed = p
+		delete(cur.Providers, id)
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	p, exists := cfg.Providers[id]
-	if !exists {
-		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", id))
-	}
-	delete(cfg.Providers, id)
-	if err := config.SaveFile(cfgPath, cfg); err != nil {
-		return err
-	}
-	if err := cleanupProviderVaultSecrets(ctx, home, cfg, p, ioCfg); err != nil {
+	if err := cleanupProviderVaultSecrets(ctx, home, cfg, removed, ioCfg); err != nil {
 		return err
 	}
 	if jsonMode {
@@ -296,19 +270,14 @@ func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO
 	if !exists {
 		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", id))
 	}
-	if err := catalog.ValidateEffectiveProvider(id, p); err != nil {
-		return err
-	}
-	vaultGet, err := buildLazyVaultGetter(ctx, home, cfg, "", ioCfg)
-	if err != nil {
-		return err
-	}
-	if _, err := resolveAndRedactProviderKey(p, ioCfg, vaultGet); err != nil {
+	resolver := newSecretResolver(home, "", ioCfg)
+	if _, err := resolver.ResolveProviderKey(ctx, p); err != nil {
 		return err
 	}
 	svc := catalog.NewService(home, nil)
+	defer svc.CloseIdleConnections()
 	count, skipped, probeErr := svc.ProbeProvider(ctx, id, p, func(_ string, pc config.ProviderConfig) (string, error) {
-		return resolveAndRedactProviderKey(pc, ioCfg, vaultGet)
+		return resolver.ResolveProviderKey(ctx, pc)
 	})
 	if probeErr != nil {
 		return foundation.NewError(foundation.ExitUpstream, foundation.CategoryUpstream, fmt.Sprintf("provider %s probe failed: %v", id, probeErr)).WithCause(probeErr)
@@ -323,12 +292,4 @@ func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Provider %s ok (%d models available, skipped_remote_list=%v)\n", id, count, skipped)
 	return err
-}
-
-func resolveAndRedactProviderKey(p config.ProviderConfig, ioCfg IO, vaultGet func(string) (string, error)) (string, error) {
-	sec, err := config.ResolveProviderKey(p, ioCfg.Getenv, vaultGet)
-	if err == nil && sec != "" && ioCfg.Redactor != nil {
-		ioCfg.Redactor.Add(sec)
-	}
-	return sec, err
 }

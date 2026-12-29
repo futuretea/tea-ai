@@ -1,12 +1,15 @@
 package daemon_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -303,5 +306,122 @@ func TestDaemonHealthReportsSafeMode(t *testing.T) {
 	health, _, err := daemon.Probe(context.Background(), home)
 	if err != nil || health == nil || !health.SafeMode {
 		t.Fatalf("Probe health = (%+v, %v), want SafeMode=true", health, err)
+	}
+}
+
+func TestStartManagedRejectsReloadTopologyChangeAndRedactsSecrets(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	initYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: false\n  management_secret: ${TEST_MGMT_SEC}\n"
+	if err := os.WriteFile(cfgPath, []byte(initYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const mgmtSecret = "managed-secret-xyz-123456"
+	reg := redact.NewRegistry()
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "0.6.2-managed",
+		Getenv: func(k string) string {
+			if k == "TEST_MGMT_SEC" {
+				return mgmtSecret
+			}
+			return ""
+		},
+		Redactor: reg,
+	})
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	// Both daemon.json bearer token and management_secret are automatically registered with Redactor.
+	if out := reg.Text("tok=" + srv.Meta().Token + " mgmt=" + mgmtSecret); strings.Contains(out, srv.Meta().Token) || strings.Contains(out, mgmtSecret) {
+		t.Fatalf("Redactor missed daemon token or management secret: %q", out)
+	}
+
+	// Unified daemon.Client covers FetchStatus, FetchModels, and OpenEvents.
+	clientReg := redact.NewRegistry()
+	client, err := daemon.NewClientFromHome(home, clientReg)
+	if err != nil {
+		t.Fatalf("NewClientFromHome failed: %v", err)
+	}
+	if out := clientReg.Text(srv.Meta().Token); strings.Contains(out, srv.Meta().Token) {
+		t.Fatalf("NewClientFromHome did not register meta.Token with Redactor")
+	}
+	snap, err := client.FetchStatus(context.Background())
+	if err != nil || snap.Status != "ok" || snap.Version != "0.6.2-managed" || snap.Mode != "local" {
+		t.Fatalf("FetchStatus = (%+v, %v)", snap, err)
+	}
+	if _, err := client.FetchModels(context.Background(), false); err != nil {
+		t.Fatalf("FetchModels failed: %v", err)
+	}
+
+	// PUT /_internal/config changing server.listen or server.allow_remote fails with 400 and preserves active snapshot.
+	base := "http://" + srv.Meta().Addr
+	getReq, _ := http.NewRequest(http.MethodGet, base+"/_internal/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, getResp.Body)
+	_ = getResp.Body.Close()
+	etag := getResp.Header.Get("ETag")
+
+	for _, badYAML := range []string{
+		"version: 1\nserver:\n  listen: 127.0.0.1:3999\n  allow_remote: false\n",
+		"version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n",
+	} {
+		putReq, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(badYAML))
+		putReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+		putReq.Header.Set("If-Match", etag)
+		putResp, err := http.DefaultClient.Do(putReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, putResp.Body)
+		_ = putResp.Body.Close()
+		if putResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("topology-changing PUT status = %d, want 400 (yaml=%q)", putResp.StatusCode, badYAML)
+		}
+	}
+	snapAfter, err := client.FetchStatus(context.Background())
+	if err != nil || snapAfter.Mode != "local" {
+		t.Fatalf("active snapshot changed after rejected topology PUT: (%+v, %v)", snapAfter, err)
+	}
+
+	// Open an active /v1/tea-ai/events SSE subscriber and confirm Shutdown closes it cleanly and quickly.
+	evResp, err := client.OpenEvents(context.Background(), "")
+	if err != nil {
+		t.Fatalf("OpenEvents failed: %v", err)
+	}
+	defer func() { _ = evResp.Body.Close() }()
+	evReader := bufio.NewReader(evResp.Body)
+	firstLine, err := evReader.ReadString('\n')
+	if err != nil || !strings.Contains(firstLine, "event: snapshot") {
+		t.Fatalf("unexpected first SSE line: %q err=%v", firstLine, err)
+	}
+
+	// Close idle/speculatively-dialed pooled connections (leaving the active SSE stream open)
+	// so net/http.Server.Shutdown does not hit Go's 5s StateNew grace window on an unused socket.
+	http.DefaultClient.CloseIdleConnections()
+
+	start := time.Now()
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Shutdown blocked on open SSE subscriber for %v", elapsed)
+	}
+	if _, err := io.ReadAll(evReader); err != nil {
+		t.Fatalf("expected active SSE stream to reach clean EOF after Shutdown, got err=%v", err)
+	}
+	_ = evResp.Body.Close()
+	http.DefaultClient.CloseIdleConnections()
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
 	}
 }

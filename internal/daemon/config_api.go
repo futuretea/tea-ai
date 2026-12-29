@@ -1,12 +1,15 @@
 package daemon
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/redact"
 )
 
 const maxConfigPutBytes = 1 << 20 // 1 MiB
@@ -66,4 +69,80 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", newETag)
 	w.Header().Set("Cache-Control", "no-store")
 	writeStatusJSON(w, http.StatusOK, map[string]any{"updated": true, "etag": newETag})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeManagement(w, r, false) {
+		return
+	}
+	writeStatusJSON(w, http.StatusOK, HealthStatus{
+		Status:    "ok",
+		PID:       s.meta.PID,
+		Addr:      s.meta.Addr,
+		Version:   s.meta.Version,
+		SafeMode:  s.EffectiveSafeMode(),
+		StartedAt: s.meta.StartedAt,
+	})
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeManagement(w, r, true) {
+		return
+	}
+	writeStatusJSON(w, http.StatusAccepted, map[string]string{"status": "stopping"})
+	go func() {
+		_ = s.Shutdown(context.Background())
+	}()
+}
+
+func (s *Server) cleanError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if s.redactor != nil {
+		return s.redactor.Text(err.Error())
+	}
+	return redact.Text(err.Error())
+}
+
+func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeManagement(w, r, true) {
+		return
+	}
+	if s.onReload == nil {
+		writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": false})
+		return
+	}
+	changed, err := s.onReload(r.Context())
+	if err != nil {
+		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": s.cleanError(err)})
+		return
+	}
+	writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": changed})
+}
+
+func (s *Server) handleCooldownReset(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeManagement(w, r, true) {
+		return
+	}
+	var payload struct {
+		Provider string `json:"provider"`
+		KeyID    string `json:"key_id"`
+		Model    string `json:"model"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+			return
+		}
+	}
+	cleared := 0
+	if s.onCooldownReset != nil {
+		cleared = s.onCooldownReset(
+			strings.TrimSpace(payload.Provider),
+			strings.TrimSpace(payload.KeyID),
+			strings.TrimSpace(payload.Model),
+		)
+	}
+	writeStatusJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }

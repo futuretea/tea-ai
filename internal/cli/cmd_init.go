@@ -22,7 +22,7 @@ func runInit(args []string, jsonMode bool, ioCfg IO) error {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
 	}
 	if !daemon.IsLoopbackListenAddr(*listen) {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("listen address %q must be loopback in Slice 1", *listen))
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("listen address %q must be loopback unless server.allow_remote is enabled", *listen))
 	}
 
 	home, cfgPath, err := resolveHomeAndConfig(ioCfg)

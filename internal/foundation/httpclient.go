@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -155,5 +156,108 @@ func applyProxySetting(tr *http.Transport, key string) error {
 		}
 		tr.Proxy = http.ProxyURL(u)
 		return nil
+	}
+}
+
+// OutboundClientPool caches proxy-scoped outbound HTTP clients built through
+// NewOutboundHTTPClient while preserving the caller's base *http.Client and
+// custom Transport when proxy overrides are configured.
+type OutboundClientPool struct {
+	mu      sync.RWMutex
+	base    *http.Client
+	optsFn  func(proxyKey string) HTTPClientOptions
+	clients map[string]*http.Client
+}
+
+// NewOutboundClientPool returns a thread-safe proxy-keyed client pool backed by
+// base. When proxyURL is empty, ClientFor returns base. optsFn may be nil.
+func NewOutboundClientPool(base *http.Client, optsFn func(proxyKey string) HTTPClientOptions) *OutboundClientPool {
+	if base == nil {
+		base = DefaultOutboundHTTPClient(0)
+	}
+	return &OutboundClientPool{
+		base:    base,
+		optsFn:  optsFn,
+		clients: make(map[string]*http.Client),
+	}
+}
+
+// ClientFor returns base when proxyURL is empty, or a cached redirect-refusing
+// outbound client configured for the normalized proxy key.
+func (p *OutboundClientPool) ClientFor(proxyURL string) (*http.Client, error) {
+	key := NormalizeProxyKey(proxyURL)
+	if p == nil {
+		return nilPoolClient(key)
+	}
+	if key == "" {
+		return p.base, nil
+	}
+	if c := p.cached(key); c != nil {
+		return c, nil
+	}
+	return p.getOrCreate(key)
+}
+
+func nilPoolClient(key string) (*http.Client, error) {
+	if key == "" {
+		return DefaultOutboundHTTPClient(0), nil
+	}
+	return NewOutboundHTTPClient(HTTPClientOptions{ProxyURL: key})
+}
+
+func (p *OutboundClientPool) cached(key string) *http.Client {
+	p.mu.RLock()
+	c := p.clients[key]
+	p.mu.RUnlock()
+	return c
+}
+
+func (p *OutboundClientPool) getOrCreate(key string) (*http.Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c, ok := p.clients[key]; ok {
+		return c, nil
+	}
+	c, err := NewOutboundHTTPClient(p.optionsFor(key))
+	if err != nil {
+		return nil, err
+	}
+	p.clients[key] = c
+	return c, nil
+}
+
+func (p *OutboundClientPool) optionsFor(key string) HTTPClientOptions {
+	var opts HTTPClientOptions
+	if p.optsFn != nil {
+		opts = p.optsFn(key)
+	}
+	opts.ProxyURL = key
+	if p.base != nil {
+		if opts.BaseTransport == nil && p.base.Transport != nil {
+			opts.BaseTransport = p.base.Transport
+		}
+		if opts.Timeout == 0 && p.base.Timeout > 0 {
+			opts.Timeout = p.base.Timeout
+		}
+	}
+	return opts
+}
+
+// CloseIdleConnections releases idle connections on all pooled proxy clients and base.
+func (p *OutboundClientPool) CloseIdleConnections() {
+	if p == nil {
+		return
+	}
+	p.mu.RLock()
+	clients := make([]*http.Client, 0, len(p.clients)+1)
+	for _, c := range p.clients {
+		clients = append(clients, c)
+	}
+	if p.base != nil {
+		clients = append(clients, p.base)
+	}
+	p.mu.RUnlock()
+	for _, c := range clients {
+		c.CloseIdleConnections()
 	}
 }

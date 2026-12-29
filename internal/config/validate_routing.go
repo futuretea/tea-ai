@@ -102,25 +102,56 @@ func validateGroupAffinity(id string, a AffinityConfig) error {
 	return nil
 }
 
-func validateGroupMember(groupID, member string, providers map[string]ProviderConfig) error {
-	base, keyID, hasKey := strings.Cut(strings.TrimSpace(member), "#")
+// GroupMember represents a parsed <provider>/<model>[#<key_id>] group member reference.
+type GroupMember struct {
+	ProviderID string
+	ModelID    string
+	KeyID      string
+}
+
+// ParseGroupMember parses a group member string in <provider>/<model>[#<key_id>] format.
+func ParseGroupMember(raw string) (GroupMember, error) {
+	base, keyID, hasKey := strings.Cut(strings.TrimSpace(raw), "#")
 	provID, modelID, ok := strings.Cut(base, "/")
 	if !ok || provID == "" || modelID == "" {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q must use <provider>/<model>[#<key_id>] format", groupID, member))
+		return GroupMember{}, foundation.NewError(
+			foundation.ExitUsage,
+			foundation.CategoryConfig,
+			fmt.Sprintf("group member %q must use <provider>/<model>[#<key_id>] format", raw),
+		)
 	}
-	if provID == "group" {
+	if hasKey && keyID == "" {
+		return GroupMember{}, foundation.NewError(
+			foundation.ExitUsage,
+			foundation.CategoryConfig,
+			fmt.Sprintf("group member %q has invalid empty key selector", raw),
+		)
+	}
+	return GroupMember{
+		ProviderID: provID,
+		ModelID:    modelID,
+		KeyID:      keyID,
+	}, nil
+}
+
+func validateGroupMember(groupID, member string, providers map[string]ProviderConfig) error {
+	gm, err := ParseGroupMember(member)
+	if err != nil {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q %s", groupID, err.Error())).WithCause(err)
+	}
+	if gm.ProviderID == "group" {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q cannot nest another group %q in Slice 2", groupID, member))
 	}
-	prov, exists := providers[provID]
+	prov, exists := providers[gm.ProviderID]
 	if !exists {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q references unknown provider %q", groupID, member, provID))
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q references unknown provider %q", groupID, member, gm.ProviderID))
 	}
-	if hasKey {
-		if !keySlotIDRe.MatchString(keyID) {
-			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q has invalid key selector %q", groupID, member, keyID))
+	if gm.KeyID != "" {
+		if !keySlotIDRe.MatchString(gm.KeyID) {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q has invalid key selector %q", groupID, member, gm.KeyID))
 		}
-		if !providerHasKeyID(prov, keyID) {
-			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q references unknown key %q on provider %q", groupID, member, keyID, provID))
+		if !providerHasKeyID(prov, gm.KeyID) {
+			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q member %q references unknown key %q on provider %q", groupID, member, gm.KeyID, gm.ProviderID))
 		}
 	}
 	return nil

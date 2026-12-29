@@ -177,3 +177,62 @@ func (v *Vault) prepareWriteKey() (encryptedEnvelope, []byte, error) {
 		return encryptedEnvelope{}, nil, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "unsupported vault mode")
 	}
 }
+
+func (v *Vault) isCacheFreshLocked() bool {
+	if !v.cacheLoaded {
+		return false
+	}
+	if err := paths.RefuseSymlink(v.filePath); err != nil {
+		return false
+	}
+	info, err := os.Lstat(v.filePath)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) && v.cachedMissing
+	}
+	if info.Mode()&os.ModeSymlink != 0 || v.cachedMissing || v.cachedInfo == nil {
+		return false
+	}
+	return os.SameFile(v.cachedInfo, info) &&
+		info.Size() == v.cachedInfo.Size() &&
+		info.ModTime().Equal(v.cachedInfo.ModTime())
+}
+
+func (v *Vault) warmCacheUnlocked() error {
+	if err := paths.RefuseSymlink(v.filePath); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	info, statErr := os.Lstat(v.filePath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("stat vault file: %v", statErr)).WithCause(statErr)
+	}
+	secrets, err := v.readSecretsUnlocked()
+	if err != nil {
+		return err
+	}
+	var cachedInfo os.FileInfo
+	if statErr == nil {
+		cachedInfo = info
+	}
+	v.setCacheUnlocked(secrets, cachedInfo)
+	return nil
+}
+
+func (v *Vault) setCacheUnlocked(secrets map[string]string, info os.FileInfo) {
+	v.cachedSecrets = cloneSecretsMap(secrets)
+	v.cacheLoaded = true
+	if info != nil && info.Mode()&os.ModeSymlink == 0 {
+		v.cachedInfo = info
+		v.cachedMissing = false
+		return
+	}
+	v.cachedInfo = nil
+	v.cachedMissing = true
+}
+
+func cloneSecretsMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, val := range in {
+		out[k] = val
+	}
+	return out
+}

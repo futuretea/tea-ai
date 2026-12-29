@@ -2,11 +2,15 @@ package foundation_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,3 +132,73 @@ func TestOutboundHTTPClientRefusesRedirectsAndFailsClosedOnBadProxy(t *testing.T
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestOutboundClientPoolPreservesBaseTransportAndCaches(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer proxySrv.Close()
+
+	var dialCalls atomic.Int32
+	baseDialer := &net.Dialer{Timeout: 5 * time.Second}
+	customTr := http.DefaultTransport.(*http.Transport).Clone()
+	customTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialCalls.Add(1)
+		return baseDialer.DialContext(ctx, network, addr)
+	}
+
+	base := &http.Client{Transport: customTr}
+	pool := foundation.NewOutboundClientPool(base, func(proxyKey string) foundation.HTTPClientOptions {
+		return foundation.HTTPClientOptions{
+			MaxIdleConnsPerHost: 32,
+			ProxyURL:            proxyKey,
+		}
+	})
+	defer pool.CloseIdleConnections()
+
+	cBase, err := pool.ClientFor("")
+	if err != nil || cBase != base {
+		t.Fatalf("ClientFor(\"\") = (%p, %v), want base %p", cBase, err, base)
+	}
+	c1, err := pool.ClientFor(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("ClientFor(proxy) failed: %v", err)
+	}
+	c2, err := pool.ClientFor("  " + proxySrv.URL + "  ")
+	if err != nil || c1 != c2 {
+		t.Fatalf("expected cached proxy client reuse: c1=%p c2=%p err=%v", c1, c2, err)
+	}
+	resp, err := c1.Get("http://upstream.invalid/v1/models")
+	if err != nil {
+		t.Fatalf("proxied GET failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || dialCalls.Load() == 0 {
+		t.Fatalf("proxied GET status=%d dialCalls=%d, want 200 and >0", resp.StatusCode, dialCalls.Load())
+	}
+}
+
+func TestIsLoopbackHostAndAddr(t *testing.T) {
+	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]", "::1%lo0", "::ffff:127.0.0.1", "::ffff:127.0.0.2"} {
+		if !foundation.IsLoopbackHost(host) {
+			t.Fatalf("IsLoopbackHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"", "0.0.0.0", "::", "192.168.1.1", "::ffff:192.0.2.1", "example.com"} {
+		if foundation.IsLoopbackHost(host) {
+			t.Fatalf("IsLoopbackHost(%q) = true, want false", host)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:3435", "localhost:3435", "[::1]:3435", "[::ffff:127.0.0.1]:3435"} {
+		if !foundation.IsLoopbackAddr(addr) {
+			t.Fatalf("IsLoopbackAddr(%q) = false, want true", addr)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1", "0.0.0.0:3435", "[::]:3435", "192.168.1.10:3435", "bad"} {
+		if foundation.IsLoopbackAddr(addr) {
+			t.Fatalf("IsLoopbackAddr(%q) = true, want false", addr)
+		}
+	}
+}

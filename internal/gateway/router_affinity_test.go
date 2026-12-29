@@ -391,12 +391,21 @@ func TestClassifyHTTPFailureSemanticsAndRetryAfterCap(t *testing.T) {
 	}
 
 	customRules := []config.ErrorActionRule{
+		{Status: 400, BodyRegex: `[invalid-regex`, Action: "continue"},
 		{Status: 400, BodyRegex: `vendor_temp_\d+`, Action: "continue"},
 	}
-	custom := ClassifyHTTPFailure(400, nil, []byte(`{"msg":"vendor_temp_42"}`), customRules, now)
-	if custom.Action != ActionContinue || custom.ShouldCooldown() {
-		t.Fatalf("custom rule did not take precedence: %+v", custom)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			custom := ClassifyHTTPFailure(400, nil, []byte(`{"msg":"vendor_temp_42"}`), customRules, now)
+			if custom.Action != ActionContinue || custom.ShouldCooldown() {
+				t.Errorf("custom rule did not take precedence: %+v", custom)
+			}
+		}()
 	}
+	wg.Wait()
 
 	h := http.Header{}
 	h.Set("Retry-After", "99999")

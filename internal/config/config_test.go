@@ -2,10 +2,12 @@ package config_test
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -573,4 +575,214 @@ func FuzzParseKeyRef(f *testing.F) {
 			t.Fatalf("unknown kind %q", ref.Kind)
 		}
 	})
+}
+
+func TestUpdateFileConcurrentNoLostUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	seed := config.DefaultConfig()
+	seed.Providers["base"] = config.ProviderConfig{
+		Preset: "ollama",
+		APIKey: "none",
+	}
+	if err := config.SaveFile(path, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers+1)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			provID := fmt.Sprintf("p%d", idx)
+			_, err := config.UpdateFile(path, func(cfg *config.Config) error {
+				cfg.Providers[provID] = config.ProviderConfig{
+					Preset: "openai",
+					APIKey: fmt.Sprintf("${OPENAI_KEY_%d}", idx),
+				}
+				cfg.Groups[fmt.Sprintf("g%d", idx)] = config.RouteGroupConfig{
+					Strategy: "order",
+					Members:  []string{provID + "/gpt-5"},
+				}
+				return nil
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	// Interleave a SaveRawCAS retry loop against concurrent UpdateFile writers to verify
+	// both paths serialize cleanly on config.yaml.lock with zero lost updates.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			raw, etag, err := config.ReadRawWithETag(path)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			// Re-save untouched bytes with an appended comment to prove CAS sees consistent snapshots.
+			_, _, err = config.SaveRawCAS(path, etag, append(raw, []byte("# cas-note\n")...), nil)
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, config.ErrConfigConflict) {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent update failed: %v", err)
+	}
+
+	final, err := config.LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile after concurrent UpdateFile failed: %v", err)
+	}
+	if _, ok := final.Providers["base"]; !ok {
+		t.Fatalf("lost initial provider 'base'")
+	}
+	for i := range workers {
+		provID := fmt.Sprintf("p%d", i)
+		if _, ok := final.Providers[provID]; !ok {
+			t.Fatalf("lost concurrent provider %q", provID)
+		}
+		grpID := fmt.Sprintf("g%d", i)
+		if _, ok := final.Groups[grpID]; !ok {
+			t.Fatalf("lost concurrent group %q", grpID)
+		}
+	}
+}
+
+func TestUpdateFileRejectsInvalidEffectivePreset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	seed := config.DefaultConfig()
+	seed.Providers["ollama"] = config.ProviderConfig{
+		Preset: "ollama",
+		APIKey: "none",
+	}
+	if err := config.SaveFile(path, seed); err != nil {
+		t.Fatal(err)
+	}
+	origRaw, origETag, err := config.ReadRawWithETag(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-loopback preset with api_key: none (and omitted endpoints) must fail before disk write.
+	_, err = config.UpdateFile(path, func(cfg *config.Config) error {
+		cfg.Providers["openai"] = config.ProviderConfig{
+			Preset: "openai",
+			APIKey: "none",
+		}
+		return nil
+	})
+	if err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("UpdateFile remote preset + none = %v (code=%d), want ExitSecurity", err, foundation.ExitCode(err))
+	}
+
+	afterRaw, afterETag, err := config.ReadRawWithETag(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterETag != origETag || string(afterRaw) != string(origRaw) {
+		t.Fatalf("rejected UpdateFile mutated disk: etag=%q want %q", afterETag, origETag)
+	}
+
+	// Unknown preset remains tolerated when API key is valid.
+	updated, err := config.UpdateFile(path, func(cfg *config.Config) error {
+		cfg.Providers["custom"] = config.ProviderConfig{
+			Preset: "future-vendor",
+			APIKey: "${FUTURE_KEY}",
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unknown preset rejected: %v", err)
+	}
+	if updated.Providers["custom"].Effective().Preset != "future-vendor" {
+		t.Fatalf("unknown preset altered unexpectedly")
+	}
+}
+
+func TestConfigVaultSecretIDsEnvRefsGroupMemberAndHelpers(t *testing.T) {
+	disabled := false
+	cfg := config.DefaultConfig()
+	cfg.Server.ManagementSecret = "vault:mgmt/secret"
+	cfg.Providers["enabled-p"] = config.ProviderConfig{
+		Preset: "openai",
+		APIKey: "vault:openai/default",
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "vault:openai/k1"},
+			{ID: "k2", APIKey: "vault:openai/disabled-slot", Enabled: &disabled},
+			{ID: "k3", APIKey: "${OPENAI_EXTRA}"},
+		},
+	}
+	cfg.Providers["disabled-p"] = config.ProviderConfig{
+		Enabled: &disabled,
+		Preset:  "anthropic",
+		APIKey:  "vault:anthropic/disabled",
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "${ANTHROPIC_ENV}"},
+		},
+	}
+
+	gotEnabled := cfg.VaultSecretIDs(true)
+	wantEnabled := []string{"mgmt/secret", "openai/default", "openai/k1"}
+	if !slices.Equal(gotEnabled, wantEnabled) {
+		t.Fatalf("VaultSecretIDs(true) = %v, want %v", gotEnabled, wantEnabled)
+	}
+	gotAll := cfg.VaultSecretIDs(false)
+	wantAll := []string{"anthropic/disabled", "mgmt/secret", "openai/default", "openai/disabled-slot", "openai/k1"}
+	if !slices.Equal(gotAll, wantAll) {
+		t.Fatalf("VaultSecretIDs(false) = %v, want %v", gotAll, wantAll)
+	}
+	gotEnvs := cfg.EnvRefNames()
+	wantEnvs := []string{"ANTHROPIC_ENV", "OPENAI_EXTRA"}
+	if !slices.Equal(gotEnvs, wantEnvs) {
+		t.Fatalf("EnvRefNames() = %v, want %v", gotEnvs, wantEnvs)
+	}
+
+	gm, err := config.ParseGroupMember("magpie/anthropic/claude-opus-4-6#k1")
+	if err != nil || gm.ProviderID != "magpie" || gm.ModelID != "anthropic/claude-opus-4-6" || gm.KeyID != "k1" {
+		t.Fatalf("ParseGroupMember multi-slash = (%+v, %v)", gm, err)
+	}
+	if _, err := config.ParseGroupMember("badmember"); err == nil {
+		t.Fatalf("ParseGroupMember accepted missing slash")
+	}
+	if _, err := config.ParseGroupMember("p/m#"); err == nil {
+		t.Fatalf("ParseGroupMember accepted empty key selector")
+	}
+
+	ep := config.EndpointsConfig{
+		Chat:      "https://api.example.com/v1/",
+		Anthropic: "https://api.anthropic.com/",
+		Gemini:    "https://generativelanguage.googleapis.com/v1beta/",
+	}
+	if got, err := ep.BaseURL("openai-chat"); err != nil || got != "https://api.example.com/v1" {
+		t.Fatalf("BaseURL(openai-chat) = (%q, %v)", got, err)
+	}
+	if got := config.NormalizeAnthropicBaseURL("https://api.anthropic.com/"); got != "https://api.anthropic.com/v1" {
+		t.Fatalf("NormalizeAnthropicBaseURL = %q", got)
+	}
+	if got := config.NormalizeAnthropicBaseURL("https://api.anthropic.com/v1/"); got != "https://api.anthropic.com/v1" {
+		t.Fatalf("NormalizeAnthropicBaseURL(/v1) = %q", got)
+	}
+	if name, val := config.ResolveAuthHeader("anthropic-messages", "auto", "sk-1"); name != "x-api-key" || val != "sk-1" {
+		t.Fatalf("ResolveAuthHeader(anthropic) = (%q, %q)", name, val)
+	}
+	if name, val := config.ResolveAuthHeader("gemini", "", "gk-1"); name != "x-goog-api-key" || val != "gk-1" {
+		t.Fatalf("ResolveAuthHeader(gemini) = (%q, %q)", name, val)
+	}
+	if name, val := config.ResolveAuthHeader("anthropic", "bearer", "bk-1"); name != "Authorization" || val != "Bearer bk-1" {
+		t.Fatalf("ResolveAuthHeader(bearer override) = (%q, %q)", name, val)
+	}
+	if name, val := config.ResolveAuthHeader("openai-chat", "", ""); name != "" || val != "" {
+		t.Fatalf("ResolveAuthHeader(empty key) = (%q, %q)", name, val)
+	}
 }

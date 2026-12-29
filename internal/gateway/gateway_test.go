@@ -15,6 +15,12 @@ import (
 	"github.com/futuretea/tea-ai/internal/gateway"
 )
 
+func newLocalRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.RemoteAddr = "127.0.0.1:12345"
+	return req
+}
+
 func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	const daemonToken = "local-daemon-secret-999"
 
@@ -92,13 +98,13 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 
 	// 1. Unauthorized request -> 401.
 	unauthRec := httptest.NewRecorder()
-	h.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	h.ServeHTTP(unauthRec, newLocalRequest(http.MethodGet, "/v1/models", nil))
 	if unauthRec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth status = %d, want 401", unauthRec.Code)
 	}
 
 	// 2. Bare model ID without <provider>/ prefix -> 400.
-	bareReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	bareReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
 	bareReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	bareRec := httptest.NewRecorder()
 	h.ServeHTTP(bareRec, bareReq)
@@ -107,7 +113,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 3. Multi-slash upstream model ID preserved (openrouter/anthropic/claude-sonnet-4).
-	orReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openrouter/anthropic/claude-sonnet-4","messages":[]}`))
+	orReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openrouter/anthropic/claude-sonnet-4","messages":[]}`))
 	orReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	orRec := httptest.NewRecorder()
 	h.ServeHTTP(orRec, orReq)
@@ -119,7 +125,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 4. Anthropic /v1/messages/count_tokens strips inbound Bearer daemonToken and sends only x-api-key.
-	ctReq := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6","messages":[]}`))
+	ctReq := newLocalRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6","messages":[]}`))
 	ctReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	ctRec := httptest.NewRecorder()
 	h.ServeHTTP(ctRec, ctReq)
@@ -131,7 +137,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 5. Gemini %2F path + ?key= stripped + ?alt=sse preserved.
-	gemReq := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini%2Fgemini-2.5-pro:streamGenerateContent?key="+daemonToken+"&alt=sse", strings.NewReader(`{"contents":[]}`))
+	gemReq := newLocalRequest(http.MethodPost, "/v1beta/models/gemini%2Fgemini-2.5-pro:streamGenerateContent?key="+daemonToken+"&alt=sse", strings.NewReader(`{"contents":[]}`))
 	gemRec := httptest.NewRecorder()
 	h.ServeHTTP(gemRec, gemReq)
 	if gemRec.Code != http.StatusOK {
@@ -142,7 +148,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 6. api_key: none local-ollama never leaks OPENAI_API_KEY or daemonToken.
-	localReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-ollama/qwen3"}`))
+	localReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"local-ollama/qwen3"}`))
 	localReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	localRec := httptest.NewRecorder()
 	h.ServeHTTP(localRec, localReq)
@@ -154,7 +160,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 7. Disabled provider rejected with 403 without hitting upstream.
-	disReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"disabled-vendor/m1"}`))
+	disReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"disabled-vendor/m1"}`))
 	disReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	disRec := httptest.NewRecorder()
 	h.ServeHTTP(disRec, disReq)
@@ -164,7 +170,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 
 	// 8. Cross-protocol /v1/responses -> anthropic-only provider translates via star IR (200),
 	//    while native-only /v1/messages/count_tokens on a chat-only provider returns structured 400.
-	crossReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6","input":"hi"}`))
+	crossReq := newLocalRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"anthropic/claude-sonnet-4-6","input":"hi"}`))
 	crossReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	crossRec := httptest.NewRecorder()
 	h.ServeHTTP(crossRec, crossReq)
@@ -172,7 +178,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 		t.Fatalf("cross-protocol responses->anthropic status = %d, want 200 (body=%s)", crossRec.Code, crossRec.Body.String())
 	}
 
-	misReq := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"local-ollama/qwen3","messages":[]}`))
+	misReq := newLocalRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"local-ollama/qwen3","messages":[]}`))
 	misReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	misRec := httptest.NewRecorder()
 	h.ServeHTTP(misRec, misReq)
@@ -181,7 +187,7 @@ func TestGatewayAuthMultiSlashGeminiCountTokensAndIsolation(t *testing.T) {
 	}
 
 	// 9. GET /v1/models returns aggregated list.
-	modReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	modReq := newLocalRequest(http.MethodGet, "/v1/models", nil)
 	modReq.Header.Set("Authorization", "Bearer "+daemonToken)
 	modRec := httptest.NewRecorder()
 	h.ServeHTTP(modRec, modReq)

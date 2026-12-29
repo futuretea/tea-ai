@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
-	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
 func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.ProviderConfig, resolveKey KeyResolver) ([]upstreamModel, error) {
@@ -18,7 +17,7 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.clientFor(effectiveCatalogProxyURL(p))
+	client, err := s.clientPool.ClientFor(effectiveCatalogProxyURL(p))
 	if err != nil {
 		return nil, err
 	}
@@ -38,10 +37,11 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 }
 
 func buildModelsRequest(ctx context.Context, id string, p config.ProviderConfig, resolveKey KeyResolver) (*http.Request, error) {
-	if err := ValidateEffectiveProvider(id, p); err != nil {
+	if err := config.ValidateProvider(id, p); err != nil {
 		return nil, err
 	}
-	endpoint, proto := selectModelsFetchURL(p.Endpoints)
+	eff := p.Effective()
+	endpoint, proto := selectModelsFetchURL(eff.Endpoints)
 	if endpoint == "" {
 		return nil, errors.New("no list endpoint configured")
 	}
@@ -49,14 +49,14 @@ func buildModelsRequest(ctx context.Context, id string, p config.ProviderConfig,
 	if err != nil {
 		return nil, err
 	}
-	applyCatalogBaseHeaders(req, proto, p)
+	applyCatalogBaseHeaders(req, proto, eff)
 	if resolveKey != nil {
-		key, keyErr := resolveKey(id, p)
+		key, keyErr := resolveKey(id, eff)
 		if keyErr != nil {
 			return nil, keyErr
 		}
-		if key != "" {
-			applyCatalogAuthHeader(req, proto, p.AuthHeader, key)
+		if name, val := config.ResolveAuthHeader(proto, eff.AuthHeader, key); name != "" {
+			req.Header.Set(name, val)
 		}
 	}
 	return req, nil
@@ -87,35 +87,19 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func selectModelsFetchURL(ep config.EndpointsConfig) (string, string) {
-	if u := strings.TrimRight(strings.TrimSpace(ep.Chat), "/"); u != "" {
+	if u, err := ep.BaseURL("chat"); err == nil {
 		return u + "/models", "chat"
 	}
-	if u := strings.TrimRight(strings.TrimSpace(ep.Responses), "/"); u != "" {
+	if u, err := ep.BaseURL("responses"); err == nil {
 		return u + "/models", "responses"
 	}
-	if u := strings.TrimRight(strings.TrimSpace(ep.Anthropic), "/"); u != "" {
-		if strings.HasSuffix(u, "/v1") {
-			return u + "/models", "anthropic"
-		}
-		return u + "/v1/models", "anthropic"
+	if u, err := ep.BaseURL("anthropic"); err == nil {
+		return config.NormalizeAnthropicBaseURL(u) + "/models", "anthropic"
 	}
-	if u := strings.TrimRight(strings.TrimSpace(ep.Gemini), "/"); u != "" {
+	if u, err := ep.BaseURL("gemini"); err == nil {
 		return u + "/models", "gemini"
 	}
 	return "", ""
-}
-
-func applyCatalogAuthHeader(req *http.Request, proto, authMode, key string) {
-	mode := strings.ToLower(strings.TrimSpace(authMode))
-	isDefault := mode == "" || mode == "auto"
-	switch {
-	case mode == "x-api-key" || (isDefault && proto == "anthropic"):
-		req.Header.Set("x-api-key", key)
-	case mode == "x-goog-api-key" || (isDefault && proto == "gemini"):
-		req.Header.Set("x-goog-api-key", key)
-	default:
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
 }
 
 func parseUpstreamModelsBody(body []byte) ([]upstreamModel, error) {
@@ -171,49 +155,12 @@ func effectiveCatalogProxyURL(p config.ProviderConfig) string {
 	return strings.TrimSpace(p.ProxyURL)
 }
 
-func (s *Service) clientFor(proxyURL string) (*http.Client, error) {
-	key := foundation.NormalizeProxyKey(proxyURL)
-	if key == "" {
-		return s.httpClient, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if c, ok := s.proxyClients[key]; ok {
-		return c, nil
-	}
-	var baseTr http.RoundTripper
-	timeout := defaultFetchTimeout
-	if s.httpClient != nil {
-		baseTr = s.httpClient.Transport
-		if s.httpClient.Timeout > 0 {
-			timeout = s.httpClient.Timeout
-		}
-	}
-	c, err := foundation.NewOutboundHTTPClient(foundation.HTTPClientOptions{
-		Timeout:       timeout,
-		ProxyURL:      key,
-		BaseTransport: baseTr,
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.proxyClients[key] = c
-	return c, nil
-}
-
 // CloseIdleConnections releases idle upstream sockets across default and proxy clients.
 func (s *Service) CloseIdleConnections() {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, c := range s.proxyClients {
-		c.CloseIdleConnections()
-	}
-	if s.httpClient != nil {
-		s.httpClient.CloseIdleConnections()
-	}
+	s.clientPool.CloseIdleConnections()
 }
 
 func extractUpstreamReasoningLevels(raw upstreamModel) []string {

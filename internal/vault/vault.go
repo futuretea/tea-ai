@@ -68,6 +68,47 @@ type Vault struct {
 	cacheLoaded   bool
 }
 
+// OpenReadOnly initializes a read-only Vault handle that never creates a
+// keychain master key or writes encrypted files to disk.
+func OpenReadOnly(ctx context.Context, opts Options) (*Vault, error) {
+	opts.ReadOnly = true
+	return Open(ctx, opts)
+}
+
+// DeleteIfPresent removes id from the vault file for opts when that vault file
+// exists on disk. When no vault file exists yet, it still enforces mode and
+// backend-conflict checks and returns nil without creating a keychain master key.
+func DeleteIfPresent(ctx context.Context, opts Options, id string) error {
+	mode := opts.Mode
+	if mode == "" {
+		var err error
+		mode, err = ResolveMode(opts.Getenv)
+		if err != nil {
+			return err
+		}
+	}
+	if err := CheckBackendConflict(opts.HomeDir, mode); err != nil {
+		return err
+	}
+	vaultFile := keychainVaultFile
+	if mode == ModeEncryptedFile {
+		vaultFile = encryptedFileVaultFile
+	}
+	vaultPath := filepath.Join(opts.HomeDir, vaultFile)
+	if err := paths.RefuseSymlink(vaultPath); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	if _, err := os.Lstat(vaultPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	opts.Mode = mode
+	v, err := Open(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return v.Delete(ctx, id)
+}
+
 // Open initializes a Vault handle, refusing backend conflicts and missing master keys.
 func Open(ctx context.Context, opts Options) (*Vault, error) {
 	mode := opts.Mode
@@ -246,8 +287,9 @@ func (v *Vault) Set(_ context.Context, id, secret string) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.mutateLocked(func(secrets map[string]string) {
+	return v.mutateLocked(func(secrets map[string]string) bool {
 		secrets[id] = secret
+		return true
 	})
 }
 
@@ -264,12 +306,27 @@ func (v *Vault) Get(_ context.Context, id string) (string, error) {
 	return val, nil
 }
 
-// Delete removes id from the vault if present.
+// Delete removes id from the vault if present. Deleting a missing secret or
+// calling Delete before any vault file exists returns nil without creating or
+// re-encrypting files on disk.
 func (v *Vault) Delete(_ context.Context, id string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.mutateLocked(func(secrets map[string]string) {
+	if v.readOnly {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "vault opened in read-only mode")
+	}
+	if err := paths.RefuseSymlink(v.filePath); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	if _, err := os.Lstat(v.filePath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return v.mutateLocked(func(secrets map[string]string) bool {
+		if _, exists := secrets[id]; !exists {
+			return false
+		}
 		delete(secrets, id)
+		return true
 	})
 }
 
@@ -307,66 +364,7 @@ func (v *Vault) getCachedSecrets() (map[string]string, error) {
 	return cloneSecretsMap(v.cachedSecrets), nil
 }
 
-func (v *Vault) isCacheFreshLocked() bool {
-	if !v.cacheLoaded {
-		return false
-	}
-	if err := paths.RefuseSymlink(v.filePath); err != nil {
-		return false
-	}
-	info, err := os.Lstat(v.filePath)
-	if err != nil {
-		return errors.Is(err, os.ErrNotExist) && v.cachedMissing
-	}
-	if info.Mode()&os.ModeSymlink != 0 || v.cachedMissing || v.cachedInfo == nil {
-		return false
-	}
-	return os.SameFile(v.cachedInfo, info) &&
-		info.Size() == v.cachedInfo.Size() &&
-		info.ModTime().Equal(v.cachedInfo.ModTime())
-}
-
-func (v *Vault) warmCacheUnlocked() error {
-	if err := paths.RefuseSymlink(v.filePath); err != nil {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
-	}
-	info, statErr := os.Lstat(v.filePath)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("stat vault file: %v", statErr)).WithCause(statErr)
-	}
-	secrets, err := v.readSecretsUnlocked()
-	if err != nil {
-		return err
-	}
-	var cachedInfo os.FileInfo
-	if statErr == nil {
-		cachedInfo = info
-	}
-	v.setCacheUnlocked(secrets, cachedInfo)
-	return nil
-}
-
-func (v *Vault) setCacheUnlocked(secrets map[string]string, info os.FileInfo) {
-	v.cachedSecrets = cloneSecretsMap(secrets)
-	v.cacheLoaded = true
-	if info != nil && info.Mode()&os.ModeSymlink == 0 {
-		v.cachedInfo = info
-		v.cachedMissing = false
-		return
-	}
-	v.cachedInfo = nil
-	v.cachedMissing = true
-}
-
-func cloneSecretsMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, val := range in {
-		out[k] = val
-	}
-	return out
-}
-
-func (v *Vault) mutateLocked(fn func(map[string]string)) error {
+func (v *Vault) mutateLocked(fn func(map[string]string) bool) error {
 	if v.readOnly {
 		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "vault opened in read-only mode")
 	}
@@ -383,7 +381,9 @@ func (v *Vault) mutateLocked(fn func(map[string]string)) error {
 	if err != nil {
 		return err
 	}
-	fn(secrets)
+	if !fn(secrets) {
+		return nil
+	}
 	if err := v.writeSecretsUnlocked(secrets); err != nil {
 		return err
 	}

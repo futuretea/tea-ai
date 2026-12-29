@@ -242,3 +242,136 @@ func TestCrossProtocolPostCommitInlineErrorSuppressesSuccessTrailer(t *testing.T
 		t.Fatalf("spurious success trailer emitted after EventError:\n%s", body)
 	}
 }
+
+func TestForwardAttemptTranslatesCrossProtocolBuffered2xxInlineError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"upstream overloaded"}}`)
+	}))
+	defer upstream.Close()
+
+	reqBody := `{"model":"anthropic/claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	rec := httptest.NewRecorder()
+	out, err := ForwardAttempt(context.Background(), rec, req, []byte(reqBody), TargetSpec{
+		Protocol:         ProtoOpenAIChat,
+		UpstreamProtocol: ProtoAnthropicMessages,
+		UpstreamURL:      upstream.URL,
+		UpstreamModel:    "claude-sonnet-4-6",
+	}, upstream.Client(), HoldOptions{Enabled: false})
+	if err != nil {
+		t.Fatalf("ForwardAttempt err = %v", err)
+	}
+	if !out.Committed || !out.InlineError || !out.Result.InlineErrorSeen {
+		t.Fatalf("expected committed inline error outcome, got %+v", out)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("client response is not valid JSON: %v (body=%s)", err, rec.Body.String())
+	}
+	if topType, ok := doc["type"].(string); ok && topType == "error" {
+		t.Errorf("raw Anthropic error envelope leaked untouched to OpenAI Chat client: %s", rec.Body.String())
+	}
+	errObj, ok := doc["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("translated OpenAI error missing error object: %s", rec.Body.String())
+	}
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "upstream overloaded") {
+		t.Errorf("translated OpenAI error message = %q, want substring %q", msg, "upstream overloaded")
+	}
+}
+
+func TestForwardAttemptCrossProtocolBuffered2xxInlineErrorAllProtocolsAndHeld(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"error":{"type":"overloaded_error","message":"backend busy"}}`)
+	}))
+	defer upstream.Close()
+
+	cases := []struct {
+		name      string
+		client    Protocol
+		upstreamP Protocol
+		reqBody   string
+		check     func(t *testing.T, doc map[string]any)
+	}{
+		{
+			name:      "to_anthropic",
+			client:    ProtoAnthropicMessages,
+			upstreamP: ProtoOpenAIChat,
+			reqBody:   `{"model":"oa/gpt-5","messages":[{"role":"user","content":"hi"}]}`,
+			check: func(t *testing.T, doc map[string]any) {
+				if doc["type"] != "error" {
+					t.Fatalf("anthropic error missing type=error: %+v", doc)
+				}
+				errObj, _ := doc["error"].(map[string]any)
+				if errObj["type"] != "api_error" || errObj["message"] != "backend busy" {
+					t.Fatalf("unexpected anthropic error object: %+v", errObj)
+				}
+			},
+		},
+		{
+			name:      "to_gemini",
+			client:    ProtoGemini,
+			upstreamP: ProtoOpenAIChat,
+			reqBody:   `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			check: func(t *testing.T, doc map[string]any) {
+				errObj, _ := doc["error"].(map[string]any)
+				if errObj["status"] != "INTERNAL" || errObj["message"] != "backend busy" {
+					t.Fatalf("unexpected gemini error object: %+v", errObj)
+				}
+			},
+		},
+		{
+			name:      "to_openai_responses",
+			client:    ProtoOpenAIResponses,
+			upstreamP: ProtoAnthropicMessages,
+			reqBody:   `{"model":"anth/claude-sonnet-4-6","input":"hi"}`,
+			check: func(t *testing.T, doc map[string]any) {
+				errObj, _ := doc["error"].(map[string]any)
+				if errObj["type"] != "upstream_error" || errObj["message"] != "backend busy" {
+					t.Fatalf("unexpected responses error object: %+v", errObj)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"_held", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/test", nil)
+			out, err := ForwardAttempt(context.Background(), rec, req, []byte(tc.reqBody), TargetSpec{
+				Protocol:         tc.client,
+				UpstreamProtocol: tc.upstreamP,
+				UpstreamURL:      upstream.URL,
+				UpstreamModel:    "m",
+			}, upstream.Client(), HoldOptions{Enabled: true, BootstrapTimeout: 2 * time.Second})
+			if err != nil {
+				t.Fatalf("ForwardAttempt err = %v", err)
+			}
+			if out.Committed || !out.InlineError || !out.Result.InlineErrorSeen || out.HeldResponse == nil {
+				t.Fatalf("expected held inline error, got %+v", out)
+			}
+			if rec.Body.Len() != 0 {
+				t.Fatalf("held mode leaked %d bytes", rec.Body.Len())
+			}
+			// Raw upstream error preserved in ErrorBody for gateway classification.
+			if !strings.Contains(string(out.HeldResponse.ErrorBody), "overloaded_error") {
+				t.Fatalf("HeldResponse.ErrorBody lost raw upstream payload: %s", string(out.HeldResponse.ErrorBody))
+			}
+			// HeldResponse.Body is translated to client protocol JSON.
+			var doc map[string]any
+			if err := json.Unmarshal(out.HeldResponse.Body, &doc); err != nil {
+				t.Fatalf("invalid translated held body: %v (%s)", err, string(out.HeldResponse.Body))
+			}
+			tc.check(t, doc)
+		})
+	}
+}
