@@ -119,10 +119,12 @@ func startManagedDaemon(ctx context.Context, home, cfgPath, listenAddr string, c
 	var gw atomic.Pointer[gateway.Handler]
 	var srvRef atomic.Pointer[daemon.Server]
 	srvReady := make(chan struct{})
-	watcher := startDaemonConfigWatcher(cfgPath, snap, vState, ioCfg, &gw, &srvRef, srvReady)
-	effectiveSafe := cfg.Server.SafeMode || (!daemon.IsLoopbackListenAddr(listenAddr) && mgmtSecret == "")
+	bootListen := cfg.EffectiveListen()
+	bootAllowRemote := cfg.Server.AllowRemote
+	watcher := startDaemonConfigWatcher(cfgPath, bootListen, bootAllowRemote, snap, vState, ioCfg, &gw, &srvRef, srvReady)
+	effectiveSafe := cfg.Server.SafeMode || ((cfg.Server.AllowRemote || !daemon.IsLoopbackListenAddr(listenAddr)) && mgmtSecret == "")
 
-	srv, err := daemon.Start(ctx, buildDaemonStartOptions(home, cfgPath, listenAddr, cfg, mgmtSecret, effectiveSafe, snap, catSvc, st, vState, watcher, ioCfg, &gw, &srvRef, srvReady))
+	srv, err := daemon.Start(ctx, buildDaemonStartOptions(home, cfgPath, listenAddr, bootListen, bootAllowRemote, cfg, mgmtSecret, effectiveSafe, snap, catSvc, st, vState, watcher, ioCfg, &gw, &srvRef, srvReady))
 	if err != nil {
 		close(srvReady)
 		_ = watcher.Close()
@@ -135,7 +137,8 @@ func startManagedDaemon(ctx context.Context, home, cfgPath, listenAddr string, c
 }
 
 func buildDaemonStartOptions(
-	home, cfgPath, listenAddr string,
+	home, cfgPath, listenAddr, bootListen string,
+	bootAllowRemote bool,
 	cfg *config.Config,
 	mgmtSecret string,
 	effectiveSafe bool,
@@ -152,7 +155,8 @@ func buildDaemonStartOptions(
 	return daemon.StartOptions{
 		HomeDir: home, ListenAddr: listenAddr, Version: ioCfg.Version,
 		AllowRemote: cfg.Server.AllowRemote, ManagementSecret: mgmtSecret, SafeMode: cfg.Server.SafeMode,
-		WebUIHandler: webui.NewHandler(),
+		TrustedProxies: cfg.Server.TrustedProxies,
+		WebUIHandler:   webui.NewHandler(),
 		BuildHandler: func(token string) http.Handler {
 			ioCfg.Redactor.Add(token)
 			h := gateway.NewHandler(gateway.Options{
@@ -173,7 +177,7 @@ func buildDaemonStartOptions(
 		},
 		OnConfigRead: func(context.Context) ([]byte, string, error) { return config.ReadRawWithETag(cfgPath) },
 		OnConfigWrite: func(reqCtx context.Context, ifMatch string, rawYAML []byte) (string, error) {
-			return handleManagedConfigWrite(reqCtx, watcher, ifMatch, rawYAML, snap, vState, ioCfg, gw, srvRef, srvReady)
+			return handleManagedConfigWrite(reqCtx, watcher, bootListen, bootAllowRemote, ifMatch, rawYAML, snap, vState, ioCfg, gw, srvRef, srvReady)
 		},
 		OnBeforeShutdown: func() {
 			if h := gw.Load(); h != nil {
@@ -190,9 +194,21 @@ func buildDaemonStartOptions(
 	}
 }
 
+func validateReloadTopology(next *config.Config, bootListen string, bootAllowRemote bool) error {
+	if next.Server.AllowRemote != bootAllowRemote {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "changing server.allow_remote requires `tea-ai daemon restart`")
+	}
+	if next.EffectiveListen() != bootListen {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "changing server.listen requires `tea-ai daemon restart`")
+	}
+	return nil
+}
+
 func handleManagedConfigWrite(
 	ctx context.Context,
 	watcher *daemon.ConfigWatcher,
+	bootListen string,
+	bootAllowRemote bool,
 	ifMatch string,
 	rawYAML []byte,
 	snap *config.Snapshot,
@@ -204,6 +220,9 @@ func handleManagedConfigWrite(
 ) (string, error) {
 	var nextMgmt string
 	return watcher.SaveRawCAS(ifMatch, rawYAML, func(candidate *config.Config) error {
+		if err := validateReloadTopology(candidate, bootListen, bootAllowRemote); err != nil {
+			return err
+		}
 		if err := vState.ensureReady(ctx, candidate); err != nil {
 			return err
 		}
@@ -226,7 +245,7 @@ func applyRuntimeConfig(
 	<-srvReady
 	snap.Store(next)
 	if s := srvRef.Load(); s != nil {
-		safe := s.UpdateManagementConfig(nextMgmt, next.Server.SafeMode)
+		safe := s.UpdateManagementConfig(nextMgmt, next.Server.SafeMode, next.Server.TrustedProxies)
 		if h := gw.Load(); h != nil {
 			h.SetSafeMode(safe)
 		}
@@ -237,7 +256,8 @@ func applyRuntimeConfig(
 }
 
 func startDaemonConfigWatcher(
-	cfgPath string,
+	cfgPath, bootListen string,
+	bootAllowRemote bool,
 	snap *config.Snapshot,
 	vState *reloadableVault,
 	ioCfg IO,
@@ -248,6 +268,9 @@ func startDaemonConfigWatcher(
 	return daemon.StartConfigWatcher(daemon.WatcherOptions{
 		Path: cfgPath,
 		Apply: func(next *config.Config) error {
+			if err := validateReloadTopology(next, bootListen, bootAllowRemote); err != nil {
+				return err
+			}
 			if err := vState.ensureReady(context.Background(), next); err != nil {
 				return err
 			}

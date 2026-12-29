@@ -432,6 +432,81 @@ func TestConfigSaveRawCASConflictAndPreWriteRollback(t *testing.T) {
 	}
 }
 
+func TestValidateTrustedProxiesPassthroughOnlyAndBootstrapDisable(t *testing.T) {
+	validYAML := `
+version: 1
+server:
+  listen: 127.0.0.1:3435
+  allow_remote: true
+  trusted_proxies:
+    - 127.0.0.1/32
+    - "::1"
+    - 10.0.0.0/8
+providers:
+  cpa:
+    passthrough_only: true
+    api_key: ${CPA_KEY}
+    endpoints:
+      responses: http://127.0.0.1:8317/v1
+  cpa-pool:
+    passthrough_only: true
+    keys:
+      - id: k1
+        api_key: ${CPA_KEY}
+      - id: k2
+        api_key: ${CPA_KEY}
+        disable_cooling: false
+groups:
+  codex:
+    strategy: order
+    bootstrap_timeout_seconds: -1
+    members:
+      - cpa/gpt-5.4
+`
+	cfg, err := config.DecodeBytes([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("valid Scenario A config rejected: %v", err)
+	}
+	if keys := cfg.Providers["cpa"].EffectiveKeys(); len(keys) != 1 || !keys[0].DisableCooling {
+		t.Fatalf("passthrough_only single key should default DisableCooling=true, got %+v", keys)
+	}
+	poolKeys := cfg.Providers["cpa-pool"].EffectiveKeys()
+	if len(poolKeys) != 2 || !poolKeys[0].DisableCooling || poolKeys[1].DisableCooling {
+		t.Fatalf("passthrough_only tri-state DisableCooling mismatch: %+v", poolKeys)
+	}
+
+	// Wildcard /0 CIDR and broad IPv4-mapped IPv6 CIDRs (<= /96) must fail closed with ExitSecurity.
+	for _, bad := range []string{"0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96", "::ffff:0.0.0.0/1", "::ffff:127.0.0.1/32"} {
+		badCfg := config.DefaultConfig()
+		badCfg.Server.TrustedProxies = []string{bad}
+		if err := badCfg.Validate(); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+			t.Fatalf("trusted_proxies %q got err=%v code=%d, want ExitSecurity", bad, err, foundation.ExitCode(err))
+		}
+	}
+
+	// Valid IPv4-mapped /128 CIDR canonicalizes cleanly to IPv4 /32.
+	p4in6, err := config.ParseTrustedProxyPrefix("::ffff:127.0.0.1/128")
+	if err != nil || !p4in6.IsValid() || p4in6.String() != "127.0.0.1/32" {
+		t.Fatalf("ParseTrustedProxyPrefix(::ffff:127.0.0.1/128) = (%v, %v), want 127.0.0.1/32", p4in6, err)
+	}
+
+	// Zone-qualified IPv6 and invalid IPs must fail validation.
+	for _, bad := range []string{"not-an-ip", "fe80::1%eth0", "fe80::1%eth0/64"} {
+		badIP := config.DefaultConfig()
+		badIP.Server.TrustedProxies = []string{bad}
+		if err := badIP.Validate(); err == nil {
+			t.Fatalf("invalid trusted_proxies entry %q accepted", bad)
+		}
+	}
+
+	badBoot := config.DefaultConfig()
+	badBoot.Providers["p"] = config.ProviderConfig{APIKey: "none", Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:8000/v1"}}
+	badBoot.Groups["g"] = config.RouteGroupConfig{Members: []string{"p/m"}, BootstrapTimeoutSeconds: -2}
+	if err := badBoot.Validate(); err == nil {
+		t.Fatalf("bootstrap_timeout_seconds=-2 accepted")
+	}
+}
+
 func FuzzParseKeyRef(f *testing.F) {
 	f.Add("${OPENAI_API_KEY}")
 	f.Add("vault:deepseek/default")

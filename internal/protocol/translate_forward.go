@@ -16,6 +16,9 @@ import (
 
 func prepareOutboundBody(body []byte, spec TargetSpec) ([]byte, error) {
 	if spec.IsCrossProtocol() {
+		if spec.PassthroughOnly {
+			return nil, fmt.Errorf("%w: cross-protocol translation is forbidden for passthrough_only providers", ErrInvalidRequest)
+		}
 		translated, _, err := ir.TranslateRequest(
 			ir.Protocol(spec.Protocol),
 			ir.Protocol(spec.EffectiveUpstreamProtocol()),
@@ -48,7 +51,7 @@ func prepareOutboundBody(body []byte, spec TargetSpec) ([]byte, error) {
 }
 
 func shouldRetryAnthropicTTL400(spec TargetSpec, status int, errBody []byte) bool {
-	if spec.EffectiveUpstreamProtocol() != ProtoAnthropicMessages || status != http.StatusBadRequest {
+	if spec.PassthroughOnly || spec.EffectiveUpstreamProtocol() != ProtoAnthropicMessages || status != http.StatusBadRequest {
 		return false
 	}
 	lower := strings.ToLower(string(errBody))
@@ -172,6 +175,7 @@ func (s *sseTranslateState) commit() error {
 	}
 	copySanitizedResponseHeaders(s.w.Header(), s.resp.Header, true)
 	s.w.Header().Set("Content-Type", "text/event-stream")
+	s.w.Header().Set("X-Accel-Buffering", "no")
 	s.w.WriteHeader(s.resp.StatusCode)
 	s.flushedOut = true
 	if s.buf.Len() > 0 {

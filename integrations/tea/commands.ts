@@ -23,6 +23,7 @@ import { removeTeaAIModelsJson, syncTeaAIModelsJson } from "./models-json.ts";
 export interface AICommandRuntime {
   readonly agentDir: string;
   readonly fetchImpl?: FetchImpl;
+  readonly getManagementSecret?: () => string | undefined;
   getFooterMode(): FooterMode;
   setFooterMode(mode: FooterMode): void;
   resolveContextAuth(ctx: ExtensionContextLike, allowSpawn?: boolean): Promise<GatewayAuthContext | null>;
@@ -169,11 +170,26 @@ async function handleSyncCmd(ctx: ExtensionContextLike, rt: AICommandRuntime, re
   }
 }
 
+function resolveManagementToken(auth: GatewayAuthContext, rt: AICommandRuntime): string | null {
+  if (auth.authMode.kind === "local-daemon") return auth.token;
+  const secret = rt.getManagementSecret?.()?.trim();
+  return secret || null;
+}
+
 async function handleReloadCmd(ctx: ExtensionContextLike, rt: AICommandRuntime): Promise<void> {
   const auth = await requireAuth(ctx, rt);
   if (!auth) return;
+  const mgmtToken = resolveManagementToken(auth, rt);
+  if (!mgmtToken) {
+    notify(
+      ctx,
+      ["/ai reload requires local daemon access or TEA_AI_MANAGEMENT_SECRET (remote client keys cannot access /_internal/*)."],
+      "warning",
+    );
+    return;
+  }
   try {
-    const res = await triggerReload(auth.root, auth.token, { fetchImpl: rt.fetchImpl });
+    const res = await triggerReload(auth.root, mgmtToken, { fetchImpl: rt.fetchImpl });
     notify(ctx, [`tea-ai config reload ok (changed=${Boolean(res.reloaded)}).`]);
   } catch (err) {
     notify(ctx, [`Failed to reload tea-ai: ${formatErr(err)}`], "warning");
@@ -187,9 +203,18 @@ async function handleCooldownCmd(ctx: ExtensionContextLike, rt: AICommandRuntime
   }
   const auth = await requireAuth(ctx, rt);
   if (!auth) return;
+  const mgmtToken = resolveManagementToken(auth, rt);
+  if (!mgmtToken) {
+    notify(
+      ctx,
+      ["/ai cooldown reset requires local daemon access or TEA_AI_MANAGEMENT_SECRET (remote client keys cannot access /_internal/*)."],
+      "warning",
+    );
+    return;
+  }
   try {
     const provider = rest[1] ? sanitizeInline(rest[1]) : undefined;
-    const res = await resetCooldown(auth.root, auth.token, provider ? { provider } : {}, { fetchImpl: rt.fetchImpl });
+    const res = await resetCooldown(auth.root, mgmtToken, provider ? { provider } : {}, { fetchImpl: rt.fetchImpl });
     notify(ctx, [`Cleared ${res.cleared ?? 0} cooldown entries.`]);
   } catch (err) {
     notify(ctx, [`Failed to reset cooldowns: ${formatErr(err)}`], "warning");

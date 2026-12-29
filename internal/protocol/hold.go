@@ -30,10 +30,11 @@ var (
 
 // HoldOptions configures pre-commit response buffering for transparent failover.
 type HoldOptions struct {
-	Enabled          bool
-	MaxFrames        int
-	MaxBytes         int
-	BootstrapTimeout time.Duration
+	Enabled                 bool
+	MaxFrames               int
+	MaxBytes                int
+	BootstrapTimeout        time.Duration
+	DisableBootstrapTimeout bool
 }
 
 // AttemptOutcome holds the full outcome of a single upstream attempt. When
@@ -64,7 +65,9 @@ func (hr *HeldResponse) WriteTo(w http.ResponseWriter) error {
 		return nil
 	}
 	copySanitizedResponseHeaders(w.Header(), hr.Headers, hr.IsSSE)
-	if !hr.IsSSE {
+	if hr.IsSSE {
+		w.Header().Set("X-Accel-Buffering", "no")
+	} else {
 		w.Header().Set("Content-Length", strconv.Itoa(len(hr.Body)))
 	}
 	w.WriteHeader(hr.StatusCode)
@@ -92,7 +95,7 @@ func ForwardAttempt(
 func startBootstrapGuard(ctx context.Context, hold HoldOptions) (context.Context, context.CancelFunc, *atomic.Int32, *time.Timer) {
 	attemptCtx, cancel := context.WithCancel(ctx)
 	state := &atomic.Int32{}
-	if !hold.Enabled {
+	if !hold.Enabled || hold.DisableBootstrapTimeout {
 		return attemptCtx, cancel, state, nil
 	}
 	wait := hold.BootstrapTimeout

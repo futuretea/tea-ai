@@ -16,6 +16,7 @@
 6. **共享配置快照的 Payload 并发深拷贝**：`ApplyPayloadRules` 注入来自共享 `*config.Config` 快照的 `default`/`override` 值前必须递归深拷贝 `map[string]any`/`[]any` 并排序键序，严禁把快照内嵌套 map 直接写入请求对象后被后续 `override`/`filter` 原地篡改引发并发 map crash。
 7. **跨协议流式错误与发行方签名隔离**：全部 4 个流式解码器（含 OpenAI Chat 与 Gemini）必须在 `EventStart` 前检查 `error` 字段并产出 `EventError`，全部 4 个编码器收到 `EventError` 后置 `done=true` 禁止 `handleEOF` 追加虚假成功尾帧；Anthropic 出站请求必须省略无合法 Anthropic 签名的跨协议 `thinking` 块，Gemini 仅在 `thought: true`（或纯签名无文本）时判为思考块以免吞掉带 `thoughtSignature` 的正文。
 8. **预算 Reserve-Settle、远端控制面与停机排空**：USD 预算 `Reserve` 必须按候选最高价估算非零预占并在 `estUSD==0` 时严守 `>= cap` 防满额绕过；冷加载/跨日重载必须先 `store.Flush()`；客户端流中取消/断连仍须按已观测或预估消耗结算预算；`netip.ParseAddr` 判定 loopback 或 IP Ban 必须 `.Unmap()`；非 loopback 监听须将通配地址映射为 loopback（或开伴随 loopback 控制端口）以守住 `daemon.json` 本机不变量；停机前必须先关闭长驻 `/v1/tea-ai/events` SSE 再 `httpSrv.Shutdown`。
+9. **反代 loopback 隔离与聚合上游透明直通**：`allow_remote: true` 即使监听 `127.0.0.1`（置于本机 Nginx/Caddy 后）也必须开设独立控制端口，主监听严禁接受 `daemon.json` token 或与控制端口共享 IP Ban 桶；`X-Forwarded-For` 仅允许在 TCP 对端命中 `server.trusted_proxies` 时取最右非可信跳；转发上游前剥离 `X-Forwarded-*`/`Cookie`/`CF-*` 并在入站缺省 `User-Agent` 时抑制 Go 自动注入 `Go-http-client/1.1`；`passthrough_only` 上游严禁静默跨协议翻译、静默 `1h→5m` 重放或默认 20s 提前掐断，且聚合上游模型列表须保留每模型 `native_endpoints` 防止 Claude/Gemini 被误派至 `/v1/responses`。
 
 ## 本仓库强制审查 Pass
 

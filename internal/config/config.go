@@ -42,10 +42,11 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen           string `yaml:"listen,omitempty"`
-	AllowRemote      bool   `yaml:"allow_remote,omitempty"`
-	ManagementSecret string `yaml:"management_secret,omitempty"`
-	SafeMode         bool   `yaml:"safe_mode,omitempty"`
+	Listen           string   `yaml:"listen,omitempty"`
+	AllowRemote      bool     `yaml:"allow_remote,omitempty"`
+	ManagementSecret string   `yaml:"management_secret,omitempty"`
+	SafeMode         bool     `yaml:"safe_mode,omitempty"`
+	TrustedProxies   []string `yaml:"trusted_proxies,omitempty"`
 }
 
 type RoutingConfig struct {
@@ -142,6 +143,7 @@ type ProviderConfig struct {
 	Priority                   int                      `yaml:"priority,omitempty"`
 	ProxyURL                   string                   `yaml:"proxy_url,omitempty"`
 	DisableCooling             bool                     `yaml:"disable_cooling,omitempty"`
+	PassthroughOnly            bool                     `yaml:"passthrough_only,omitempty"`
 	AllowUnauthenticatedRemote bool                     `yaml:"allow_unauthenticated_remote,omitempty"`
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
@@ -159,6 +161,7 @@ func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
 		return nil
 	}
 	var out []EffectiveKey
+	defaultDisableCooling := p.DisableCooling || p.PassthroughOnly
 	if strings.TrimSpace(p.APIKey) != "" {
 		out = append(out, EffectiveKey{
 			ID:             "default",
@@ -166,7 +169,7 @@ func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
 			Weight:         1,
 			Priority:       p.Priority,
 			ProxyURL:       p.ProxyURL,
-			DisableCooling: p.DisableCooling,
+			DisableCooling: defaultDisableCooling,
 		})
 	}
 	for _, k := range p.Keys {
@@ -185,7 +188,7 @@ func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
 		if k.ProxyURL != nil {
 			proxyURL = *k.ProxyURL
 		}
-		disableCooling := p.DisableCooling
+		disableCooling := defaultDisableCooling
 		if k.DisableCooling != nil {
 			disableCooling = *k.DisableCooling
 		}

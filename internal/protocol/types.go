@@ -33,6 +33,7 @@ type TargetSpec struct {
 	AuthHeaderValue  string
 	ExtraHeaders     map[string]string
 	RewriteBody      bool
+	PassthroughOnly  bool
 	ThinkingOverride *ir.ThinkingSpec
 	PayloadRules     PayloadRules
 	GeminiStream     bool

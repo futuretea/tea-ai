@@ -124,10 +124,11 @@ tea-ai doctor
 
 ## 远端共享安全清单
 
-1. 显式配置 `server.listen: 0.0.0.0:3435` 与 `server.allow_remote: true`（未开启时启动直接以安全退出码 `4` 拒绝）。
-2. 通过 `vault:<id>` 或 `${ENV_VAR}` 配置 `server.management_secret`；非 loopback 监听未配置管理密钥时自动强制进入 `safe_mode`（禁止远端管理写操作）。
-3. 通过 `tea-ai key create` 为成员或客户端签发最小权限的 `tea_sk_*` 密钥（本机 `daemon.json` bearer token 仅接受 loopback 连接，绝不接受远端来源）。
-4. 建议置于 TLS 反向代理之后使用。
+1. 显式配置 `server.allow_remote: true`：若直连监听非 loopback 地址（如 `0.0.0.0:3435`），未开启时启动直接以安全退出码 `4` 拒绝；若置于同机 Nginx/Caddy TLS 反代后监听 `127.0.0.1:3435`，同样应配置 `server.allow_remote: true` 与 `server.trusted_proxies: ["127.0.0.1/32", "::1/128"]`，此时 `tea-ai` 会自动分离独立本机控制端口、在主监听端口禁用 `daemon.json` token，并按反代真实客户端 IP 执行 IP Ban（不误锁本机 CLI）。
+2. 通过 `vault:<id>` 或 `${ENV_VAR}` 配置 `server.management_secret`；远端模式下未配置管理密钥时自动强制进入 `safe_mode`（禁止远端管理写操作）。
+3. 通过 `tea-ai key create` 为成员或客户端签发最小权限的 `tea_sk_*` 密钥（本机 `daemon.json` bearer token 仅接受专用本机控制通道，绝不接受主远端监听来源）。
+4. 对接同机聚合代理上游（自带账号池与限流退避）时，建议在对应 Provider 上启用 `passthrough_only: true`：严禁静默跨协议翻译与 Anthropic `1h→5m` 静默重放、默认关闭 `tea-ai` 侧冷却与 20s 提前断流，并透传原始 `Retry-After` 与 `X-Should-Retry: false` 防止客户端重试放大。
+5. 建议置于 TLS 反向代理之后使用（`tea-ai` 对所有 SSE 流自动输出 `X-Accel-Buffering: no`，并在转发上游前剥离 `X-Forwarded-*`、`Cookie`、`Origin` 等边界头）。
 
 ## 与 `@futuretea/tea` 集成
 

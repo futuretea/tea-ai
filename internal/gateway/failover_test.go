@@ -418,3 +418,87 @@ func TestGatewayInvalidCrossProtocolBodyReturns400WithoutCoolingUpstream(t *test
 		t.Fatalf("Gemini :countTokens on Anthropic-only provider status = %d, want 400", ctRec.Code)
 	}
 }
+
+func TestPassthroughOnlyGuardrailsRetryAfterPreservationAndChannelTrust(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1800")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"rate limit exceeded"}}`)
+	}))
+	defer up.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Server.AllowRemote = true
+	cfg.Providers["cpa"] = config.ProviderConfig{
+		APIKey:          "none",
+		PassthroughOnly: true,
+		Endpoints:       config.EndpointsConfig{Responses: up.URL + "/v1"},
+	}
+	h := gateway.NewHandler(gateway.Options{Snapshot: config.NewSnapshot(cfg), AuthToken: "local-daemon-tok"})
+	defer func() { _ = h.Close() }()
+
+	// 1. Cross-protocol request to passthrough_only provider is rejected (400) without touching upstream.
+	crossReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"cpa/gpt-5.4","messages":[{"role":"user","content":"hi"}]}`))
+	crossReq.RemoteAddr = "127.0.0.1:54321"
+	crossReq = crossReq.WithContext(gateway.WithLocalDaemonChannel(crossReq.Context()))
+	crossReq.Header.Set("Authorization", "Bearer local-daemon-tok")
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusBadRequest || !strings.Contains(crossRec.Body.String(), "passthrough_only") {
+		t.Fatalf("cross-protocol on passthrough_only = %d body=%s, want 400 passthrough_only", crossRec.Code, crossRec.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("passthrough_only hit upstream on cross-protocol mismatch: hits=%d", hits.Load())
+	}
+
+	// 2. Native request hitting 429 preserves exact Retry-After: 1800, sets X-Should-Retry: false, and does NOT cool down.
+	nativeReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"cpa/gpt-5.4","input":"hi"}`))
+	nativeReq.RemoteAddr = "127.0.0.1:54321"
+	nativeReq = nativeReq.WithContext(gateway.WithLocalDaemonChannel(nativeReq.Context()))
+	nativeReq.Header.Set("Authorization", "Bearer local-daemon-tok")
+	nativeRec := httptest.NewRecorder()
+	h.ServeHTTP(nativeRec, nativeReq)
+	if nativeRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("native 429 status = %d, want 429", nativeRec.Code)
+	}
+	if got := nativeRec.Header().Get("Retry-After"); got != "1800" {
+		t.Fatalf("passthrough_only truncated Retry-After = %q, want 1800", got)
+	}
+	if got := nativeRec.Header().Get("X-Should-Retry"); got != "false" {
+		t.Fatalf("passthrough_only X-Should-Retry = %q, want false", got)
+	}
+	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+		t.Fatalf("passthrough_only cooled down by default: %+v", snaps)
+	}
+
+	// 3. WithRemoteChannel rejects local daemon token even when RemoteAddr is 127.0.0.1 (reverse proxy).
+	remReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	remReq.RemoteAddr = "127.0.0.1:54321"
+	remReq.Header.Set("Authorization", "Bearer local-daemon-tok")
+	remReq = remReq.WithContext(gateway.WithRemoteChannel(remReq.Context()))
+	remRec := httptest.NewRecorder()
+	h.ServeHTTP(remRec, remReq)
+	if remRec.Code != http.StatusUnauthorized {
+		t.Fatalf("WithRemoteChannel accepted daemon token on loopback peer: status=%d, want 401", remRec.Code)
+	}
+
+	// 4. WithLocalDaemonChannel accepts local daemon token and /v1/tea-ai/events emits X-Accel-Buffering: no.
+	evCtx, evCancel := context.WithCancel(gateway.WithLocalDaemonChannel(context.Background()))
+	evReq := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/events", nil).WithContext(evCtx)
+	evReq.RemoteAddr = "127.0.0.1:54321"
+	evReq.Header.Set("Authorization", "Bearer local-daemon-tok")
+	evRec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(evRec, evReq)
+	}()
+	evCancel()
+	<-done
+	if evRec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("/v1/tea-ai/events X-Accel-Buffering = %q, want no", evRec.Header().Get("X-Accel-Buffering"))
+	}
+}

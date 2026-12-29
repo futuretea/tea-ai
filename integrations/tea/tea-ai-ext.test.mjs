@@ -527,3 +527,57 @@ test("footer ignores stale telemetry response after switching to a non-tea-ai mo
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });
+
+test("remote /ai reload and /ai cooldown reset refuse tea_sk_* without hitting /_internal/* and honor TEA_AI_MANAGEMENT_SECRET", async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), auth: init?.headers?.Authorization ?? "" });
+    return new Response(JSON.stringify({ reloaded: true, cleared: 2 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const registerWithEnv = (env) => {
+    const commands = new Map();
+    const pi = {
+      on() {},
+      registerCommand(name, opts) { commands.set(name, opts); },
+      registerProvider() {},
+    };
+    registerTeaAIExtension(pi, { env, fetchImpl });
+    return commands.get("ai");
+  };
+
+  // 1. Remote client key (whether tea_sk_* or custom string) without TEA_AI_MANAGEMENT_SECRET makes ZERO requests to /_internal/*.
+  const notes1 = [];
+  const ctx1 = {
+    ui: { notify: (msg, level) => notes1.push({ msg, level }) },
+  };
+  const cmdNoMgmt = registerWithEnv({
+    TEA_AI_URL: "https://gw.example.com",
+    TEA_AI_API_KEY: "custom_remote_client_token",
+  });
+  await cmdNoMgmt.handler("reload", ctx1);
+  await cmdNoMgmt.handler("cooldown reset cpa", ctx1);
+  assert.equal(seen.length, 0, "remote client key must not hit /_internal/* and risk IP ban");
+  assert.match(notes1[0].msg, /TEA_AI_MANAGEMENT_SECRET/);
+  assert.match(notes1[1].msg, /TEA_AI_MANAGEMENT_SECRET/);
+
+  // 2. When TEA_AI_MANAGEMENT_SECRET is provided in env, /ai reload and /ai cooldown reset use it.
+  const notes2 = [];
+  const ctx2 = {
+    ui: { notify: (msg, level) => notes2.push({ msg, level }) },
+  };
+  const cmdWithMgmt = registerWithEnv({
+    TEA_AI_URL: "https://gw.example.com",
+    TEA_AI_API_KEY: "tea_sk_remote_user_key",
+    TEA_AI_MANAGEMENT_SECRET: "mgmt-remote-secret-xyz",
+  });
+  await cmdWithMgmt.handler("reload", ctx2);
+  await cmdWithMgmt.handler("cooldown reset cpa", ctx2);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].auth, "Bearer mgmt-remote-secret-xyz");
+  assert.equal(seen[1].auth, "Bearer mgmt-remote-secret-xyz");
+  assert.match(notes2[0].msg, /reload ok/);
+  assert.match(notes2[1].msg, /Cleared 2/);
+});

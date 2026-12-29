@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -541,5 +542,97 @@ func TestCLITopOnceJSONAndLiveCancel(t *testing.T) {
 	_ = srv.Shutdown(context.Background())
 	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHotReloadRejectsAllowRemoteAndListenTopologyChange(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	initYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: false\n"
+	if err := os.WriteFile(cfgPath, []byte(initYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveDone := make(chan int, 1)
+	go func() {
+		serveDone <- cli.Run(serveCtx, []string{"serve"}, cli.IO{
+			Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard, Getenv: getenv, Version: "0.6.1-test",
+		})
+	}()
+	defer func() {
+		cancelServe()
+		<-serveDone
+	}()
+
+	var meta *daemon.Meta
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, m, err := daemon.Probe(context.Background(), home); err == nil && m != nil {
+			meta = m
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if meta == nil {
+		t.Fatalf("serve daemon did not become ready within 5s")
+	}
+
+	base := "http://" + meta.Addr
+	getReq, _ := http.NewRequest(http.MethodGet, base+"/_internal/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+meta.Token)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getResp.Body.Close()
+	etag := getResp.Header.Get("ETag")
+
+	// 1. Hot-reloading server.allow_remote false -> true must be rejected (requires daemon restart).
+	flipRemote := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n"
+	putReq, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(flipRemote))
+	putReq.Header.Set("Authorization", "Bearer "+meta.Token)
+	putReq.Header.Set("If-Match", etag)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(putBody), "daemon restart") {
+		t.Fatalf("hot-reload allow_remote flip = %d body=%s, want 400 daemon restart", putResp.StatusCode, string(putBody))
+	}
+
+	// 2. Hot-reloading server.listen change must also be rejected (requires daemon restart).
+	flipListen := "version: 1\nserver:\n  listen: 127.0.0.1:3999\n  allow_remote: false\n"
+	putListen, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(flipListen))
+	putListen.Header.Set("Authorization", "Bearer "+meta.Token)
+	putListen.Header.Set("If-Match", etag)
+	listenResp, err := http.DefaultClient.Do(putListen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = listenResp.Body.Close()
+	if listenResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("hot-reload listen change = %d, want 400", listenResp.StatusCode)
+	}
+
+	// 3. Hot-reloading non-topology fields (trusted_proxies) succeeds with 200.
+	validUpdate := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: false\n  trusted_proxies:\n    - 127.0.0.1/32\n"
+	putOK, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validUpdate))
+	putOK.Header.Set("Authorization", "Bearer "+meta.Token)
+	putOK.Header.Set("If-Match", etag)
+	okResp, err := http.DefaultClient.Do(putOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("hot-reload trusted_proxies = %d, want 200", okResp.StatusCode)
 	}
 }

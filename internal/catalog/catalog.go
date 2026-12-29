@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
@@ -55,11 +56,19 @@ type ModelEntry struct {
 }
 
 type upstreamModel struct {
-	ID              string             `json:"id"`
-	DisplayName     string             `json:"display_name,omitempty"`
-	ContextLength   int                `json:"context_length,omitempty"`
-	MaxOutputTokens int                `json:"max_output_tokens,omitempty"`
-	Pricing         *OpenRouterPricing `json:"pricing,omitempty"`
+	ID                       string             `json:"id"`
+	OwnedBy                  string             `json:"owned_by,omitempty"`
+	DisplayName              string             `json:"display_name,omitempty"`
+	ContextLength            int                `json:"context_length,omitempty"`
+	ContextWindow            int                `json:"context_window,omitempty"`
+	MaxInputTokens           int                `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens          int                `json:"max_output_tokens,omitempty"`
+	Reasoning                *bool              `json:"reasoning,omitempty"`
+	ReasoningLevels          []string           `json:"reasoning_levels,omitempty"`
+	SupportedReasoningLevels []ReasoningEffort  `json:"supported_reasoning_levels,omitempty"`
+	Modalities               *Modalities        `json:"modalities,omitempty"`
+	NativeEndpoints          []string           `json:"native_endpoints,omitempty"`
+	Pricing                  *OpenRouterPricing `json:"pricing,omitempty"`
 }
 
 type cacheFile struct {
@@ -68,9 +77,11 @@ type cacheFile struct {
 }
 
 type Service struct {
-	homeDir    string
-	httpClient *http.Client
-	cacheTTL   time.Duration
+	homeDir      string
+	httpClient   *http.Client
+	cacheTTL     time.Duration
+	mu           sync.Mutex
+	proxyClients map[string]*http.Client
 }
 
 type KeyResolver func(providerID string, p config.ProviderConfig) (string, error)
@@ -85,9 +96,10 @@ func NewService(homeDir string, client *http.Client) *Service {
 		}
 	}
 	return &Service{
-		homeDir:    homeDir,
-		httpClient: client,
-		cacheTTL:   15 * time.Minute,
+		homeDir:      homeDir,
+		httpClient:   client,
+		cacheTTL:     15 * time.Minute,
+		proxyClients: make(map[string]*http.Client),
 	}
 }
 
@@ -245,21 +257,39 @@ func (s *Service) writeCache(providerID string, models []upstreamModel) {
 
 func decorateModel(providerID string, raw upstreamModel, native []string, ov config.ModelOverride) ModelEntry {
 	meta, _ := LookupMetadata(raw.ID)
+	rawLevels := extractUpstreamReasoningLevels(raw)
+	reasoning := meta.Reasoning
+	if raw.Reasoning != nil {
+		reasoning = *raw.Reasoning
+	}
+	levels := meta.ReasoningLevels
+	if len(rawLevels) > 0 {
+		levels = rawLevels
+		if raw.Reasoning == nil {
+			reasoning = true
+		}
+	} else if raw.Reasoning != nil && !*raw.Reasoning {
+		levels = nil
+	}
 	entry := ModelEntry{
 		ID:              providerID + "/" + raw.ID,
 		Object:          "model",
 		OwnedBy:         providerID,
 		DisplayName:     firstNonEmpty(ov.DisplayName, raw.DisplayName, meta.DisplayName, raw.ID),
-		ContextLength:   firstPositive(ov.ContextLength, raw.ContextLength, meta.ContextLength, defaultContextWindow),
+		ContextLength:   firstPositive(ov.ContextLength, raw.ContextLength, raw.ContextWindow, raw.MaxInputTokens, meta.ContextLength, defaultContextWindow),
 		MaxOutputTokens: firstPositive(ov.MaxOutputTokens, raw.MaxOutputTokens, meta.MaxOutputTokens, defaultMaxOutput),
-		Reasoning:       meta.Reasoning,
-		ReasoningLevels: append([]string(nil), meta.ReasoningLevels...),
-		NativeEndpoints: append([]string(nil), native...),
+		Reasoning:       reasoning,
+		ReasoningLevels: append([]string(nil), levels...),
+		NativeEndpoints: resolveModelNativeEndpoints(raw.ID, raw.NativeEndpoints, native),
 	}
 	entry.ContextWindow = entry.ContextLength
 	entry.MaxInputTokens = entry.ContextLength
 	applyReasoningOverride(&entry, ov)
-	applyModalities(&entry, meta.InputModalities, ov.InputModalities)
+	var rawInputs []string
+	if raw.Modalities != nil {
+		rawInputs = raw.Modalities.Input
+	}
+	applyModalities(&entry, meta.InputModalities, rawInputs, ov.InputModalities)
 	entry.Pricing = buildOpenRouterPricing(raw.Pricing, meta.Pricing, ov.Pricing)
 	return entry
 }
@@ -267,6 +297,9 @@ func decorateModel(providerID string, raw upstreamModel, native []string, ov con
 func applyReasoningOverride(entry *ModelEntry, ov config.ModelOverride) {
 	if ov.Reasoning != nil {
 		entry.Reasoning = *ov.Reasoning
+		if !*ov.Reasoning && len(ov.ReasoningLevels) == 0 {
+			entry.ReasoningLevels = nil
+		}
 	}
 	if len(ov.ReasoningLevels) > 0 {
 		entry.ReasoningLevels = append([]string(nil), ov.ReasoningLevels...)
@@ -277,8 +310,11 @@ func applyReasoningOverride(entry *ModelEntry, ov config.ModelOverride) {
 	}
 }
 
-func applyModalities(entry *ModelEntry, metaInputs, overrideInputs []string) {
+func applyModalities(entry *ModelEntry, metaInputs, rawInputs, overrideInputs []string) {
 	inputs := metaInputs
+	if len(rawInputs) > 0 {
+		inputs = rawInputs
+	}
 	if len(overrideInputs) > 0 {
 		inputs = overrideInputs
 	}

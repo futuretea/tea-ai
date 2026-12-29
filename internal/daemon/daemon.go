@@ -3,20 +3,20 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/gateway"
 	"github.com/futuretea/tea-ai/internal/paths"
 	"github.com/futuretea/tea-ai/internal/redact"
 )
@@ -35,6 +35,7 @@ type StartOptions struct {
 	AllowRemote      bool
 	ManagementSecret string
 	SafeMode         bool
+	TrustedProxies   []string
 	Now              func() time.Time
 	BuildHandler     func(token string) http.Handler
 	WebUIHandler     http.Handler
@@ -53,12 +54,14 @@ type Server struct {
 	homeDir          string
 	meta             Meta
 	listenAddr       string
+	ctrlAddr         string
 	tokenHash        [32]byte
 	mgmtMu           sync.RWMutex
 	mgmtHash         [32]byte
 	hasMgmtSecret    bool
 	effectiveSafe    bool
-	isRemoteBind     bool
+	trustedProxies   []netip.Prefix
+	isRemoteMode     bool
 	ipBan            *IPBanTracker
 	lock             *paths.FileLock
 	listener         net.Listener
@@ -117,7 +120,7 @@ func startLocked(ctx context.Context, opts StartOptions, lock *paths.FileLock) (
 	if err != nil {
 		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("listen %s: %v", opts.ListenAddr, err)).WithCause(err)
 	}
-	ctrlAddr, ctrlLn, err := resolveLoopbackControlListener(ln.Addr().String())
+	ctrlAddr, ctrlLn, err := resolveLoopbackControlListener(ln.Addr().String(), opts.AllowRemote)
 	if err != nil {
 		_ = ln.Close()
 		return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("listen local control port: %v", err)).WithCause(err)
@@ -148,17 +151,23 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 	if timeout <= 0 {
 		timeout = defaultShutdownTimeout
 	}
-	isRemote := !IsLoopbackListenAddr(opts.ListenAddr)
+	isRemote := opts.AllowRemote || !IsLoopbackListenAddr(opts.ListenAddr)
 	mgmtSecret := strings.TrimSpace(opts.ManagementSecret)
 	effectiveSafe := opts.SafeMode || (isRemote && mgmtSecret == "")
+	var ctrlAddr string
+	if ctrlLn != nil {
+		ctrlAddr = ctrlLn.Addr().String()
+	}
 	s := &Server{
 		homeDir:          opts.HomeDir,
 		meta:             meta,
 		listenAddr:       ln.Addr().String(),
+		ctrlAddr:         ctrlAddr,
 		tokenHash:        sha256.Sum256([]byte(meta.Token)),
 		hasMgmtSecret:    mgmtSecret != "",
 		effectiveSafe:    effectiveSafe,
-		isRemoteBind:     isRemote,
+		trustedProxies:   parseTrustedProxies(opts.TrustedProxies),
+		isRemoteMode:     isRemote,
 		ipBan:            NewIPBanTracker(opts.Now),
 		lock:             lock,
 		listener:         ln,
@@ -194,8 +203,9 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 func (s *Server) Meta() Meta         { return s.meta }
 func (s *Server) ListenAddr() string { return s.listenAddr }
 
-// UpdateManagementConfig atomically rotates management secret & safe mode on reload.
-func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool) bool {
+// UpdateManagementConfig atomically rotates management secret, safe mode,
+// and optional trusted_proxies CIDRs on config reload.
+func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool, trustedProxies ...[]string) bool {
 	s.mgmtMu.Lock()
 	defer s.mgmtMu.Unlock()
 	trimmed := strings.TrimSpace(mgmtSecret)
@@ -206,7 +216,10 @@ func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool) bool {
 		s.mgmtHash = [32]byte{}
 		s.hasMgmtSecret = false
 	}
-	s.effectiveSafe = safeMode || (s.isRemoteBind && !s.hasMgmtSecret)
+	if len(trustedProxies) > 0 {
+		s.trustedProxies = parseTrustedProxies(trustedProxies[0])
+	}
+	s.effectiveSafe = safeMode || (s.isRemoteMode && !s.hasMgmtSecret)
 	return s.effectiveSafe
 }
 
@@ -279,9 +292,22 @@ func (s *Server) buildRootHandler(gw, ui http.Handler) http.Handler {
 		mux.Handle("/ui/", http.StripPrefix("/ui/", ui))
 	}
 	if gw != nil {
-		mux.Handle("/", gw)
+		mux.Handle("/", s.wrapGatewayChannel(gw))
 	}
 	return mux
+}
+
+func (s *Server) wrapGatewayChannel(gw http.Handler) http.Handler {
+	if s.ctrlAddr == "" {
+		return gw
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := gateway.WithRemoteChannel(r.Context())
+		if isDedicatedControlConn(r, s.ctrlAddr) {
+			ctx = gateway.WithLocalDaemonChannel(r.Context())
+		}
+		gw.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -347,46 +373,4 @@ func (s *Server) handleCooldownReset(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	writeStatusJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
-}
-
-func (s *Server) authorizeManagement(w http.ResponseWriter, r *http.Request, isMutation bool) bool {
-	ip := clientIPFromRequest(r)
-	if banned, rem := s.ipBan.IsBanned(ip); banned {
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(rem.Seconds()), 1)))
-		writeStatusJSON(w, http.StatusTooManyRequests, map[string]string{"error": "management auth temporarily banned due to repeated failures"})
-		return false
-	}
-	tok := extractBearerToken(r)
-	if tok == "" {
-		s.rejectMgmtAuth(w, ip)
-		return false
-	}
-	sum := sha256.Sum256([]byte(tok))
-	if isLoopbackClientIP(ip) && subtle.ConstantTimeCompare(sum[:], s.tokenHash[:]) == 1 {
-		s.ipBan.RecordSuccess(ip)
-		return true
-	}
-	s.mgmtMu.RLock()
-	hasMgmt, mgmtHash, effectiveSafe := s.hasMgmtSecret, s.mgmtHash, s.effectiveSafe
-	s.mgmtMu.RUnlock()
-
-	if hasMgmt && subtle.ConstantTimeCompare(sum[:], mgmtHash[:]) == 1 {
-		s.ipBan.RecordSuccess(ip)
-		if isMutation && effectiveSafe {
-			writeStatusJSON(w, http.StatusForbidden, map[string]string{"error": "safe_mode_active: remote management mutations are disabled"})
-			return false
-		}
-		return true
-	}
-	s.rejectMgmtAuth(w, ip)
-	return false
-}
-
-func (s *Server) rejectMgmtAuth(w http.ResponseWriter, ip string) {
-	if banned, rem := s.ipBan.RecordFailure(ip); banned {
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(rem.Seconds()), 1)))
-		writeStatusJSON(w, http.StatusTooManyRequests, map[string]string{"error": "management auth temporarily banned due to repeated failures"})
-		return
-	}
-	writeStatusJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 }

@@ -350,6 +350,7 @@ export function registerTeaAIExtension(pi: ExtensionAPILike, opts: TeaAIExtensio
   const runtime: AICommandRuntime = {
     agentDir,
     fetchImpl: opts.fetchImpl,
+    getManagementSecret: () => env.TEA_AI_MANAGEMENT_SECRET?.trim() || undefined,
     getFooterMode: () => footerMode,
     setFooterMode: (m) => { footerMode = m; },
     resolveContextAuth: authResolver,

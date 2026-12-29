@@ -64,7 +64,7 @@ func (h *Handler) executeRoute(
 		failoverQuota = failoverQuota || decision.IsQuotaOrAuth
 		if !decision.ShouldContinue() || !hasNext {
 			h.recordFailedUsage(caller, cand, proto, outcome, decision, idx)
-			h.writeFinalFailure(w, outcome, decision, err)
+			h.writeFinalFailure(w, cand, outcome, decision, err)
 			return
 		}
 	}
@@ -122,7 +122,11 @@ func (h *Handler) tryCandidate(
 
 	h.stats.MarkProbed(cand.ID)
 	client := h.proxyPool.ClientFor(cand.ProxyURL)
-	hold := protocol.HoldOptions{Enabled: hasNext, BootstrapTimeout: route.BootstrapTimeout}
+	hold := protocol.HoldOptions{
+		Enabled:                 hasNext,
+		BootstrapTimeout:        route.BootstrapTimeout,
+		DisableBootstrapTimeout: route.DisableBootstrapTimeout || (cand.Provider.PassthroughOnly && route.BootstrapTimeout == 0),
+	}
 	outcome, err := protocol.ForwardAttempt(r.Context(), w, r, body, spec, client, hold)
 	if outcome.Committed {
 		h.finishCommittedAttempt(r, cfg, cand, proto, seq, route, sessionID, hadFailover, failoverQuota, failoverCount, estTokens, estUSD, outcome.Result, err, actualTokens, actualUSD)
@@ -134,7 +138,7 @@ func (h *Handler) tryCandidate(
 	}
 	dec := h.classifyOutcome(outcome, err, cfg.Routing)
 	h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, cfg.Routing, cand.DisableCooling)
-	if dec.ShouldCooldown() {
+	if !cand.DisableCooling && dec.ShouldCooldown() {
 		h.events.Publish(TelemetryEvent{
 			Type: "cooldown_change", Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Reason: dec.Reason,
 		})
@@ -267,7 +271,17 @@ func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc
 	return ClassifyTransportError(reason)
 }
 
-func (h *Handler) writeFinalFailure(w http.ResponseWriter, outcome protocol.AttemptOutcome, dec FailureDecision, err error) {
+func (h *Handler) applyFinalFailureHeaders(headers http.Header, status int, passthroughOnly bool, dec FailureDecision) {
+	if !passthroughOnly {
+		CapRetryAfterHeader(headers, h.nowFn(), maxClientRetryAfterSeconds, dec.NoClientRetry)
+		return
+	}
+	if dec.NoClientRetry || dec.IsQuotaOrAuth || status == http.StatusTooManyRequests || status == 529 {
+		headers.Set("X-Should-Retry", "false")
+	}
+}
+
+func (h *Handler) writeFinalFailure(w http.ResponseWriter, cand Candidate, outcome protocol.AttemptOutcome, dec FailureDecision, err error) {
 	if outcome.HeldResponse != nil {
 		hr := *outcome.HeldResponse
 		if hr.Headers != nil {
@@ -275,7 +289,7 @@ func (h *Handler) writeFinalFailure(w http.ResponseWriter, outcome protocol.Atte
 		} else {
 			hr.Headers = http.Header{}
 		}
-		CapRetryAfterHeader(hr.Headers, h.nowFn(), maxClientRetryAfterSeconds, dec.NoClientRetry)
+		h.applyFinalFailureHeaders(hr.Headers, hr.StatusCode, cand.Provider.PassthroughOnly, dec)
 		_ = hr.WriteTo(w)
 		return
 	}
@@ -375,6 +389,8 @@ func cloneBaseTransport() *http.Transport {
 			ExpectContinueTimeout: 1 * time.Second, ForceAttemptHTTP2: true,
 		}
 	}
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 64
 	tr.ResponseHeaderTimeout = 120 * time.Second
 	tr.IdleConnTimeout = 90 * time.Second
 	return tr

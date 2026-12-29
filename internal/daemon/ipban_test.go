@@ -13,6 +13,7 @@ import (
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/gateway"
 	"github.com/futuretea/tea-ai/internal/webui"
 )
 
@@ -351,5 +352,148 @@ func TestDaemonConfigETagCASAndWebUIRouting(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusPreconditionFailed {
 		t.Fatalf("reused stale ETag = %d, want 412", resp.StatusCode)
+	}
+}
+
+func TestDaemonReverseProxyLoopbackIsolationAndTrustedProxiesIPBan(t *testing.T) {
+	home := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Server.AllowRemote = true
+
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:          home,
+		ListenAddr:       "127.0.0.1:0",
+		AllowRemote:      true,
+		ManagementSecret: "mgmt-proxy-secret",
+		TrustedProxies:   []string{"::ffff:127.0.0.1/128", "::1/128"},
+		Version:          "0.6.1-proxy",
+		OnReload:         func(context.Context) (bool, error) { return true, nil },
+		BuildHandler: func(token string) http.Handler {
+			return gateway.NewHandler(gateway.Options{
+				Snapshot:  config.NewSnapshot(cfg),
+				AuthToken: token,
+				Version:   "0.6.1-proxy",
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start reverse-proxy loopback with AllowRemote failed: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	publicAddr := srv.ListenAddr()
+	ctrlAddr := srv.Meta().Addr
+	if publicAddr == ctrlAddr {
+		t.Fatalf("allow_remote loopback must allocate distinct control socket: public=%q ctrl=%q", publicAddr, ctrlAddr)
+	}
+
+	// 1. Public reverse-proxied listener MUST REJECT daemon.json local token on BOTH /_internal/health AND real gateway /v1/models,
+	//    while dedicated ctrlListener accepts daemon.json token on /v1/models.
+	for _, path := range []string{"/_internal/health", "/v1/models"} {
+		pubReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+path, nil)
+		pubReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+		pubReq.Header.Set("X-Forwarded-For", "198.51.100.44")
+		resp, err := http.DefaultClient.Do(pubReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("public reverse-proxied listener accepted daemon.json token on %s: status=%d, want 401", path, resp.StatusCode)
+		}
+	}
+	ctrlModelsReq, _ := http.NewRequest(http.MethodGet, "http://"+ctrlAddr+"/v1/models", nil)
+	ctrlModelsReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	ctrlResp, err := http.DefaultClient.Do(ctrlModelsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ctrlResp.Body.Close()
+	if ctrlResp.StatusCode != http.StatusOK {
+		t.Fatalf("dedicated ctrlListener rejected daemon.json token on /v1/models: status=%d, want 200", ctrlResp.StatusCode)
+	}
+
+	// 2. 5 failed guesses from attacker IP 203.0.113.7 (including IP:port XFF format & forged leftmost XFF)
+	//    ban ONLY 203.0.113.7, NOT another real client 203.0.113.8 and NOT local CLI on ctrlListener.
+	for i := range 5 {
+		badReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
+		badReq.Header.Set("Authorization", "Bearer wrong")
+		badReq.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.7:54321")
+		r, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 4 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("5th failure from 203.0.113.7 = %d, want 429", r.StatusCode)
+		}
+	}
+
+	// Attacker rotating forged X-Real-IP with malformed/zone XFF cannot bypass IP ban (falls back to peer IP, never X-Real-IP).
+	for i := range 5 {
+		xrealReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
+		xrealReq.Header.Set("Authorization", "Bearer wrong")
+		xrealReq.Header.Set("X-Forwarded-For", "2001:db8::1%eth0")
+		xrealReq.Header.Set("X-Real-IP", "198.51.100."+string(rune('1'+i)))
+		r, err := http.DefaultClient.Do(xrealReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 4 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("X-Real-IP / IPv6 zone rotation bypassed IP ban: 5th status=%d, want 429", r.StatusCode)
+		}
+	}
+
+	// Same attacker trying to spoof another leftmost XFF still gets banned because rightmost untrusted hop is 203.0.113.7.
+	spoofReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
+	spoofReq.Header.Set("Authorization", "Bearer mgmt-proxy-secret")
+	spoofReq.Header.Set("X-Forwarded-For", "192.0.2.99, 203.0.113.7")
+	r, err := http.DefaultClient.Do(spoofReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("banned attacker bypassed IP ban via forged leftmost XFF: status=%d, want 429", r.StatusCode)
+	}
+
+	// Legitimate client 203.0.113.8 through the same local proxy succeeds.
+	otherClientReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
+	otherClientReq.Header.Set("Authorization", "Bearer mgmt-proxy-secret")
+	otherClientReq.Header.Set("X-Forwarded-For", "203.0.113.8")
+	r, err = http.DefaultClient.Do(otherClientReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("unrelated client behind proxy was banned: status=%d, want 200", r.StatusCode)
+	}
+
+	// Local CLI via daemon.json (ctrlListener) remains completely unaffected.
+	if reloaded, err := daemon.ReloadRunning(context.Background(), home); err != nil || !reloaded {
+		t.Fatalf("local CLI ReloadRunning failed while public IP banned: reloaded=%v err=%v", reloaded, err)
+	}
+
+	// 3. Even if trusted_proxies is cleared and 127.0.0.1 is banned on the public listener,
+	//    local CLI on the dedicated ctrlListener stays unbanned and safe_mode auto-enables when secret is removed.
+	if safe := srv.UpdateManagementConfig("", false, []string{}); !safe {
+		t.Fatalf("allow_remote loopback with empty management_secret must auto-enable safe_mode")
+	}
+	for i := range 5 {
+		badReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
+		badReq.Header.Set("Authorization", "Bearer bad")
+		r, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if i == 4 && r.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("5th failure without trusted_proxies = %d, want 429", r.StatusCode)
+		}
+	}
+	if health, _, err := daemon.Probe(context.Background(), home); err != nil || health == nil || health.Status != "ok" {
+		t.Fatalf("local CLI Probe locked out by public listener 127.0.0.1 ban: health=%+v err=%v", health, err)
 	}
 }

@@ -198,3 +198,127 @@ func NativeEndpointsFor(ep config.EndpointsConfig) []string {
 	}
 	return slices.Clip(paths)
 }
+
+var knownNativeEndpointPaths = map[string]struct{}{
+	"/v1/chat/completions": {},
+	"/v1/responses":        {},
+	"/v1/messages":         {},
+	"/v1beta/models":       {},
+}
+
+// resolveModelNativeEndpoints preserves per-model native_endpoints advertised
+// by aggregator upstreams (intersected with configured provider endpoints) and
+// narrows multi-endpoint aggregators by model family when omitted upstream.
+func resolveModelNativeEndpoints(modelID string, rawNative, providerNative []string) []string {
+	if len(providerNative) <= 1 {
+		return append([]string(nil), providerNative...)
+	}
+	if matched, hadExplicit := filterRecognizedEndpoints(rawNative, providerNative); hadExplicit {
+		return matched
+	}
+	return narrowNativeEndpointsByFamily(modelID, providerNative)
+}
+
+func filterRecognizedEndpoints(rawNative, providerNative []string) ([]string, bool) {
+	if len(rawNative) == 0 {
+		return nil, false
+	}
+	allowed := make(map[string]struct{}, len(providerNative))
+	for _, ep := range providerNative {
+		allowed[ep] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(rawNative))
+	out := make([]string, 0, len(rawNative))
+	hadRecognized := false
+	for _, raw := range rawNative {
+		norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+		if _, known := knownNativeEndpointPaths[norm]; known {
+			hadRecognized = true
+		}
+		if _, ok := allowed[norm]; !ok {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return slices.Clip(out), hadRecognized
+}
+
+func normalizeFamilySegment(seg string) string {
+	s := strings.TrimSpace(seg)
+	if idx := strings.IndexByte(s, '('); idx > 0 {
+		s = s[:idx]
+	}
+	for _, marker := range []string{".claude-", ".gemini-", ".gpt-", ".codex", ".grok-"} {
+		if idx := strings.Index(s, marker); idx >= 0 {
+			return s[idx+1:]
+		}
+	}
+	return s
+}
+
+func matchFamilyEndpoints(seg string, providerNative []string) ([]string, bool) {
+	switch {
+	case hasAnyPrefix(seg, "claude-", "opus-", "sonnet-", "haiku-", "mythos-"):
+		if slices.Contains(providerNative, "/v1/messages") {
+			return []string{"/v1/messages"}, true
+		}
+	case strings.HasPrefix(seg, "gemini-"):
+		if slices.Contains(providerNative, "/v1beta/models") {
+			return []string{"/v1beta/models"}, true
+		}
+	case isOpenAINativeFamily(seg):
+		if out := pickOpenAIEndpoints(providerNative); len(out) > 0 {
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+func narrowNativeEndpointsByFamily(modelID string, providerNative []string) []string {
+	leaf := strings.ToLower(strings.TrimSpace(modelID))
+	if idx := strings.LastIndex(leaf, "/"); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	for _, part := range strings.Split(leaf, ":") {
+		if matched, ok := matchFamilyEndpoints(normalizeFamilySegment(part), providerNative); ok {
+			return matched
+		}
+	}
+	return append([]string(nil), providerNative...)
+}
+
+func isOpenAINativeFamily(leaf string) bool {
+	if leaf == "grok" || hasAnyPrefix(leaf, "gpt-", "codex", "grok-") {
+		return true
+	}
+	for _, p := range []string{"o1", "o3", "o4"} {
+		if leaf == p || strings.HasPrefix(leaf, p+"-") || strings.HasPrefix(leaf, p+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func pickOpenAIEndpoints(providerNative []string) []string {
+	var out []string
+	if slices.Contains(providerNative, "/v1/responses") {
+		out = append(out, "/v1/responses")
+	}
+	if slices.Contains(providerNative, "/v1/chat/completions") {
+		out = append(out, "/v1/chat/completions")
+	}
+	return slices.Clip(out)
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}

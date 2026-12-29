@@ -87,6 +87,54 @@ func validateServerConfig(sc ServerConfig) error {
 			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "server.management_secret cannot be 'none' (use ${ENV_VAR} or vault:<id>)")
 		}
 	}
+	return validateTrustedProxies(sc.TrustedProxies)
+}
+
+// ParseTrustedProxyPrefix parses and canonicalizes a server.trusted_proxies
+// entry (single IP or CIDR) into a masked netip.Prefix. Rejects empty entries,
+// IPv6 zone qualifiers, wildcard /0 CIDRs, and broad IPv4-mapped IPv6 CIDRs (<= /96).
+func ParseTrustedProxyPrefix(raw string) (netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.Prefix{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "server.trusted_proxies must not contain empty entries")
+	}
+	if strings.Contains(trimmed, "%") {
+		return netip.Prefix{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("server.trusted_proxies entry %q must not include an IPv6 zone", raw))
+	}
+	if strings.Contains(trimmed, "/") {
+		return parseTrustedCIDR(raw, trimmed)
+	}
+	addr, err := netip.ParseAddr(strings.Trim(trimmed, "[]"))
+	if err != nil {
+		return netip.Prefix{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.trusted_proxies IP %q: %v", raw, err))
+	}
+	unmapped := addr.Unmap()
+	return netip.PrefixFrom(unmapped, unmapped.BitLen()), nil
+}
+
+func parseTrustedCIDR(raw, trimmed string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(trimmed)
+	if err != nil {
+		return netip.Prefix{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.trusted_proxies CIDR %q: %v", raw, err))
+	}
+	if prefix.Bits() == 0 {
+		return netip.Prefix{}, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("server.trusted_proxies must not trust wildcard CIDR %q", raw))
+	}
+	if prefix.Addr().Is4In6() {
+		if prefix.Bits() <= 96 {
+			return netip.Prefix{}, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("server.trusted_proxies must not trust broad IPv4-mapped CIDR %q", raw))
+		}
+		return netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked(), nil
+	}
+	return prefix.Masked(), nil
+}
+
+func validateTrustedProxies(entries []string) error {
+	for _, raw := range entries {
+		if _, err := ParseTrustedProxyPrefix(raw); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

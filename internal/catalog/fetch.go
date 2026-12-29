@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
@@ -17,7 +18,11 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.httpClient.Do(req)
+	client, err := s.clientFor(effectiveCatalogProxyURL(p))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +144,134 @@ func convertGeminiModels(models []geminiModel) []upstreamModel {
 			ContextLength:   firstPositive(m.ContextLength, m.InputTokenLimit),
 			MaxOutputTokens: firstPositive(m.MaxOutputTokens, m.OutputTokenLimit),
 		})
+	}
+	return out
+}
+
+func effectiveCatalogProxyURL(p config.ProviderConfig) string {
+	// Match config.ResolveProviderKey (first enabled key slot) so /models uses
+	// the exact same proxy_url (including per-key "direct" override) as the key.
+	if keys := p.EffectiveKeys(); len(keys) > 0 {
+		return strings.TrimSpace(keys[0].ProxyURL)
+	}
+	return strings.TrimSpace(p.ProxyURL)
+}
+
+func normalizeCatalogProxyKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
+		return "direct"
+	}
+	return trimmed
+}
+
+func (s *Service) clientFor(proxyURL string) (*http.Client, error) {
+	key := normalizeCatalogProxyKey(proxyURL)
+	if key == "" {
+		return s.httpClient, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.proxyClients[key]; ok {
+		return c, nil
+	}
+	c, err := s.buildProxyClient(key)
+	if err != nil {
+		return nil, err
+	}
+	s.proxyClients[key] = c
+	return c, nil
+}
+
+func (s *Service) cloneCatalogTransport() *http.Transport {
+	if s.httpClient != nil {
+		if baseTr, ok := s.httpClient.Transport.(*http.Transport); ok && baseTr != nil {
+			return baseTr.Clone()
+		}
+	}
+	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		return def.Clone()
+	}
+	return &http.Transport{ForceAttemptHTTP2: true}
+}
+
+func parseCatalogProxyURL(key string) (*url.URL, error) {
+	if strings.Contains(key, "@") {
+		return nil, errors.New("proxy_url must not embed credentials")
+	}
+	u, err := url.Parse(key)
+	if err != nil || u.Host == "" || u.User != nil {
+		return nil, errors.New("invalid proxy_url")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy_url scheme %q", u.Scheme)
+	}
+}
+
+func (s *Service) buildProxyClient(key string) (*http.Client, error) {
+	tr := s.cloneCatalogTransport()
+	if key == "direct" {
+		tr.Proxy = nil
+	} else {
+		u, err := parseCatalogProxyURL(key)
+		if err != nil {
+			return nil, err
+		}
+		tr.Proxy = http.ProxyURL(u)
+	}
+	timeout := defaultFetchTimeout
+	if s.httpClient != nil && s.httpClient.Timeout > 0 {
+		timeout = s.httpClient.Timeout
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+// CloseIdleConnections releases idle upstream sockets across default and proxy clients.
+func (s *Service) CloseIdleConnections() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.proxyClients {
+		c.CloseIdleConnections()
+	}
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
+}
+
+func extractUpstreamReasoningLevels(raw upstreamModel) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(v string) {
+		norm := strings.ToLower(strings.TrimSpace(v))
+		if norm == "" {
+			return
+		}
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	for _, lvl := range raw.ReasoningLevels {
+		add(lvl)
+	}
+	for _, eff := range raw.SupportedReasoningLevels {
+		add(eff.Effort)
 	}
 	return out
 }

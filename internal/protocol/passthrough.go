@@ -37,6 +37,15 @@ var inboundCredentialHeaders = map[string]struct{}{
 	"x-goog-api-key": {},
 }
 
+var proxyBoundaryStripHeaders = map[string]struct{}{
+	"forwarded":      {},
+	"x-real-ip":      {},
+	"true-client-ip": {},
+	"cookie":         {},
+	"origin":         {},
+	"referer":        {},
+}
+
 // ReadInboundBody enforces MaxInboundBodyBytes and transparently decompresses
 // bounded gzip request bodies while rejecting unsupported encodings with 415.
 func ReadInboundBody(r *http.Request) ([]byte, int, error) {
@@ -95,6 +104,9 @@ func shouldStripRequestHeader(lower string, connTokens map[string]struct{}) bool
 		return true
 	}
 	if _, ok := connTokens[lower]; ok {
+		return true
+	}
+	if _, ok := proxyBoundaryStripHeaders[lower]; ok || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "cf-") {
 		return true
 	}
 	switch lower {
@@ -217,6 +229,11 @@ func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byt
 	for k, v := range spec.ExtraHeaders {
 		req.Header.Set(k, v)
 	}
+	// Preserve caller transparency: when neither the inbound client nor provider
+	// headers specify User-Agent, prevent net/http from injecting Go-http-client/1.1.
+	if _, hasUA := req.Header["User-Agent"]; !hasUA {
+		req.Header["User-Agent"] = []string{""}
+	}
 	// Re-assert transport encoding and resolved provider credentials after ExtraHeaders
 	// so custom config headers can never disable plain-text sniffing or override auth.
 	req.Header.Set("Accept-Encoding", "identity")
@@ -274,6 +291,7 @@ func relaySSEStreamDetail(
 	maxLine int,
 ) (time.Duration, bool, bool, error) {
 	copySanitizedResponseHeaders(w.Header(), resp.Header, true)
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(resp.StatusCode)
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()

@@ -331,3 +331,138 @@ func TestUsageSnifferResponsesAndGemini(t *testing.T) {
 	}
 }
 
+func TestProxyBoundaryHeaderHygieneUserAgentTransparencyAndSSEBuffering(t *testing.T) {
+	var sawHeaders http.Header
+	var hadUA bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawHeaders = r.Header.Clone()
+		_, hadUA = r.Header["User-Agent"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer up.Close()
+
+	// 1. Reverse-proxy/browser headers are stripped; legitimate session headers pass through;
+	//    missing inbound User-Agent MUST NOT become Go-http-client/1.1; SSE gets X-Accel-Buffering: no.
+	inReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	inReq.Header.Set("X-Forwarded-For", "203.0.113.9")
+	inReq.Header.Set("X-Forwarded-Host", "gw.example.com")
+	inReq.Header.Set("X-Forwarded-Proto", "https")
+	inReq.Header.Set("X-Real-IP", "203.0.113.9")
+	inReq.Header.Set("Forwarded", "for=203.0.113.9")
+	inReq.Header.Set("CF-Connecting-IP", "203.0.113.9")
+	inReq.Header.Set("CF-Ray", "abc123")
+	inReq.Header.Set("CF-Access-Jwt-Assertion", "eyJ-zero-trust-jwt")
+	inReq.Header.Set("CF-Access-Client-Secret", "cf-secret-xyz")
+	inReq.Header.Set("CF-IPCity", "Tokyo")
+	inReq.Header.Set("True-Client-IP", "203.0.113.9")
+	inReq.Header.Set("Cookie", "session=secret")
+	inReq.Header.Set("Origin", "https://evil.example.com")
+	inReq.Header.Set("Referer", "https://evil.example.com/chat")
+	inReq.Header.Set("Session_id", "sess-keep-1")
+	inReq.Header.Set("Conversation-Id", "conv-keep-2")
+	inReq.Header.Set("Anthropic-Beta", "interleaved-thinking-2025-05-14")
+
+	rec := httptest.NewRecorder()
+	spec := TargetSpec{
+		Protocol:        ProtoOpenAIChat,
+		UpstreamURL:     up.URL + "/v1/chat/completions",
+		UpstreamModel:   "gpt-5",
+		AuthHeaderName:  "Authorization",
+		AuthHeaderValue: "Bearer up-key",
+		RewriteBody:     true,
+	}
+	if _, err := Forward(context.Background(), rec, inReq, []byte(`{"model":"p/gpt-5","stream":true}`), spec, up.Client()); err != nil {
+		t.Fatalf("Forward failed: %v", err)
+	}
+	for _, stripped := range []string{
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
+		"Forwarded", "CF-Connecting-IP", "CF-Ray", "CF-Access-Jwt-Assertion",
+		"CF-Access-Client-Secret", "CF-IPCity", "True-Client-IP", "Cookie", "Origin", "Referer",
+	} {
+		if got := sawHeaders.Get(stripped); got != "" {
+			t.Fatalf("proxy/browser header %s leaked upstream: %q", stripped, got)
+		}
+	}
+	if hadUA {
+		t.Fatalf("Go fabricated User-Agent upstream when inbound omitted it: %v", sawHeaders["User-Agent"])
+	}
+	if sawHeaders.Get("Session_id") != "sess-keep-1" || sawHeaders.Get("Conversation-Id") != "conv-keep-2" || sawHeaders.Get("Anthropic-Beta") != "interleaved-thinking-2025-05-14" {
+		t.Fatalf("legitimate session/beta headers lost: %+v", sawHeaders)
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("SSE X-Accel-Buffering = %q, want no", rec.Header().Get("X-Accel-Buffering"))
+	}
+
+	// 2. Explicit inbound User-Agent is forwarded verbatim.
+	inReq2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	inReq2.Header.Set("User-Agent", "pi-ai/2.0")
+	rec2 := httptest.NewRecorder()
+	if _, err := Forward(context.Background(), rec2, inReq2, []byte(`{"model":"p/gpt-5","stream":true}`), spec, up.Client()); err != nil {
+		t.Fatalf("Forward with UA failed: %v", err)
+	}
+	if got := sawHeaders.Get("User-Agent"); got != "pi-ai/2.0" {
+		t.Fatalf("inbound User-Agent = %q, want pi-ai/2.0", got)
+	}
+}
+
+func TestPassthroughOnlySkipsAnthropicTTLReplayAndRespectsDisabledBootstrapTimeout(t *testing.T) {
+	hits := 0
+	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.URL.Path == "/slow" {
+			time.Sleep(60 * time.Millisecond)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"slow-ok\"}}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"cache_control ttl 1h not supported"}}`)
+	}))
+	defer anthSrv.Close()
+
+	// 1. PassthroughOnly must NOT silently replay Anthropic 1h->5m on HTTP 400.
+	body := []byte(`{"model":"cpa/claude-sonnet-4-6","system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hi"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	rec := httptest.NewRecorder()
+	out, err := ForwardAttempt(context.Background(), rec, req, body, TargetSpec{
+		Protocol:        ProtoAnthropicMessages,
+		UpstreamURL:     anthSrv.URL + "/v1/messages",
+		UpstreamModel:   "claude-sonnet-4-6",
+		RewriteBody:     true,
+		PassthroughOnly: true,
+	}, anthSrv.Client(), HoldOptions{Enabled: true})
+	if err != nil {
+		t.Fatalf("ForwardAttempt err = %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("PassthroughOnly replayed Anthropic 1h->5m request: hits=%d, want 1", hits)
+	}
+	if out.HeldResponse == nil || out.HeldResponse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unexpected held response: %+v", out.HeldResponse)
+	}
+
+	// 2. DisableBootstrapTimeout prevents premature cancellation even when BootstrapTimeout is tiny.
+	rec2 := httptest.NewRecorder()
+	out2, err := ForwardAttempt(context.Background(), rec2, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		[]byte(`{"model":"cpa/gpt-5","stream":true}`), TargetSpec{
+			Protocol:      ProtoOpenAIChat,
+			UpstreamURL:   anthSrv.URL + "/slow",
+			UpstreamModel: "gpt-5",
+			RewriteBody:   true,
+		}, anthSrv.Client(), HoldOptions{
+			Enabled:                 true,
+			BootstrapTimeout:        10 * time.Millisecond,
+			DisableBootstrapTimeout: true,
+		})
+	if err != nil || !out2.Committed || out2.TimedOut {
+		t.Fatalf("DisableBootstrapTimeout still aborted slow stream: out=%+v err=%v", out2, err)
+	}
+	if rec2.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("held SSE X-Accel-Buffering = %q, want no", rec2.Header().Get("X-Accel-Buffering"))
+	}
+}
+

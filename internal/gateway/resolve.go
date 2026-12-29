@@ -14,12 +14,13 @@ import (
 )
 
 type resolvedRoute struct {
-	Scope            string
-	Strategy         string
-	Affinity         config.AffinityConfig
-	BootstrapTimeout time.Duration
-	ThinkingOverride *ir.ThinkingSpec
-	Candidates       []Candidate
+	Scope                   string
+	Strategy                string
+	Affinity                config.AffinityConfig
+	BootstrapTimeout        time.Duration
+	DisableBootstrapTimeout bool
+	ThinkingOverride        *ir.ThinkingSpec
+	Candidates              []Candidate
 }
 
 func (h *Handler) resolveRoute(
@@ -62,8 +63,11 @@ func resolvePhysicalRoute(
 	if !p.IsEnabled() {
 		return resolvedRoute{}, http.StatusForbidden, fmt.Errorf("provider %q is disabled", providerID)
 	}
-	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross)
+	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
 	if err != nil {
+		if p.PassthroughOnly {
+			return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("provider %q is passthrough_only and does not configure a native %s endpoint", providerID, proto)
+		}
 		return resolvedRoute{}, http.StatusBadRequest, err
 	}
 	cands := expandProviderCandidates(providerID, modelID, "", upProto, p)
@@ -93,15 +97,17 @@ func resolveGroupRoute(
 		return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("group %q has no enabled candidates supporting %s", groupID, proto)
 	}
 	var bootTimeout time.Duration
+	disableBoot := grp.BootstrapTimeoutSeconds < 0
 	if grp.BootstrapTimeoutSeconds > 0 {
 		bootTimeout = time.Duration(grp.BootstrapTimeoutSeconds) * time.Second
 	}
 	return resolvedRoute{
-		Scope:            "group/" + groupID,
-		Strategy:         grp.Strategy,
-		Affinity:         grp.Affinity,
-		BootstrapTimeout: bootTimeout,
-		Candidates:       cands,
+		Scope:                   "group/" + groupID,
+		Strategy:                grp.Strategy,
+		Affinity:                grp.Affinity,
+		BootstrapTimeout:        bootTimeout,
+		DisableBootstrapTimeout: disableBoot,
+		Candidates:              cands,
 	}, http.StatusOK, nil
 }
 
@@ -134,7 +140,7 @@ func expandSingleGroupMember(cfg *config.Config, member string, proto protocol.P
 	if !p.IsEnabled() {
 		return nil
 	}
-	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross)
+	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
 	if err != nil {
 		return nil
 	}
@@ -254,6 +260,7 @@ func (h *Handler) buildTargetSpec(
 		AuthHeaderValue:  authVal,
 		ExtraHeaders:     cand.Provider.Headers,
 		RewriteBody:      rewriteBody,
+		PassthroughOnly:  cand.Provider.PassthroughOnly,
 		ThinkingOverride: thinkingOverride,
 		PayloadRules: protocol.PayloadRules{
 			Default:  cand.Provider.Payload.Default,

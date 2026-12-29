@@ -121,21 +121,13 @@ func baseURLFromAddr(addr string) string {
 	return fmt.Sprintf("http://%s:%s", host, port)
 }
 
-func resolveLoopbackControlListener(boundAddr string) (string, net.Listener, error) {
-	if IsLoopbackListenAddr(boundAddr) {
+func resolveLoopbackControlListener(boundAddr string, allowRemote bool) (string, net.Listener, error) {
+	if !allowRemote && IsLoopbackListenAddr(boundAddr) {
 		return boundAddr, nil, nil
 	}
-	host, port, err := net.SplitHostPort(boundAddr)
-	if err == nil {
-		cleanHost := strings.Trim(host, "[]")
-		if cleanHost == "0.0.0.0" || cleanHost == "" {
-			return net.JoinHostPort("127.0.0.1", port), nil, nil
-		}
-		if cleanHost == "::" {
-			return net.JoinHostPort("::1", port), nil, nil
-		}
-	}
-	// Specific non-loopback NIC bind: open a companion loopback control socket.
+	// Any remote-enabled server (including loopback behind Nginx/Caddy) gets a
+	// dedicated ephemeral loopback control socket so local CLI auth and IP bans
+	// stay strictly isolated from the reverse-proxied or public listener.
 	ctrlLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, err

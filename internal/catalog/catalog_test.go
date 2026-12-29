@@ -185,3 +185,150 @@ func TestListModelsEmitsRouteGroupsAndAuthOverridesHeaders(t *testing.T) {
 		t.Fatalf("group native_endpoints = %v, want [/v1/chat/completions]", found.NativeEndpoints)
 	}
 }
+
+func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.T) {
+	// 1. Multi-endpoint aggregator omitting native_endpoints (cpa-like) narrows per model family;
+	//    aggregator providing per-model native_endpoints & metadata (magpie-like) preserves & intersects them.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/cpa/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6"},{"id":"anthropic/claude-sonnet-4-6:thinking"},{"id":"us.anthropic.claude-sonnet-4-6-v1:0"},{"id":"bedrock:claude-3-7-sonnet-v1:0"},{"id":"google/gemini-2.5-pro:free"},{"id":"gemini-2.5-pro"},{"id":"gpt-5.4"},{"id":"gpt-5:latest"},{"id":"grok-4"}]}`))
+		case "/magpie/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"anthropic/claude-opus-4-6","context_window":1000000,"reasoning":true,"reasoning_levels":["low","high","max"],"modalities":{"input":["text","image"]},"native_endpoints":["/v1/messages","/v1/chat/completions"]},{"id":"claude-sonnet-4-6","reasoning":false,"native_endpoints":["/v1/chat/completions"]}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"cpa": {
+			APIKey: "none",
+			Endpoints: config.EndpointsConfig{
+				Chat:      srv.URL + "/cpa/v1",
+				Responses: srv.URL + "/cpa/v1",
+				Anthropic: srv.URL + "/cpa",
+				Gemini:    srv.URL + "/cpa/v1beta",
+			},
+		},
+		"magpie": {
+			APIKey: "none",
+			Endpoints: config.EndpointsConfig{
+				Anthropic: srv.URL + "/magpie",
+				Responses: srv.URL + "/magpie/v1",
+			},
+		},
+	}
+	cfg.Groups["claude-best"] = config.RouteGroupConfig{
+		Strategy: "order",
+		Members:  []string{"cpa/claude-sonnet-4-6", "magpie/anthropic/claude-opus-4-6"},
+	}
+
+	svc := catalog.NewService(t.TempDir(), srv.Client())
+	models := svc.ListModels(context.Background(), cfg, nil, true)
+	byID := make(map[string]catalog.ModelEntry, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+
+	for _, claudeID := range []string{
+		"cpa/claude-sonnet-4-6",
+		"cpa/anthropic/claude-sonnet-4-6:thinking",
+		"cpa/us.anthropic.claude-sonnet-4-6-v1:0",
+		"cpa/bedrock:claude-3-7-sonnet-v1:0",
+	} {
+		if got := byID[claudeID].NativeEndpoints; !slices.Equal(got, []string{"/v1/messages"}) {
+			t.Fatalf("%s native_endpoints = %v, want [/v1/messages]", claudeID, got)
+		}
+	}
+	for _, gemID := range []string{"cpa/gemini-2.5-pro", "cpa/google/gemini-2.5-pro:free"} {
+		if got := byID[gemID].NativeEndpoints; !slices.Equal(got, []string{"/v1beta/models"}) {
+			t.Fatalf("%s native_endpoints = %v, want [/v1beta/models]", gemID, got)
+		}
+	}
+	for _, oaID := range []string{"cpa/gpt-5.4", "cpa/gpt-5:latest"} {
+		if got := byID[oaID].NativeEndpoints; !slices.Equal(got, []string{"/v1/responses", "/v1/chat/completions"}) {
+			t.Fatalf("%s native_endpoints = %v, want [/v1/responses /v1/chat/completions]", oaID, got)
+		}
+	}
+	if got := byID["cpa/grok-4"].NativeEndpoints; slices.Contains(got, "/v1/messages") || slices.Contains(got, "/v1beta/models") {
+		t.Fatalf("cpa Grok native_endpoints leaked non-OpenAI protocols: %v", got)
+	}
+
+	mag := byID["magpie/anthropic/claude-opus-4-6"]
+	// magpie advertised [/v1/messages, /v1/chat/completions], intersected with provider's [anthropic, responses] -> [/v1/messages].
+	if !slices.Equal(mag.NativeEndpoints, []string{"/v1/messages"}) {
+		t.Fatalf("magpie intersected native_endpoints = %v, want [/v1/messages]", mag.NativeEndpoints)
+	}
+	if mag.ContextLength != 1000000 || !mag.Reasoning || !slices.Equal(mag.ReasoningLevels, []string{"low", "high", "max"}) {
+		t.Fatalf("magpie upstream metadata lost: %+v", mag)
+	}
+	if mag.Modalities == nil || !slices.Equal(mag.Modalities.Input, []string{"text", "image"}) {
+		t.Fatalf("magpie modalities lost: %+v", mag.Modalities)
+	}
+	// Explicit reasoning=false must clear inherited ReasoningLevels; disjoint explicit native_endpoints must NOT fall back to /v1/messages.
+	magDisjoint := byID["magpie/claude-sonnet-4-6"]
+	if magDisjoint.Reasoning || len(magDisjoint.ReasoningLevels) != 0 || len(magDisjoint.SupportedReasoningLevels) != 0 {
+		t.Fatalf("explicit reasoning=false kept inherited reasoning levels: %+v", magDisjoint)
+	}
+	if len(magDisjoint.NativeEndpoints) != 0 {
+		t.Fatalf("disjoint explicit native_endpoints falsely fell back to family heuristic: %v", magDisjoint.NativeEndpoints)
+	}
+	if got := byID["group/claude-best"].NativeEndpoints; !slices.Equal(got, []string{"/v1/messages"}) {
+		t.Fatalf("group/claude-best native_endpoints = %v, want [/v1/messages]", got)
+	}
+
+	// 2. provider.proxy_url is honored, keys[0] proxy_url overrides do not cross-contaminate with keys[1],
+	//    and malformed proxy_url fails closed.
+	var proxyHit atomic.Bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"proxied-model"}]}`))
+	}))
+	defer proxySrv.Close()
+
+	proxyCfg := config.DefaultConfig()
+	proxyCfg.Providers["via-proxy"] = config.ProviderConfig{
+		APIKey:    "none",
+		ProxyURL:  proxySrv.URL,
+		Endpoints: config.EndpointsConfig{Chat: "http://upstream.example.invalid/v1"},
+	}
+	proxySvc := catalog.NewService(t.TempDir(), nil)
+	defer proxySvc.CloseIdleConnections()
+	proxied := proxySvc.ListModels(context.Background(), proxyCfg, nil, true)
+	if !proxyHit.Load() || len(proxied) != 1 || proxied[0].ID != "via-proxy/proxied-model" {
+		t.Fatalf("catalog did not route /models via proxy_url: hit=%v models=%+v", proxyHit.Load(), proxied)
+	}
+
+	// keys[0] has direct proxy override while keys[1] has proxySrv.URL -> ProbeProvider must use keys[0] (direct, NOT proxySrv).
+	proxyHit.Store(false)
+	directStr := "direct"
+	otherProxy := proxySrv.URL
+	directUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"direct-m"}]}`))
+	}))
+	defer directUp.Close()
+	if n, _, err := proxySvc.ProbeProvider(context.Background(), "split", config.ProviderConfig{
+		ProxyURL: proxySrv.URL,
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "none", ProxyURL: &directStr},
+			{ID: "k2", APIKey: "none", ProxyURL: &otherProxy},
+		},
+		Endpoints: config.EndpointsConfig{Chat: directUp.URL + "/v1"},
+	}, nil); err != nil || n != 1 || proxyHit.Load() {
+		t.Fatalf("keys[0] direct proxy_url override leaked through proxy: n=%d err=%v proxyHit=%v", n, err, proxyHit.Load())
+	}
+
+	// Malformed proxy_url must fail closed instead of leaking direct traffic.
+	if _, _, err := proxySvc.ProbeProvider(context.Background(), "badproxy", config.ProviderConfig{
+		APIKey:    "none",
+		ProxyURL:  "ftp://bad-proxy.invalid:21",
+		Endpoints: config.EndpointsConfig{Chat: directUp.URL + "/v1"},
+	}, nil); err == nil {
+		t.Fatalf("invalid proxy_url scheme succeeded instead of failing closed")
+	}
+}

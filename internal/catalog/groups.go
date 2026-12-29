@@ -80,10 +80,15 @@ func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[str
 		if !p.IsEnabled() {
 			continue
 		}
-		acc.mergeEndpoints(NativeEndpointsFor(p.Endpoints))
 		if m, ok := byID[strings.ToLower(base)]; ok {
+			if len(m.NativeEndpoints) > 0 {
+				acc.mergeEndpoints(m.NativeEndpoints)
+			} else {
+				acc.mergeEndpoints(resolveModelNativeEndpoints(modelID, nil, NativeEndpointsFor(p.Endpoints)))
+			}
 			acc.mergeEntry(m)
 		} else {
+			acc.mergeEndpoints(resolveModelNativeEndpoints(modelID, nil, NativeEndpointsFor(p.Endpoints)))
 			acc.mergeStatic(modelID)
 		}
 	}

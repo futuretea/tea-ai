@@ -22,6 +22,19 @@ import (
 const maxClientRetryAfterSeconds = 60
 
 type callerCtxKey struct{}
+type channelTrustKey struct{}
+
+// WithLocalDaemonChannel marks a request as arriving on the dedicated local
+// loopback control listener so daemon.json bearer auth is permitted.
+func WithLocalDaemonChannel(ctx context.Context) context.Context {
+	return context.WithValue(ctx, channelTrustKey{}, true)
+}
+
+// WithRemoteChannel marks a request as arriving on a remote-enabled public
+// listener (including reverse-proxied loopback), forbidding daemon.json auth.
+func WithRemoteChannel(ctx context.Context) context.Context {
+	return context.WithValue(ctx, channelTrustKey{}, false)
+}
 
 func withCaller(ctx context.Context, c *CallerIdentity) context.Context {
 	return context.WithValue(ctx, callerCtxKey{}, c)
@@ -119,6 +132,9 @@ func (h *Handler) CloseEvents() { h.events.Close() }
 // OnConfigReload drops idle connections and publishes a reload event.
 func (h *Handler) OnConfigReload() {
 	h.proxyPool.CloseIdleConnections()
+	if h.opts.Catalog != nil {
+		h.opts.Catalog.CloseIdleConnections()
+	}
 	h.events.Publish(TelemetryEvent{Type: "config_reloaded"})
 }
 
@@ -126,6 +142,9 @@ func (h *Handler) OnConfigReload() {
 func (h *Handler) Close() error {
 	h.events.Close()
 	h.proxyPool.CloseIdleConnections()
+	if h.opts.Catalog != nil {
+		h.opts.Catalog.CloseIdleConnections()
+	}
 	if h.affinity != nil {
 		return h.affinity.Close()
 	}
@@ -169,7 +188,7 @@ func (h *Handler) registerRoutes() {
 func (h *Handler) authenticate(r *http.Request) (*CallerIdentity, bool) {
 	cfg := h.currentConfig()
 	allowRemote := cfg != nil && cfg.Server.AllowRemote
-	fromLoopback := isRequestLoopback(r, allowRemote)
+	fromLoopback := isLocalDaemonChannel(r, allowRemote)
 	for _, candidate := range extractInboundTokens(r) {
 		if h.hasToken && fromLoopback {
 			sum := sha256.Sum256([]byte(candidate))
@@ -184,6 +203,13 @@ func (h *Handler) authenticate(r *http.Request) (*CallerIdentity, bool) {
 		}
 	}
 	return nil, false
+}
+
+func isLocalDaemonChannel(r *http.Request, allowRemote bool) bool {
+	if explicit, ok := r.Context().Value(channelTrustKey{}).(bool); ok {
+		return explicit && isRequestLoopback(r, allowRemote)
+	}
+	return isRequestLoopback(r, allowRemote)
 }
 
 func isRequestLoopback(r *http.Request, allowRemote bool) bool {

@@ -72,8 +72,8 @@ func validateRouteGroup(id string, g RouteGroupConfig, providers map[string]Prov
 	if err := validateGroupAffinity(id, g.Affinity); err != nil {
 		return err
 	}
-	if g.BootstrapTimeoutSeconds < 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q bootstrap_timeout_seconds must be non-negative", id))
+	if g.BootstrapTimeoutSeconds < -1 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q bootstrap_timeout_seconds must be >= -1 (-1 disables bootstrap timeout)", id))
 	}
 	if len(g.Members) == 0 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("group %q must declare at least one member", id))
