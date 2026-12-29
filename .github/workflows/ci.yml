@@ -69,3 +69,28 @@ jobs:
           echo "${GITLEAKS_SHA256}  /tmp/${GITLEAKS_ARCHIVE}" | sha256sum -c -
           tar -xzf "/tmp/${GITLEAKS_ARCHIVE}" -C /tmp gitleaks
           /tmp/gitleaks git --redact --log-opts="--all" .
+
+  verify-macos:
+    name: macOS Race Test and Extension Suite
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Go race tests on macOS
+        run: make test-go
+
+      - name: Extension and npm packaging tests on macOS
+        run: make test-ext

@@ -1,0 +1,239 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer to validate and dry-run build (e.g. 0.1.0; workflow_dispatch never publishes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Verify, Build 5-Platform Binaries, and Stage npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            raw="$REF_NAME"
+          else
+            raw="$INPUT_VERSION"
+          fi
+          ver="${raw#v}"
+          if [[ "$ver" == *$'\n'* ]] || [[ "$ver" == *$'\r'* ]] || [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: invalid release version '$raw' (expected single-line SemVer like v0.1.0 or 0.1.0-rc.1)" >&2
+            exit 1
+          fi
+          prerelease="false"
+          case "$ver" in
+            *-*) prerelease="true" ;;
+          esac
+          {
+            echo "version=$ver"
+            echo "tag=v$ver"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run pre-release verification gates
+        run: |
+          go vet ./...
+          make test-go
+          make test-ext
+          npm install --global --no-audit --no-fund @futuretea/tea-guard@0.12.1
+          tea-guard check --all --format github
+          tea-guard test --format agent
+
+      - name: Build 5-platform zero-CGO binaries and stage npm packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          make npm-stage VERSION="$VERSION"
+          got_ver="$(./dist/bin/tea-ai-linux-x64-gnu --version)"
+          if [ "$got_ver" != "tea-ai $VERSION" ]; then
+            echo "error: binary version mismatch: got '$got_ver', want 'tea-ai $VERSION'" >&2
+            exit 1
+          fi
+          mkdir -p dist/release
+          for target in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
+            stage="$(mktemp -d)"
+            cp "dist/bin/tea-ai-$target" "$stage/tea-ai"
+            chmod 0755 "$stage/tea-ai"
+            cp LICENSE README.md "$stage/"
+            tar -C "$stage" -czf "dist/release/tea-ai_${VERSION}_${target}.tar.gz" tea-ai LICENSE README.md
+            rm -rf "$stage"
+          done
+          stage="$(mktemp -d)"
+          cp "dist/bin/tea-ai-win32-x64-msvc.exe" "$stage/tea-ai.exe"
+          cp LICENSE README.md "$stage/"
+          (cd "$stage" && zip -q "$GITHUB_WORKSPACE/dist/release/tea-ai_${VERSION}_win32-x64-msvc.zip" tea-ai.exe LICENSE README.md)
+          rm -rf "$stage"
+          (cd dist/release && sha256sum tea-ai_* > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          # Pack dist/npm as a POSIX tar.gz so upload-artifact@v4 ZIP never strips +x bits from platform binaries.
+          tar -C dist -czf dist/npm-staged.tar.gz npm
+
+      - name: Upload GitHub Release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release/
+          if-no-files-found: error
+
+      - name: Upload staged npm tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-staged
+          path: dist/npm-staged.tar.gz
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-and-verify.outputs.tag }}
+          PRERELEASE: ${{ needs.build-and-verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+          else
+            flags=(--generate-notes --title "$TAG")
+            if [ "$PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/release/* "${flags[@]}"
+          fi
+
+  publish-npm:
+    name: Publish npm Packages (Optional on NPM_TOKEN)
+    needs: [build-and-verify, publish-github-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download staged npm tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-staged
+          path: dist
+
+      - name: Extract, verify executable bits, and publish npm packages
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.build-and-verify.outputs.version }}
+          PRERELEASE: ${{ needs.build-and-verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tar -C dist -xzf dist/npm-staged.tar.gz
+          for bin in \
+            dist/npm/tea-ai-darwin-arm64/bin/tea-ai \
+            dist/npm/tea-ai-darwin-x64/bin/tea-ai \
+            dist/npm/tea-ai-linux-x64-gnu/bin/tea-ai \
+            dist/npm/tea-ai-linux-arm64-gnu/bin/tea-ai \
+            dist/npm/tea-ai/bin/tea-ai.mjs; do
+            chmod 0755 "$bin"
+            test -x "$bin"
+          done
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish (staged packages remain available in workflow artifacts)."
+            exit 0
+          fi
+          dist_tag="latest"
+          if [ "$PRERELEASE" = "true" ]; then
+            dist_tag="next"
+          fi
+          npmrc="$(mktemp)"
+          trap 'rm -f "$npmrc"' EXIT
+          chmod 0600 "$npmrc"
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$npmrc"
+
+          publish_one() {
+            dir="$1"
+            pkg="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).name)' "$dir/package.json")"
+            set +e
+            view_out="$(npm view "${pkg}@${VERSION}" version --userconfig "$npmrc" 2>&1)"
+            view_rc=$?
+            set -e
+            if [ "$view_rc" -eq 0 ] && [ "$(printf '%s' "$view_out" | tr -d '[:space:]')" = "$VERSION" ]; then
+              echo "Skipping already-published ${pkg}@${VERSION}"
+              return 0
+            fi
+            if ! printf '%s' "$view_out" | grep -Eqi 'E404|404 Not Found'; then
+              echo "error: failed to verify registry state for ${pkg}@${VERSION}: $view_out" >&2
+              return 1
+            fi
+            echo "Publishing ${pkg}@${VERSION} (tag=${dist_tag})..."
+            npm publish "$dir" --access public --tag "$dist_tag" --userconfig "$npmrc"
+          }
+
+          for pkgdir in \
+            dist/npm/tea-ai-darwin-arm64 \
+            dist/npm/tea-ai-darwin-x64 \
+            dist/npm/tea-ai-linux-x64-gnu \
+            dist/npm/tea-ai-linux-arm64-gnu \
+            dist/npm/tea-ai-win32-x64-msvc \
+            dist/npm/tea-ai; do
+            publish_one "$pkgdir"
+          done

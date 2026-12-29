@@ -60,9 +60,17 @@ guard: ## Run tea-guard full static contract check and rule fixture tests
 	tea-guard check --all --format agent
 	tea-guard test --format agent
 
-secrets: ## Scan working tree for leaked secrets via gitleaks
+secrets: ## Scan git history, staged index, and non-ignored working tree for leaked secrets via gitleaks
 	@command -v gitleaks >/dev/null 2>&1 || { echo "error: gitleaks not found on PATH" >&2; exit 1; }
-	gitleaks dir --redact .
+	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+		gitleaks git --redact --log-opts="--all" . && \
+		gitleaks git --redact --staged . && \
+		tmpdir=$$(mktemp -d) && trap 'rm -rf "$$tmpdir"' EXIT && \
+		git ls-files -z -co --exclude-standard | xargs -0 sh -c 'set -e; dst=$$1; shift; for f do [ -f "$$f" ] && [ ! -L "$$f" ] || continue; mkdir -p -- "$$dst/$$(dirname -- "$$f")" && cp -p -- "$$f" "$$dst/$$f"; done' _ "$$tmpdir" && \
+		(cd "$$tmpdir" && gitleaks dir --redact .); \
+	else \
+		gitleaks dir --redact .; \
+	fi
 
 test: vet test-go test-ext cross-check ## Run vet, race tests, extension tests, and cross-platform compile checks
 
