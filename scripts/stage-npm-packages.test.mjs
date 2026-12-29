@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { ALL_TARGETS, stageNpmPackages } from "../../scripts/stage-npm-packages.mjs";
+import { ALL_TARGETS, stageNpmPackages } from "./stage-npm-packages.mjs";
 
 test("stage-npm-packages produces 5-platform @futuretea/tea-ai packages with binary resolution, CLI shim, and extension import", async () => {
   const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tea-ai-npm-stage-")));

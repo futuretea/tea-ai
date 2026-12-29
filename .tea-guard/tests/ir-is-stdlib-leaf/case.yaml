@@ -1,0 +1,4 @@
+rule: graph/forbid/ir-is-stdlib-leaf
+fail_expect:
+  - file: internal/protocol/ir/bad_internal.go
+  - file: internal/protocol/ir/bad_third_party.go

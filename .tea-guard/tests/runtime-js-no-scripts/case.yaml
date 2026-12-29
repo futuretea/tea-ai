@@ -1,0 +1,4 @@
+rule: graph/forbid/runtime-js-no-scripts
+fail_expect:
+  - file: integrations/tea/bad.ts
+  - file: npm/tea-ai/bad.test.mjs

@@ -1,0 +1,4 @@
+rule: graph/forbid/protocol-ir-only-in-protocol
+fail_expect:
+  - file: internal/cli/bad.go
+  - file: internal/gateway/bad.go

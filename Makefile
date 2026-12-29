@@ -35,7 +35,7 @@ test-go: ## Run Go unit and integration tests with race detector
 	go test -race -count=1 ./...
 
 test-ext: ## Run @futuretea/tea extension and 5-platform npm packaging tests
-	node --test integrations/tea/tea-ai-ext.test.mjs npm/tea-ai/package.test.mjs
+	node --test integrations/tea/tea-ai-ext.test.mjs scripts/stage-npm-packages.test.mjs
 
 npm-stage: ## Build 5-platform zero-CGO binaries and stage npm packages into dist/npm (override VERSION=x.y.z)
 	@ver="$${VERSION:-0.1.0-dev}"; \

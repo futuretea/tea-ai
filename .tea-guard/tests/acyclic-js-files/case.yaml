@@ -1,0 +1,4 @@
+rule: graph/no-cycles
+fail_expect:
+  - rule_id: graph/no-cycles
+    message_contains: "(acyclic-js-files)"

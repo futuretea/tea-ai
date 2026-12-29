@@ -40,6 +40,12 @@ graph:
     - name: acyclic-packages
       paths: ["internal/**", "cmd/**"]
       granularity: dir
+    - name: acyclic-js-packages
+      paths: ["integrations/**", "npm/**", "scripts/**"]
+      granularity: dir
+    - name: acyclic-js-files
+      paths: ["integrations/**", "npm/**", "scripts/**"]
+      granularity: file
 
   forbid_imports:
     - name: no-cgo-sqlite-driver
@@ -91,9 +97,11 @@ graph:
         - "internal/protocol/ir/**"
       except_from:
         - "**/*_test.go"
-      to: ["internal/**"]
-      why: "Center Star-IR subpackage must remain a pure stdlib leaf decoupled from transport and gateway layers (CONTRACT.md)."
-      hint: "Keep internal/protocol/ir free of internal/ imports."
+      to:
+        - "internal/**"
+        - "*.*/**"
+      why: "Center Star-IR subpackage must remain a pure stdlib leaf decoupled from internal and third-party packages (CONTRACT.md)."
+      hint: "Keep internal/protocol/ir free of internal/ and third-party imports."
 
     - name: protocol-no-upper-layers
       from:
@@ -109,6 +117,18 @@ graph:
       why: "Protocol layer must remain decoupled from gateway, daemon, CLI, and UI layers (CONTRACT.md)."
       hint: "Pass resolved TargetSpec DTOs into internal/protocol from gateway."
 
+    - name: protocol-ir-only-in-protocol
+      from:
+        - "internal/**/*.go"
+        - "cmd/**/*.go"
+      except_from:
+        - "internal/protocol/**"
+        - "**/*_test.go"
+      to:
+        - "internal/protocol/ir/**"
+      why: "Only internal/protocol may import internal/protocol/ir directly; all other packages must use the internal/protocol facade (CONTRACT.md)."
+      hint: "Import internal/protocol facade types and functions instead of internal/protocol/ir."
+
     - name: gateway-no-interface-layers
       from:
         - "internal/gateway/**"
@@ -122,6 +142,17 @@ graph:
       why: "Gateway orchestration must not depend on CLI, daemon lifecycle, or Web UI layers (CONTRACT.md)."
       hint: "Inject lifecycle or presentation hooks from interface layer into gateway."
 
+    - name: webui-is-leaf
+      from:
+        - "internal/webui/**/*.go"
+      except_from:
+        - "**/*_test.go"
+      to:
+        - "internal/**"
+        - "*.*/**"
+      why: "internal/webui only embeds static assets with strict security headers and must not depend on internal or third-party Go packages (CONTRACT.md)."
+      hint: "Keep internal/webui self-contained using Go stdlib only."
+
     - name: interface-no-cmd
       from:
         - "internal/cli/**"
@@ -133,6 +164,15 @@ graph:
         - "cmd/**"
       why: "Interface packages must not import cmd/ entrypoints (CONTRACT.md)."
       hint: "Keep cmd/tea-ai as the top-level wiring entrypoint only."
+
+    - name: runtime-js-no-scripts
+      from:
+        - "integrations/**"
+        - "npm/**"
+      to:
+        - "scripts/**"
+      why: "Runtime extension and npm package templates must not depend on build or staging scripts (CONTRACT.md)."
+      hint: "Keep staging tests under scripts/ so dependency flows strictly from scripts/ to npm/ and integrations/."
 
 primitives:
   - name: private-dirs

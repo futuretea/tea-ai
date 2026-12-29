@@ -1,0 +1,4 @@
+rule: graph/forbid/webui-is-leaf
+fail_expect:
+  - file: internal/webui/bad_internal.go
+  - file: internal/webui/bad_third_party.go
