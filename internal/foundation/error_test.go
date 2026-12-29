@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
@@ -75,3 +78,53 @@ func TestWriteJSONEmitsSingleCleanDocument(t *testing.T) {
 		t.Fatalf("decoded = %+v", decoded)
 	}
 }
+
+func TestOutboundHTTPClientRefusesRedirectsAndFailsClosedOnBadProxy(t *testing.T) {
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/never", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	c := foundation.DefaultOutboundHTTPClient(2 * time.Second)
+	resp, err := c.Get(redir.URL)
+	if err != nil {
+		t.Fatalf("DefaultOutboundHTTPClient GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("DefaultOutboundHTTPClient followed redirect: status=%d, want 302", resp.StatusCode)
+	}
+
+	for _, bad := range []string{"ftp://proxy.invalid:21", "http://user:pass@proxy.invalid:8080", "http://", "http://:8080", "http://[]:8080"} {
+		if _, err := foundation.NewOutboundHTTPClient(foundation.HTTPClientOptions{ProxyURL: bad}); err == nil {
+			t.Fatalf("NewOutboundHTTPClient accepted invalid proxy_url %q", bad)
+		}
+	}
+	if _, err := foundation.NewOutboundHTTPClient(foundation.HTTPClientOptions{ProxyURL: "direct"}); err != nil {
+		t.Fatalf("NewOutboundHTTPClient(direct) failed: %v", err)
+	}
+
+	// Repeated DefaultOutboundHTTPClient calls must reuse shared default transport (Transport == nil)
+	// rather than allocating per-call idle transport pools.
+	c1 := foundation.DefaultOutboundHTTPClient(time.Second)
+	c2 := foundation.DefaultOutboundHTTPClient(2 * time.Second)
+	if c1.Transport != nil || c2.Transport != nil {
+		t.Fatalf("DefaultOutboundHTTPClient allocated per-call Transport: c1=%T c2=%T", c1.Transport, c2.Transport)
+	}
+
+	// Custom non-*http.Transport BaseTransport with proxy/limit override must fail closed
+	// instead of silently falling back to http.DefaultTransport.
+	customRT := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("custom rt")
+	})
+	if _, err := foundation.NewOutboundHTTPClient(foundation.HTTPClientOptions{
+		BaseTransport: customRT,
+		ProxyURL:      "direct",
+	}); err == nil {
+		t.Fatalf("non-*http.Transport BaseTransport with ProxyURL silently fell back instead of failing closed")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

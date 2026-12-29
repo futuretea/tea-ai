@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 	"github.com/futuretea/tea-ai/internal/store"
 )
@@ -121,7 +120,12 @@ func (h *Handler) tryCandidate(
 	}
 
 	h.stats.MarkProbed(cand.ID)
-	client := h.proxyPool.ClientFor(cand.ProxyURL)
+	client, clientErr := h.proxyPool.ClientFor(cand.ProxyURL)
+	if clientErr != nil {
+		dec := ClassifyTransportError("invalid_proxy_url")
+		h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, cfg.Routing, cand.DisableCooling)
+		return false, dec, protocol.AttemptOutcome{}, clientErr
+	}
 	hold := protocol.HoldOptions{
 		Enabled:                 hasNext,
 		BootstrapTimeout:        route.BootstrapTimeout,
@@ -137,13 +141,17 @@ func (h *Handler) tryCandidate(
 		return true, FailureDecision{}, outcome, ctxErr
 	}
 	dec := h.classifyOutcome(outcome, err, cfg.Routing)
-	h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, cfg.Routing, cand.DisableCooling)
+	h.recordCandidateCooldown(cand, seq, dec, cfg.Routing)
+	return false, dec, outcome, err
+}
+
+func (h *Handler) recordCandidateCooldown(cand Candidate, seq uint64, dec FailureDecision, rc config.RoutingConfig) {
+	h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, rc, cand.DisableCooling)
 	if !cand.DisableCooling && dec.ShouldCooldown() {
 		h.events.Publish(TelemetryEvent{
 			Type: "cooldown_change", Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Reason: dec.Reason,
 		})
 	}
-	return false, dec, outcome, err
 }
 
 func (h *Handler) finishCommittedAttempt(
@@ -331,19 +339,22 @@ func NewProxyPool(base *http.Client) *ProxyPool {
 	return &ProxyPool{base: base, clients: make(map[string]*http.Client)}
 }
 
-func (p *ProxyPool) ClientFor(proxyURL string) *http.Client {
-	key := normalizeProxyKey(proxyURL)
+func (p *ProxyPool) ClientFor(proxyURL string) (*http.Client, error) {
+	key := foundation.NormalizeProxyKey(proxyURL)
 	if key == "" {
-		return p.base
+		return p.base, nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if c, ok := p.clients[key]; ok {
-		return c
+		return c, nil
 	}
-	c := buildProxyClient(key)
+	c, err := foundation.NewOutboundHTTPClient(gatewayHTTPClientOptions(key))
+	if err != nil {
+		return nil, err
+	}
 	p.clients[key] = c
-	return c
+	return c, nil
 }
 
 func (p *ProxyPool) CloseIdleConnections() {
@@ -355,43 +366,12 @@ func (p *ProxyPool) CloseIdleConnections() {
 	p.base.CloseIdleConnections()
 }
 
-func normalizeProxyKey(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
+func gatewayHTTPClientOptions(proxyKey string) foundation.HTTPClientOptions {
+	return foundation.HTTPClientOptions{
+		ResponseHeaderTimeout: 120 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		ProxyURL:              proxyKey,
 	}
-	if strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
-		return "direct"
-	}
-	return trimmed
-}
-
-func buildProxyClient(key string) *http.Client {
-	tr := cloneBaseTransport()
-	if key == "direct" {
-		tr.Proxy = nil
-	} else if u, err := url.Parse(key); err == nil && u.Host != "" {
-		tr.Proxy = http.ProxyURL(u)
-	}
-	return &http.Client{
-		Transport:     tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-}
-
-func cloneBaseTransport() *http.Transport {
-	var tr *http.Transport
-	if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-		tr = def.Clone()
-	} else {
-		tr = &http.Transport{
-			Proxy: http.ProxyFromEnvironment, TLSHandshakeTimeout: 10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second, ForceAttemptHTTP2: true,
-		}
-	}
-	tr.MaxIdleConns = 128
-	tr.MaxIdleConnsPerHost = 64
-	tr.ResponseHeaderTimeout = 120 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
-	return tr
 }

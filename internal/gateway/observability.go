@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/protocol"
 	"github.com/futuretea/tea-ai/internal/store"
 )
 
@@ -238,11 +239,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	backlog, ch, unsub := h.events.Subscribe(lastID)
 	defer unsub()
 
-	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
+	protocol.WriteSSEHeaders(w, http.StatusOK)
 	rc := http.NewResponseController(w)
 
 	if writeSSEEvent(w, rc, 0, "snapshot", h.buildStatusSnapshot()) != nil {

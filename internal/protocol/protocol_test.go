@@ -466,3 +466,29 @@ func TestPassthroughOnlySkipsAnthropicTTLReplayAndRespectsDisabledBootstrapTimeo
 	}
 }
 
+func TestWriteSSEHeaders(t *testing.T) {
+	// 1. Missing Content-Type -> sets text/event-stream and X-Accel-Buffering: no.
+	r1 := httptest.NewRecorder()
+	WriteSSEHeaders(r1, http.StatusOK)
+	if r1.Code != http.StatusOK || r1.Header().Get("Content-Type") != "text/event-stream" || r1.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("default WriteSSEHeaders: code=%d ct=%q xab=%q", r1.Code, r1.Header().Get("Content-Type"), r1.Header().Get("X-Accel-Buffering"))
+	}
+
+	// 2. Preserves text/event-stream; charset=utf-8 while forcing X-Accel-Buffering: no over upstream yes.
+	r2 := httptest.NewRecorder()
+	r2.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	r2.Header().Set("X-Accel-Buffering", "yes")
+	WriteSSEHeaders(r2, http.StatusAccepted)
+	if r2.Code != http.StatusAccepted || r2.Header().Get("Content-Type") != "text/event-stream; charset=utf-8" || r2.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("preserve charset WriteSSEHeaders: code=%d ct=%q xab=%q", r2.Code, r2.Header().Get("Content-Type"), r2.Header().Get("X-Accel-Buffering"))
+	}
+
+	// 3. Non-SSE Content-Type (e.g., translated stream) is overwritten to text/event-stream.
+	r3 := httptest.NewRecorder()
+	r3.Header().Set("Content-Type", "application/json")
+	WriteSSEHeaders(r3, http.StatusOK)
+	if r3.Header().Get("Content-Type") != "text/event-stream" || r3.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("overwrite non-SSE WriteSSEHeaders: ct=%q xab=%q", r3.Header().Get("Content-Type"), r3.Header().Get("X-Accel-Buffering"))
+	}
+}
+

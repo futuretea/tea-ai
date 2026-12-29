@@ -287,7 +287,10 @@ func TestProxyPoolDirectBypassesEnvAndRefusesRedirect(t *testing.T) {
 	defer pool.CloseIdleConnections()
 
 	// direct client must bypass HTTP_PROXY and NOT follow 302 redirect.
-	directClient := pool.ClientFor("direct")
+	directClient, err := pool.ClientFor("direct")
+	if err != nil {
+		t.Fatalf("ClientFor(direct) failed: %v", err)
+	}
 	resp, err := directClient.Get(redirectTarget.URL)
 	if err != nil {
 		t.Fatalf("direct client GET failed: %v", err)
@@ -298,6 +301,9 @@ func TestProxyPoolDirectBypassesEnvAndRefusesRedirect(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("direct client followed redirect: status=%d, want 302", resp.StatusCode)
+	}
+	if _, err := pool.ClientFor("ftp://bad-proxy.invalid:21"); err == nil {
+		t.Fatalf("ClientFor accepted unsupported proxy scheme instead of failing closed")
 	}
 }
 

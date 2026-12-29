@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol/ir"
 )
 
@@ -66,11 +67,11 @@ func (hr *HeldResponse) WriteTo(w http.ResponseWriter) error {
 	}
 	copySanitizedResponseHeaders(w.Header(), hr.Headers, hr.IsSSE)
 	if hr.IsSSE {
-		w.Header().Set("X-Accel-Buffering", "no")
+		WriteSSEHeaders(w, hr.StatusCode)
 	} else {
 		w.Header().Set("Content-Length", strconv.Itoa(len(hr.Body)))
+		w.WriteHeader(hr.StatusCode)
 	}
-	w.WriteHeader(hr.StatusCode)
 	if len(hr.Body) == 0 {
 		return nil
 	}
@@ -206,7 +207,7 @@ func doUpstreamHTTP(ctx context.Context, r *http.Request, outBody []byte, spec T
 		return nil, err
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = foundation.DefaultOutboundHTTPClient(0)
 	}
 	return client.Do(req)
 }

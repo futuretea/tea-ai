@@ -180,6 +180,42 @@ primitives:
     why: "All SQLite databases must open through internal/store.Open to enforce anti-symlink, 0600 permissions, WAL, and busy_timeout (CONTRACT.md)."
     hint: "Use store.Open from internal/store."
 
+  - name: outbound-http-client
+    entry: "internal/foundation/httpclient.go"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "(?:[^*]\\bhttp\\.Client\\s*\\{|\\bhttp\\.Client\\{|\\bnew\\s*\\(\\s*http\\.Client\\s*\\)|\\bvar\\s+\\w+\\s+http\\.Client\\b|\\bhttp\\.(?:DefaultClient|Get|Post|PostForm|Head)\\b)"
+    message: "Direct http.Client construction or http.DefaultClient/Get/Post bypasses foundation.NewOutboundHTTPClient"
+    why: "All outbound HTTP clients must route through foundation.NewOutboundHTTPClient to enforce ErrUseLastResponse redirect refusal and fail-closed proxy_url parsing (CONTRACT.md)."
+    hint: "Use foundation.NewOutboundHTTPClient or foundation.DefaultOutboundHTTPClient."
+
+  - name: sse-response-headers
+    entry: "internal/protocol/passthrough.go"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "(?:\\.(?:Set|Add)\\s*\\(|\\[)\\s*[\"`](?i:content-type)[\"`][^\\n]*(?i:text/event-stream)"
+    message: "Direct text/event-stream Content-Type header bypasses protocol.WriteSSEHeaders"
+    why: "All SSE response headers must commit through protocol.WriteSSEHeaders so X-Accel-Buffering: no is unconditionally set behind reverse proxies (CONTRACT.md)."
+    hint: "Use protocol.WriteSSEHeaders from internal/protocol."
+
+  - name: trusted-proxy-cidr
+    entry: "internal/config/validate.go"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\b(?:netip\\.(?:Must)?ParsePrefix|net\\.ParseCIDR)\\s*\\("
+    message: "Direct CIDR parsing bypasses config.ParseTrustedProxyPrefix"
+    why: "All trusted proxy CIDR parsing must route through config.ParseTrustedProxyPrefix to reject /0 wildcards, broad IPv4-mapped CIDRs (<= /96), and IPv6 zones (CONTRACT.md)."
+    hint: "Use config.ParseTrustedProxyPrefix from internal/config."
+
+  - name: forwarded-ip-gate
+    entry: "internal/daemon/ipban.go"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "(?:\\.(?:Get|Values)\\s*\\(|\\[|\\bCanonicalMIMEHeaderKey\\s*\\()\\s*[\"`](?i:x-forwarded-for)[\"`]"
+    message: "Direct X-Forwarded-For read bypasses daemon trusted-proxy IP resolution"
+    why: "X-Forwarded-For may only be interpreted via internal/daemon/ipban.go rightmost-untrusted resolution after verifying TCP peer membership in trusted_proxies (CONTRACT.md)."
+    hint: "Use resolveClientIP in internal/daemon/ipban.go instead of reading X-Forwarded-For directly."
+
 pattern:
   rules:
     - id: safety/no-plaintext-credential-store
@@ -189,6 +225,14 @@ pattern:
       message: "Plaintext credential fallback store is forbidden (CONTRACT.md)."
       why: "Vault must fail closed when OS Keychain is unavailable and never fall back to plaintext storage."
       hint: "Use OS Keychain or explicit encrypted-file (Argon2id + XChaCha20-Poly1305)."
+
+    - id: safety/no-x-real-ip-trust
+      paths: ["internal/**/*.go", "cmd/**/*.go"]
+      exclude: ["**/*_test.go"]
+      regex: "(?:\\.(?:Get|Values)\\s*\\(|\\[|\\bCanonicalMIMEHeaderKey\\s*\\()\\s*[\"`](?i:x-real-ip)[\"`]"
+      message: "Reading X-Real-IP for auth or IP ban is forbidden (CONTRACT.md)."
+      why: "Dual-header X-Real-IP fallback allows IP-ban bypass behind XFF-only reverse proxies."
+      hint: "Rely exclusively on rightmost untrusted X-Forwarded-For in internal/daemon/ipban.go."
 
     - id: tea-ext-no-before-agent-start
       paths:

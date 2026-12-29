@@ -46,8 +46,7 @@ func (s *sseHoldState) commit() error {
 		s.bootTimer.Stop()
 	}
 	copySanitizedResponseHeaders(s.w.Header(), s.resp.Header, true)
-	s.w.Header().Set("X-Accel-Buffering", "no")
-	s.w.WriteHeader(s.resp.StatusCode)
+	WriteSSEHeaders(s.w, s.resp.StatusCode)
 	s.flushedOut = true
 	if s.buf.Len() > 0 {
 		if _, err := s.w.Write(s.buf.Bytes()); err != nil {

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
 var (
@@ -189,7 +191,7 @@ func forwardWithSSELimit(
 		return Result{}, err
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = foundation.DefaultOutboundHTTPClient(0)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -250,6 +252,17 @@ func isEventStream(contentType string) bool {
 	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
 
+// WriteSSEHeaders is the single repository gate for committing text/event-stream
+// responses. It guarantees a text/event-stream Content-Type and unconditionally
+// sets X-Accel-Buffering: no so reverse proxies (Nginx/Caddy) never buffer frames.
+func WriteSSEHeaders(w http.ResponseWriter, status int) {
+	if !isEventStream(w.Header().Get("Content-Type")) {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(status)
+}
+
 func relayBufferedResponse(w http.ResponseWriter, resp *http.Response, proto Protocol, sniffer *UsageSniffer, limit int) (bool, error) {
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
@@ -291,8 +304,7 @@ func relaySSEStreamDetail(
 	maxLine int,
 ) (time.Duration, bool, bool, error) {
 	copySanitizedResponseHeaders(w.Header(), resp.Header, true)
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(resp.StatusCode)
+	WriteSSEHeaders(w, resp.StatusCode)
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 

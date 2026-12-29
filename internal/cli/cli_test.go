@@ -636,3 +636,108 @@ func TestHotReloadRejectsAllowRemoteAndListenTopologyChange(t *testing.T) {
 		t.Fatalf("hot-reload trusted_proxies = %d, want 200", okResp.StatusCode)
 	}
 }
+
+func TestCLIDoctorDetectsReverseProxyAndPassthroughRiskWarnings(t *testing.T) {
+	home := t.TempDir()
+	riskyYAML := `version: 1
+server:
+  listen: 127.0.0.1:3435
+  allow_remote: true
+providers:
+  cpa-raw:
+    api_key: none
+    endpoints:
+      responses: http://127.0.0.1:8317/v1
+      anthropic: http://127.0.0.1:8317
+  magpie:
+    passthrough_only: true
+    api_key: none
+    endpoints:
+      anthropic: http://127.0.0.1:8787
+groups:
+  risky-group:
+    strategy: rotate
+    bootstrap_timeout_seconds: 15
+    members:
+      - magpie/claude-sonnet-4-6
+`
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(riskyYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("doctor --json exited %d stderr=%q", code, errBuf.String())
+	}
+	var rep struct {
+		Warnings []struct {
+			Code  string `json:"code"`
+			Scope string `json:"scope"`
+		} `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor JSON: %v (%s)", err, out.String())
+	}
+	codes := make(map[string]bool, len(rep.Warnings))
+	for _, w := range rep.Warnings {
+		codes[w.Code] = true
+	}
+	for _, want := range []string{
+		"reverse_proxy_missing_trusted_proxies",
+		"remote_safe_mode_auto",
+		"aggregator_missing_passthrough_only",
+		"passthrough_group_session_churn",
+		"passthrough_group_short_bootstrap",
+	} {
+		if !codes[want] {
+			t.Fatalf("doctor missing expected warning %q (got %+v)", want, rep.Warnings)
+		}
+	}
+
+	// Clean Scenario A config produces zero warnings.
+	cleanYAML := `version: 1
+server:
+  listen: 127.0.0.1:3435
+  allow_remote: true
+  trusted_proxies:
+    - 127.0.0.1/32
+  management_secret: ${MGMT_SECRET}
+providers:
+  cpa:
+    passthrough_only: true
+    api_key: none
+    endpoints:
+      responses: http://127.0.0.1:8317/v1
+      anthropic: http://127.0.0.1:8317
+groups:
+  safe-group:
+    strategy: order
+    bootstrap_timeout_seconds: -1
+    members:
+      - cpa/gpt-5.4
+`
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(cleanYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("clean doctor --json exited %d stderr=%q", code, errBuf.String())
+	}
+	var cleanRep struct {
+		Warnings []any `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &cleanRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(cleanRep.Warnings) != 0 {
+		t.Fatalf("clean Scenario A config emitted unexpected doctor warnings: %+v", cleanRep.Warnings)
+	}
+}

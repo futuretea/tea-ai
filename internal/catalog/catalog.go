@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
 )
 
@@ -88,12 +89,7 @@ type KeyResolver func(providerID string, p config.ProviderConfig) (string, error
 
 func NewService(homeDir string, client *http.Client) *Service {
 	if client == nil {
-		client = &http.Client{
-			Timeout: defaultFetchTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = foundation.DefaultOutboundHTTPClient(defaultFetchTimeout)
 	}
 	return &Service{
 		homeDir:      homeDir,

@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 
@@ -40,24 +39,15 @@ func validateErrorActionRule(idx int, rule ErrorActionRule) error {
 }
 
 func validateProxyURL(scope, raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
+	key := foundation.NormalizeProxyKey(raw)
+	if key == "" || key == "direct" {
 		return nil
 	}
-	if strings.Contains(trimmed, "@") {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("%q proxy_url must not embed credentials", scope))
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("%q has invalid proxy_url", scope))
-	}
-	if u.User != nil {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("%q proxy_url must not embed credentials", scope))
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("%q proxy_url has unsupported scheme %q", scope, u.Scheme))
+	if _, err := foundation.ParseProxyURL(key); err != nil {
+		if strings.Contains(err.Error(), "credentials") {
+			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("%q %s", scope, err.Error()))
+		}
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("%q %s", scope, err.Error()))
 	}
 	return nil
 }

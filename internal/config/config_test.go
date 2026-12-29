@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -505,6 +506,44 @@ groups:
 	if err := badBoot.Validate(); err == nil {
 		t.Fatalf("bootstrap_timeout_seconds=-2 accepted")
 	}
+}
+
+func FuzzParseTrustedProxyPrefix(f *testing.F) {
+	for _, seed := range []string{
+		"127.0.0.1", "::1", "127.0.0.1/32", "10.0.0.0/8", "0.0.0.0/0", "::/0",
+		"::ffff:0.0.0.0/96", "::ffff:127.0.0.1/128", "::ffff:0.0.0.0/1",
+		"::ffff:10.0.0.0/104", "fe80::1%eth0", "fe80::1%eth0/64", "", "not-an-ip",
+	} {
+		f.Add(seed)
+	}
+	v4Zero := netip.MustParseAddr("0.0.0.0")
+	v4Max := netip.MustParseAddr("255.255.255.255")
+	v6Zero := netip.MustParseAddr("::")
+	v6High := netip.MustParseAddr("ffff:ffff::1")
+	f.Fuzz(func(t *testing.T, raw string) {
+		p, err := config.ParseTrustedProxyPrefix(raw)
+		if err != nil {
+			return
+		}
+		if !p.IsValid() {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) returned invalid prefix", raw)
+		}
+		if p.Bits() <= 0 {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) accepted /0 wildcard: %v", raw, p)
+		}
+		if p.Addr().Zone() != "" {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) retained IPv6 zone: %v", raw, p)
+		}
+		if p.Addr().Is4In6() {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) failed to canonicalize 4-in-6: %v", raw, p)
+		}
+		if p != p.Masked() {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) not masked: %v", raw, p)
+		}
+		if (p.Contains(v4Zero) && p.Contains(v4Max)) || (p.Contains(v6Zero) && p.Contains(v6High)) {
+			t.Fatalf("ParseTrustedProxyPrefix(%q) trusted entire address space: %v", raw, p)
+		}
+	})
 }
 
 func FuzzParseKeyRef(f *testing.F) {

@@ -52,7 +52,7 @@ func fetchModelsFromDaemon(ctx context.Context, meta *daemon.Meta, refresh bool)
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := foundation.DefaultOutboundHTTPClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

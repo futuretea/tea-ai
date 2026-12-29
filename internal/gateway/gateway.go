@@ -14,6 +14,7 @@ import (
 
 	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 	"github.com/futuretea/tea-ai/internal/redact"
 	"github.com/futuretea/tea-ai/internal/store"
@@ -109,12 +110,11 @@ func NewHandler(opts Options) *Handler {
 }
 
 func newDefaultGatewayHTTPClient() *http.Client {
-	return &http.Client{
-		Transport: cloneBaseTransport(),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	c, err := foundation.NewOutboundHTTPClient(gatewayHTTPClientOptions(""))
+	if err != nil {
+		return foundation.DefaultOutboundHTTPClient(0)
 	}
+	return c
 }
 
 // Cooldown returns the live cooldown tracker for operational management.

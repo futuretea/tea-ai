@@ -43,7 +43,7 @@ func fetchHealth(ctx context.Context, meta *Meta) (*HealthStatus, error) {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := &http.Client{Timeout: probeTimeout}
+	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -82,7 +82,7 @@ func requestShutdown(ctx context.Context, meta *Meta) error {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := &http.Client{Timeout: probeTimeout}
+	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -125,7 +125,7 @@ func ReloadRunning(ctx context.Context, homeDir string) (bool, error) {
 		return false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.Token)
-	client := &http.Client{Timeout: probeTimeout}
+	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, err
@@ -166,7 +166,7 @@ func ResetCooldown(ctx context.Context, homeDir, provider, keyID, model string) 
 	}
 	req.Header.Set("Authorization", "Bearer "+meta.Token)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: probeTimeout}
+	client := foundation.DefaultOutboundHTTPClient(probeTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err

@@ -88,9 +88,7 @@ func runTop(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 		return err
 	}
 	ioCfg.Redactor.Add(meta.Token)
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := foundation.DefaultOutboundHTTPClient(0)
 	if *once || jsonMode {
 		return runTopOnce(ctx, client, meta, jsonMode, ioCfg.Stdout)
 	}
