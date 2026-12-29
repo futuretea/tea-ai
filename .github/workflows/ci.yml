@@ -68,4 +68,4 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/${GITLEAKS_ARCHIVE}" -o "/tmp/${GITLEAKS_ARCHIVE}"
           echo "${GITLEAKS_SHA256}  /tmp/${GITLEAKS_ARCHIVE}" | sha256sum -c -
           tar -xzf "/tmp/${GITLEAKS_ARCHIVE}" -C /tmp gitleaks
-          /tmp/gitleaks detect --source .
+          /tmp/gitleaks git --redact --log-opts="--all" .

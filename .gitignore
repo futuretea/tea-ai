@@ -10,5 +10,13 @@ coverage.*
 .DS_Store
 Thumbs.db
 
+# Local environment, runtime databases & dependencies
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+
 # Local design & planning docs
 /enhancements/

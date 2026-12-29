@@ -23,6 +23,8 @@
 ```bash
 # 从源码构建零 CGO 单二进制（需要 Go 1.26+）
 CGO_ENABLED=0 go build -o tea-ai ./cmd/tea-ai
+# 或直接通过 go install 安装到 GOBIN
+CGO_ENABLED=0 go install github.com/futuretea/tea-ai/cmd/tea-ai@latest
 
 # 初始化 ~/.tea-ai/config.yaml
 ./tea-ai init
@@ -136,7 +138,7 @@ tea-ai doctor
 | 本机 `daemon.json` token（仅 loopback 控制通道） | 允许（`can_mutate: true`） | 允许（无视 `safe_mode`） | 允许 | 允许（全局） | 允许 |
 | 远端 `management_secret`（`>= 16` 字符且非 `tea_sk_`） | 允许（`can_mutate: !safe_mode`） | 仅 `safe_mode: false` 允许（`safe_mode: true` 返回 403） | 401 | 401 | 401 |
 | `tea_sk_*`（`--role admin`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 允许 | 允许（全局） | 允许 |
-| `tea_sk_*`（`--role readonly`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 允许 | 允许（全局） | 403（不可推理） |
+| `tea_sk_*`（`--role readonly`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 允许 | 允许（全局） | `/v1/models` 允许；推理 403 |
 | `tea_sk_*`（`--role user`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 403 | 允许（仅自身） | 允许（受模型/限额约束） |
 
 - **本机 `/ui/` 登录**：在 Web UI 选择 `Local / Management` 模式，凭据取自 `0600` 权限的 `~/.tea-ai/daemon.json`（或 `$TEA_AI_HOME/daemon.json`）中的 `token` 字段；该 token 仅接受专用本机 loopback 控制通道。
@@ -183,4 +185,8 @@ make ci
 
 `make ci` 串联执行 `go vet`、`golangci-lint`（`bodyclose`/`exhaustive`/`staticcheck`/`errcheck`）、macOS/Linux/Windows 零 CGO 编译与测试编译、`go test -race -count=1 ./...`、Node.js 扩展与 5 平台 npm 打包测试、8 组 Fuzz 烟测、`tea-guard check --all` & `tea-guard test`（全部架构分层与安全原语门禁，零错误零警告）以及 `gitleaks` 密钥扫描。
 
-详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)。
+详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)；安全漏洞报告方式见 [SECURITY.md](./SECURITY.md)。
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

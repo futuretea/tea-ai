@@ -62,7 +62,7 @@ guard: ## Run tea-guard full static contract check and rule fixture tests
 
 secrets: ## Scan working tree for leaked secrets via gitleaks
 	@command -v gitleaks >/dev/null 2>&1 || { echo "error: gitleaks not found on PATH" >&2; exit 1; }
-	gitleaks detect --source . --no-git
+	gitleaks dir --redact .
 
 test: vet test-go test-ext cross-check ## Run vet, race tests, extension tests, and cross-platform compile checks
 
