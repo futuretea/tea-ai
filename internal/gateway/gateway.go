@@ -94,7 +94,7 @@ func NewHandler(opts Options) *Handler {
 		startedAt: nowFn(),
 		nowFn:     nowFn,
 		cooldown:  NewCooldownTrackerWithPersistence(opts.CooldownPath, opts.Now, opts.FlushInterval),
-		limiter:   NewUpstreamLimiter(nowFn),
+		limiter:   NewUpstreamLimiter(opts.Now),
 		router:    NewRouter(),
 		stats:     NewRoutingStats(nowFn),
 		affinity:  NewAffinityStore(opts.AffinityPath, nowFn, opts.FlushInterval),
@@ -365,7 +365,10 @@ func (h *Handler) currentConfig() *config.Config {
 }
 
 func (h *Handler) keyResolver() catalog.KeyResolver {
-	return func(_ string, p config.ProviderConfig) (string, error) {
+	return func(providerID string, p config.ProviderConfig) (string, error) {
+		if keys := p.EffectiveKeys(); len(keys) > 0 && h.cooldown.IsKeyHardBlocked(providerID, keys[0].ID) {
+			return "", errCatalogKeyQuarantined
+		}
 		sec, err := config.ResolveProviderKey(p, h.opts.Getenv, h.opts.VaultGet)
 		if err == nil && sec != "" && h.opts.Redactor != nil {
 			h.opts.Redactor.Add(sec)

@@ -40,17 +40,21 @@ var inboundCredentialHeaders = map[string]struct{}{
 }
 
 var proxyBoundaryStripHeaders = map[string]struct{}{
-	"forwarded":                        {},
-	"via":                              {},
-	"cdn-loop":                         {},
-	"x-real-ip":                        {},
-	"x-client-ip":                      {},
-	"x-original-forwarded-for":         {},
-	"true-client-ip":                   {},
-	strings.ToLower(SessionHeaderName): {},
-	"cookie":                           {},
-	"origin":                           {},
-	"referer":                          {},
+	"forwarded":                {},
+	"via":                      {},
+	"cdn-loop":                 {},
+	"x-real-ip":                {},
+	"x-client-ip":              {},
+	"x-original-forwarded-for": {},
+	"x-cluster-client-ip":      {},
+	"true-client-ip":           {},
+	"fastly-client-ip":         {},
+	"fly-client-ip":            {},
+	"x-azure-clientip":         {},
+	"x-arr-log-id":             {},
+	"cookie":                   {},
+	"origin":                   {},
+	"referer":                  {},
 }
 
 // ReadInboundBody enforces MaxInboundBodyBytes and transparently decompresses
@@ -164,12 +168,29 @@ func shouldStripRequestHeader(lower string, connTokens map[string]struct{}) bool
 	}
 }
 
+var proxyBoundaryHeaderPrefixes = []string{
+	"x-forwarded-",
+	"cf-",
+	"tailscale-",
+	"x-hc-",
+	"x-envoy-",
+	"x-proxy-",
+	"x-vercel-",
+	"x-fly-",
+	"x-railway-",
+	"x-render-",
+	"x-nginx-",
+	"x-tea-",
+	"sec-",
+}
+
 func hasProxyOrBrowserHeaderPrefix(lower string) bool {
-	return strings.HasPrefix(lower, "x-forwarded-") ||
-		strings.HasPrefix(lower, "cf-") ||
-		strings.HasPrefix(lower, "tailscale-") ||
-		strings.HasPrefix(lower, "x-hc-") ||
-		strings.HasPrefix(lower, "sec-")
+	for _, prefix := range proxyBoundaryHeaderPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func copySanitizedResponseHeaders(dst, src http.Header, dropContentLength bool) {

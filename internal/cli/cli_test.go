@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/cli"
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
@@ -974,5 +975,64 @@ func TestDetachedDaemonRejectsMalformedBootstrapFrame(t *testing.T) {
 	})
 	if code != foundation.ExitUsage || stdout.Len() != 0 {
 		t.Fatalf("malformed bootstrap frame exit=%d stdout=%q stderr=%q, want ExitUsage", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCLIProviderOutOfBoxAntiBanGuardrailsAndKeyLimitFlags(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), args, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+		if code != foundation.ExitOK {
+			t.Fatalf("tea-ai %v exited %d stderr=%q", args, code, errBuf.String())
+		}
+		return out.String()
+	}
+
+	run("init", "--json")
+
+	// 1. Coding Plan preset automatically gets safe defaults (conc=2, accounts_at_once=1, min_interval_ms=300).
+	kimiJSON := run("provider", "add", "kimi-code", "--api-key-env", "KIMI_KEY", "--json")
+	if !strings.Contains(kimiJSON, `"max_concurrency": 2`) || !strings.Contains(kimiJSON, `"accounts_at_once": 1`) || !strings.Contains(kimiJSON, `"min_interval_ms": 300`) {
+		t.Fatalf("kimi-code add missing out-of-box guardrails: %s", kimiJSON)
+	}
+
+	// 2. Local aggregator proxy auto-enables passthrough_only: true unless explicitly disabled.
+	cpaJSON := run("provider", "add", "cpa", "--no-auth", "--responses-url", "http://127.0.0.1:8317/v1", "--anthropic-url", "http://127.0.0.1:8317", "--json")
+	if !strings.Contains(cpaJSON, `"passthrough_only": true`) || !strings.Contains(cpaJSON, `"auto_passthrough_only": true`) {
+		t.Fatalf("local aggregator add did not auto-enable passthrough_only: %s", cpaJSON)
+	}
+	cpaOffJSON := run("provider", "add", "cpa-off", "--no-auth", "--passthrough-only=false", "--responses-url", "http://127.0.0.1:8317/v1", "--json")
+	if !strings.Contains(cpaOffJSON, `"passthrough_only": false`) {
+		t.Fatalf("explicit --passthrough-only=false was not respected: %s", cpaOffJSON)
+	}
+
+	// 3. provider key add supports tri-state --max-concurrency, --max-rpm, and --min-interval-ms.
+	run("provider", "key", "add", "kimi-code", "k2", "--api-key-env", "KIMI_KEY_2", "--max-concurrency", "1", "--max-rpm", "10", "--min-interval-ms", "500", "--json")
+	run("provider", "key", "add", "kimi-code", "k3", "--api-key-env", "KIMI_KEY_3", "--min-interval-ms", "0", "--json")
+
+	cfg, err := config.LoadFile(filepath.Join(home, "config.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if !cfg.Providers["cpa"].PassthroughOnly || cfg.Providers["cpa-off"].PassthroughOnly {
+		t.Fatalf("persisted passthrough_only mismatch: cpa=%v cpa-off=%v", cfg.Providers["cpa"].PassthroughOnly, cfg.Providers["cpa-off"].PassthroughOnly)
+	}
+	keys := cfg.Providers["kimi-code"].Effective().EffectiveKeys()
+	if len(keys) != 3 {
+		t.Fatalf("kimi-code keys = %+v, want 3", keys)
+	}
+	if keys[1].MaxConcurrency != 1 || keys[1].MaxRPM != 10 || keys[1].MinIntervalMs != 500 {
+		t.Fatalf("k2 tri-state limits mismatch: %+v", keys[1])
+	}
+	if keys[2].MaxConcurrency != 2 || keys[2].MinIntervalMs != 0 {
+		t.Fatalf("k3 tri-state override (inherit conc=2, disable min_interval_ms=0) mismatch: %+v", keys[2])
 	}
 }

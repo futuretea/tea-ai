@@ -53,7 +53,7 @@ func ParseUpstreamRetryDelay(status int, h http.Header, body []byte, now time.Ti
 			best = maxDuration(best, parseExhaustedBucketReset(h, "X-Ratelimit-Remaining-Tokens", "X-Ratelimit-Reset-Tokens", allowFallback, now))
 		}
 	}
-	if status == http.StatusTooManyRequests || status == 529 {
+	if status == 0 || status == http.StatusTooManyRequests || status == 529 {
 		best = maxDuration(best, parseBodyResetDelay(body, now))
 	}
 	return clampPositiveDuration(best)
@@ -286,7 +286,7 @@ func cryptoPositiveJitter(base time.Duration) time.Duration {
 }
 
 func isAccountDisabledBody(status int, lowerBody string) bool {
-	if status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusBadRequest {
+	if status != 0 && status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusBadRequest {
 		return false
 	}
 	return containsAny(lowerBody,
@@ -295,15 +295,21 @@ func isAccountDisabledBody(status int, lowerBody string) bool {
 		"account_suspended",
 		"user_suspended",
 		"service_suspended",
+		"consumer_suspended",
 		"account_disabled",
 		"account_deactivated",
 		"account_on_hold",
+		"account_banned",
+		"account_locked",
+		"access_terminated",
 		"claude.ai/restricted",
 		"organization has been disabled",
+		"organization_disabled",
 		"temporarily_suspended",
 		"account has been banned",
 		"blocked:suspended",
 		"security_policy_violated",
+		"quota_policy_violated",
 		"ineligible_account",
 		"subscription_sharing_user_not_eligible",
 		"token_revoked",
@@ -318,15 +324,36 @@ func isUpstreamTOSPoolPause(lowerBody string) bool {
 }
 
 func isRiskControlRefusal(status int, rawBody, lowerBody string) bool {
-	if status != http.StatusForbidden && status != http.StatusMethodNotAllowed {
+	if status != 0 && status != http.StatusForbidden && status != http.StatusMethodNotAllowed {
 		return false
 	}
-	if containsAny(lowerBody, "unusual activity", "unusual user activity", "blocked due to unusual") {
+	if containsAny(lowerBody,
+		"unusual activity",
+		"unusual user activity",
+		"blocked due to unusual",
+		"account flagged",
+		"suspicious activity",
+		"automated abuse",
+		"abuse detected",
+	) {
 		return true
 	}
 	code := extractJSONErrorCode(rawBody)
 	return (status == http.StatusMethodNotAllowed && code == "3012") ||
 		(status == http.StatusForbidden && code == "11140")
+}
+
+func isVendorRateLimitCode(rawBody string) bool {
+	switch extractJSONErrorCode(rawBody) {
+	case "1302", "1303", "1305":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVendorBillingCode(rawBody string) bool {
+	return extractJSONErrorCode(rawBody) == "1113"
 }
 
 func extractJSONErrorCode(rawBody string) string {

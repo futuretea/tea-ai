@@ -233,8 +233,8 @@ func validateKeySlot(providerID string, k KeyAccountConfig, seen map[string]stru
 }
 
 func validateProviderLimits(id string, p ProviderConfig) error {
-	if p.MaxConcurrency < 0 || p.MaxRPM < 0 || p.AccountsAtOnce < 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q max_concurrency, max_rpm, and accounts_at_once must be non-negative", id))
+	if p.MaxConcurrency < 0 || p.MaxRPM < 0 || p.AccountsAtOnce < 0 || p.MinIntervalMs < 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q max_concurrency, max_rpm, accounts_at_once, and min_interval_ms must be non-negative", id))
 	}
 	return nil
 }
@@ -243,8 +243,10 @@ func validateKeyLimits(providerID string, k KeyAccountConfig) error {
 	if k.Weight < 0 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q weight must be non-negative", providerID, k.ID))
 	}
-	if (k.MaxConcurrency != nil && *k.MaxConcurrency < 0) || (k.MaxRPM != nil && *k.MaxRPM < 0) {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q max_concurrency and max_rpm must be non-negative", providerID, k.ID))
+	if (k.MaxConcurrency != nil && *k.MaxConcurrency < 0) ||
+		(k.MaxRPM != nil && *k.MaxRPM < 0) ||
+		(k.MinIntervalMs != nil && *k.MinIntervalMs < 0) {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q max_concurrency, max_rpm, and min_interval_ms must be non-negative", providerID, k.ID))
 	}
 	return nil
 }

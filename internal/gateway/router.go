@@ -31,6 +31,7 @@ type Candidate struct {
 	MaxConcurrency   int
 	MaxRPM           int
 	AccountsAtOnce   int
+	MinIntervalMs    int
 	CostPerMTok      float64
 	UpstreamProtocol protocol.Protocol
 	Provider         config.ProviderConfig
@@ -140,14 +141,14 @@ func partitionByHealth(candidates []Candidate, cooldown *CooldownTracker) ([]Can
 
 	for i := range candidates {
 		c := candidates[i]
-		cooling, until, _, disabled := cooldown.IsCoolingDetailed(c.ProviderID, c.KeyID, c.ModelID)
+		cooling, until, _, disabled, noProbe := cooldown.coolingState(c.ProviderID, c.KeyID, c.ModelID)
 		if !cooling {
 			healthy = append(healthy, c)
 			continue
 		}
-		if disabled {
-			// Hard-quarantined accounts (TOS_VIOLATION / suspended / revoked) are never
-			// last-resort probed so banned credentials are not repeatedly hammered.
+		if disabled || noProbe {
+			// Hard-quarantined accounts (TOS/suspension, risk control, WAF, auth/billing,
+			// or explicit long-window quota exhaustion) are never last-resort probed.
 			continue
 		}
 		if earliest == nil || until.Before(earliestUntil) {

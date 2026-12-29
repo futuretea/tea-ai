@@ -2,16 +2,20 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
-// ProviderPreset defines built-in endpoint and auth header defaults for a
-// well-known API key provider or Coding Plan.
+// ProviderPreset defines built-in endpoint, auth header, and out-of-the-box
+// anti-ban guardrail defaults for a well-known API key provider or Coding Plan.
 type ProviderPreset struct {
-	ID         string
-	Name       string
-	AuthHeader string
-	Endpoints  EndpointsConfig
+	ID             string
+	Name           string
+	AuthHeader     string
+	Endpoints      EndpointsConfig
+	MaxConcurrency int
+	AccountsAtOnce int
+	MinIntervalMs  int
 }
 
 var builtinPresets = []ProviderPreset{
@@ -56,7 +60,10 @@ var builtinPresets = []ProviderPreset{
 			Chat:      "https://api.kimi.com/coding/v1",
 			Anthropic: "https://api.kimi.com/coding",
 		},
-		AuthHeader: "bearer",
+		AuthHeader:     "bearer",
+		MaxConcurrency: 2,
+		AccountsAtOnce: 1,
+		MinIntervalMs:  300,
 	},
 	{
 		ID:         "zhipu",
@@ -71,7 +78,10 @@ var builtinPresets = []ProviderPreset{
 			Chat:      "https://open.bigmodel.cn/api/coding/paas/v4",
 			Anthropic: "https://open.bigmodel.cn/api/anthropic",
 		},
-		AuthHeader: "bearer",
+		AuthHeader:     "bearer",
+		MaxConcurrency: 2,
+		AccountsAtOnce: 1,
+		MinIntervalMs:  300,
 	},
 	{
 		ID:         "ark",
@@ -80,10 +90,13 @@ var builtinPresets = []ProviderPreset{
 		AuthHeader: "bearer",
 	},
 	{
-		ID:         "ark-coding",
-		Name:       "Volcengine Ark Coding Plan",
-		Endpoints:  EndpointsConfig{Chat: "https://ark.cn-beijing.volces.com/api/coding/v3"},
-		AuthHeader: "bearer",
+		ID:             "ark-coding",
+		Name:           "Volcengine Ark Coding Plan",
+		Endpoints:      EndpointsConfig{Chat: "https://ark.cn-beijing.volces.com/api/coding/v3"},
+		AuthHeader:     "bearer",
+		MaxConcurrency: 2,
+		AccountsAtOnce: 1,
+		MinIntervalMs:  300,
 	},
 	{
 		ID:         "dashscope",
@@ -147,7 +160,54 @@ func (p ProviderConfig) Effective() ProviderConfig {
 	if !out.Endpoints.HasAny() {
 		out.Endpoints = preset.Endpoints
 	}
+	if out.MaxConcurrency == 0 && preset.MaxConcurrency > 0 {
+		out.MaxConcurrency = preset.MaxConcurrency
+	}
+	if out.AccountsAtOnce == 0 && preset.AccountsAtOnce > 0 {
+		out.AccountsAtOnce = preset.AccountsAtOnce
+	}
+	if out.MinIntervalMs == 0 && preset.MinIntervalMs > 0 {
+		out.MinIntervalMs = preset.MinIntervalMs
+	}
 	return out
+}
+
+// IsCodingPlanPreset reports whether preset is a rate-limit-sensitive Coding
+// Plan or subscription-style provider preset.
+func IsCodingPlanPreset(preset string) bool {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "kimi-code", "zhipu-coding", "ark-coding", "minimax", "dashscope":
+		return true
+	default:
+		return false
+	}
+}
+
+// LooksLikeLocalAggregator reports whether a custom (non-preset) provider
+// resembles a local subscription/aggregator proxy such as CLIProxyAPI or magpie.
+func LooksLikeLocalAggregator(id string, p ProviderConfig) bool {
+	if strings.TrimSpace(p.Preset) != "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(id))
+	if lower == "cpa" || strings.Contains(lower, "cliproxy") || strings.Contains(lower, "magpie") {
+		return true
+	}
+	all := p.Endpoints.All()
+	hasLoopback := false
+	for _, raw := range all {
+		if !IsLoopbackEndpoint(raw) {
+			continue
+		}
+		hasLoopback = true
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil {
+			switch u.Port() {
+			case "8317", "8318", "4000", "4096":
+				return true
+			}
+		}
+	}
+	return hasLoopback && len(all) >= 2
 }
 
 // HasAny reports whether at least one protocol endpoint URL is configured.
@@ -246,6 +306,7 @@ func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
 			DisableCooling: defaultDisableCooling,
 			MaxConcurrency: p.MaxConcurrency,
 			MaxRPM:         p.MaxRPM,
+			MinIntervalMs:  p.MinIntervalMs,
 		})
 	}
 	for _, k := range p.Keys {
@@ -279,6 +340,7 @@ func resolveEffectiveKeySlot(p ProviderConfig, k KeyAccountConfig, defaultDisabl
 		DisableCooling: disableCooling,
 		MaxConcurrency: resolveOptInt(k.MaxConcurrency, p.MaxConcurrency),
 		MaxRPM:         resolveOptInt(k.MaxRPM, p.MaxRPM),
+		MinIntervalMs:  resolveOptInt(k.MinIntervalMs, p.MinIntervalMs),
 	}
 }
 

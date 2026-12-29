@@ -164,13 +164,13 @@ func handleCrossProtocolBuffered2xx(
 				},
 			}, nil
 		}
-		return commitBufferedOutcome(committer, resp, clientBody, "application/json", true, true, Usage{}, start)
+		return commitBufferedOutcome(committer, resp, clientBody, "application/json", true, true, payload, Usage{}, start)
 	}
 	translated, usage, err := ir.TranslateResponse(spec.EffectiveUpstreamProtocol(), spec.Protocol, payload, spec.UpstreamModel)
 	if err != nil {
 		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
 	}
-	return commitBufferedOutcome(committer, resp, translated, "application/json", true, false, usage, start)
+	return commitBufferedOutcome(committer, resp, translated, "application/json", true, false, nil, usage, start)
 }
 
 func handleNativeBuffered2xx(
@@ -195,7 +195,11 @@ func handleNativeBuffered2xx(
 			},
 		}, nil
 	}
-	return commitBufferedOutcome(committer, resp, patched, "", changed, inlineErr, sniffer.Usage(), start)
+	var errBody []byte
+	if inlineErr {
+		errBody = patched
+	}
+	return commitBufferedOutcome(committer, resp, patched, "", changed, inlineErr, errBody, sniffer.Usage(), start)
 }
 
 func commitBufferedOutcome(
@@ -204,6 +208,7 @@ func commitBufferedOutcome(
 	body []byte,
 	contentType string,
 	dropContentLength, inlineErr bool,
+	inlineErrBody []byte,
 	usage Usage,
 	start time.Time,
 ) (AttemptOutcome, error) {
@@ -212,7 +217,8 @@ func commitBufferedOutcome(
 	return AttemptOutcome{
 		Result: Result{
 			StatusCode: resp.StatusCode, HeadersWritten: committed,
-			InlineErrorSeen: inlineErr, Usage: usage, Duration: time.Since(start),
+			InlineErrorSeen: inlineErr, InlineErrorBody: CapInlineErrorBody(inlineErrBody),
+			Usage: usage, Duration: time.Since(start),
 		},
 		Committed: committed, InlineError: inlineErr,
 	}, writeErr

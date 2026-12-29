@@ -5,8 +5,6 @@ import (
 	"errors"
 	"sync"
 	"time"
-
-	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
 const (
@@ -28,11 +26,13 @@ type Target struct {
 	MaxConcurrency int
 	MaxRPM         int
 	AccountsAtOnce int
+	MinInterval    time.Duration
 }
 
 type keyState struct {
-	inFlight int
-	rpmTimes []time.Time
+	inFlight    int
+	rpmTimes    []time.Time
+	nextAllowed time.Time
 }
 
 type waiter struct {
@@ -62,23 +62,53 @@ func (l *Lease) Release() {
 	}
 }
 
-// Limiter enforces per-key max_concurrency, per-key sliding 61s max_rpm, and
+// Limiter enforces per-key max_concurrency, per-key sliding 61s max_rpm,
+// per-key minimum request interval pacing (with jitter), and
 // per-(provider, normalizedProxyURL) accounts_at_once active key caps.
 // Saturated keys are immediately bypassed for ready siblings; when every viable
 // target is saturated, callers wait in strict FIFO order up to queueTimeout.
 type Limiter struct {
 	mu           sync.Mutex
 	nowFn        func() time.Time
+	jitterFn     func(time.Duration) time.Duration
 	keys         map[string]*keyState
 	egressActive map[string]map[string]int
 	waiters      []*waiter
+	windowTimer  *time.Timer
+	windowAt     time.Time
+	windowGen    uint64
 }
 
 func New(nowFn func() time.Time) *Limiter {
+	var jitter func(time.Duration) time.Duration
 	if nowFn == nil {
 		nowFn = time.Now
+		jitter = cryptoPacingJitter
 	}
-	return &Limiter{nowFn: nowFn, keys: make(map[string]*keyState), egressActive: make(map[string]map[string]int)}
+	return &Limiter{
+		nowFn:        nowFn,
+		jitterFn:     jitter,
+		keys:         make(map[string]*keyState),
+		egressActive: make(map[string]map[string]int),
+	}
+}
+
+// SetJitterFunc configures a custom pacing jitter hook (nil disables jitter).
+func (l *Limiter) SetJitterFunc(fn func(time.Duration) time.Duration) {
+	l.mu.Lock()
+	l.jitterFn = fn
+	l.mu.Unlock()
+}
+
+// HasJitter reports whether pacing jitter is enabled on this limiter.
+func (l *Limiter) HasJitter() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	has := l.jitterFn != nil
+	l.mu.Unlock()
+	return has
 }
 
 // Acquire returns the index of the first immediately eligible target in targets,
@@ -110,14 +140,16 @@ func (l *Limiter) Acquire(
 	}
 	w := &waiter{targets: append([]Target(nil), targets...), done: make(chan struct{}), index: -1}
 	l.waiters = append(l.waiters, w)
+	l.rearmWindowTimerLocked(now)
 	l.mu.Unlock()
 	return l.waitForLease(ctx, w, queueTimeout)
 }
 
-// AcquireRPMSlot enforces per-key max_rpm for subsequent turns on an already-
-// open WebSocket connection without double-counting concurrency/accounts_at_once.
+// AcquireRPMSlot enforces per-key max_rpm and min_interval pacing for
+// subsequent turns on an already-open WebSocket connection without
+// double-counting concurrency/accounts_at_once.
 func (l *Limiter) AcquireRPMSlot(ctx context.Context, t Target, queueTimeout time.Duration) (time.Duration, error) {
-	if l == nil || t.MaxRPM <= 0 {
+	if l == nil || (t.MaxRPM <= 0 && t.MinInterval <= 0) {
 		return 0, nil
 	}
 	if queueTimeout <= 0 {
@@ -128,69 +160,54 @@ func (l *Limiter) AcquireRPMSlot(ctx context.Context, t Target, queueTimeout tim
 
 	k := keyID(t.ProviderID, t.KeyID)
 	for {
-		l.mu.Lock()
-		now := l.nowFn()
-		l.dispatchWaitersLocked(now)
-		st := l.ensureKeyLocked(k)
-		pruneRPM(st, now)
-		if len(st.rpmTimes) < t.MaxRPM {
-			st.rpmTimes = append(st.rpmTimes, now)
-			l.mu.Unlock()
+		waitDur, ok := l.tryAcquireTurnSlot(k, t)
+		if ok {
 			return 0, nil
 		}
-		waitDur := max(st.rpmTimes[0].Add(rpmWindowSize).Sub(now), time.Millisecond)
-		l.mu.Unlock()
-
-		rpmTimer := time.NewTimer(waitDur)
+		winTimer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
-			rpmTimer.Stop()
+			winTimer.Stop()
 			return 0, ctx.Err()
 		case <-deadline.C:
-			rpmTimer.Stop()
+			winTimer.Stop()
 			return clampRetryAfter(waitDur), ErrCapacity
-		case <-rpmTimer.C:
+		case <-winTimer.C:
 		}
 	}
+}
+
+func (l *Limiter) tryAcquireTurnSlot(k string, t Target) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.nowFn()
+	l.dispatchWaitersLocked(now)
+	st := l.ensureKeyLocked(k)
+	if waitDur := l.targetWindowWaitLocked(t, now); waitDur > 0 {
+		return waitDur, false
+	}
+	if t.MaxRPM > 0 {
+		st.rpmTimes = append(st.rpmTimes, now)
+	}
+	if t.MinInterval > 0 {
+		st.nextAllowed = l.nextPacingDeadline(now, t.MinInterval)
+	}
+	l.rearmWindowTimerLocked(now)
+	return 0, true
 }
 
 func (l *Limiter) waitForLease(ctx context.Context, w *waiter, queueTimeout time.Duration) (int, *Lease, time.Duration, error) {
 	deadline := time.NewTimer(queueTimeout)
 	defer deadline.Stop()
 
-	for {
-		rpmTimer, rpmCh := l.armNextRPMTimer(w.targets)
-		select {
-		case <-w.done:
-			stopTimer(rpmTimer)
-			return w.index, w.lease, 0, nil
-		case <-rpmCh:
-			l.mu.Lock()
-			l.dispatchWaitersLocked(l.nowFn())
-			assigned := w.assigned
-			l.mu.Unlock()
-			if assigned {
-				return w.index, w.lease, 0, nil
-			}
-		case <-ctx.Done():
-			stopTimer(rpmTimer)
-			return l.abortWaiter(w, ctx.Err())
-		case <-deadline.C:
-			stopTimer(rpmTimer)
-			return l.timeoutWaiter(w)
-		}
+	select {
+	case <-w.done:
+		return w.index, w.lease, 0, nil
+	case <-ctx.Done():
+		return l.abortWaiter(w, ctx.Err())
+	case <-deadline.C:
+		return l.timeoutWaiter(w)
 	}
-}
-
-func (l *Limiter) armNextRPMTimer(targets []Target) (*time.Timer, <-chan time.Time) {
-	l.mu.Lock()
-	waitDur := l.earliestRPMWaitLocked(targets, l.nowFn())
-	l.mu.Unlock()
-	if waitDur <= 0 {
-		return nil, nil
-	}
-	t := time.NewTimer(waitDur)
-	return t, t.C
 }
 
 func (l *Limiter) abortWaiter(w *waiter, cause error) (int, *Lease, time.Duration, error) {
@@ -200,6 +217,7 @@ func (l *Limiter) abortWaiter(w *waiter, cause error) (int, *Lease, time.Duratio
 		l.releaseLocked(w.lease)
 	} else {
 		l.removeWaiterLocked(w)
+		l.rearmWindowTimerLocked(l.nowFn())
 	}
 	return -1, nil, 0, cause
 }
@@ -211,7 +229,9 @@ func (l *Limiter) timeoutWaiter(w *waiter) (int, *Lease, time.Duration, error) {
 		return w.index, w.lease, 0, nil
 	}
 	l.removeWaiterLocked(w)
-	return -1, nil, clampRetryAfter(l.earliestRPMWaitLocked(w.targets, l.nowFn())), ErrCapacity
+	now := l.nowFn()
+	l.rearmWindowTimerLocked(now)
+	return -1, nil, clampRetryAfter(l.earliestWindowWaitLocked(w.targets, now)), ErrCapacity
 }
 
 func (l *Limiter) release(lease *Lease) {
@@ -263,6 +283,7 @@ func (l *Limiter) dispatchWaitersLocked(now time.Time) {
 	}
 	clear(l.waiters[len(kept):])
 	l.waiters = kept
+	l.rearmWindowTimerLocked(now)
 }
 
 func (l *Limiter) tryAcquireAnyLocked(targets []Target, now time.Time) (int, *Lease, bool) {
@@ -300,6 +321,9 @@ func (l *Limiter) canAcquireLocked(t Target, st *keyState, egress string, now ti
 			return false
 		}
 	}
+	if t.MinInterval > 0 && now.Before(st.nextAllowed) {
+		return false
+	}
 	return true
 }
 
@@ -318,29 +342,10 @@ func (l *Limiter) recordAcquireLocked(t Target, st *keyState, k, egress string, 
 	if t.MaxRPM > 0 {
 		st.rpmTimes = append(st.rpmTimes, now)
 	}
-	return &Lease{limiter: l, keyID: k, egressKey: egress, slotID: t.KeyID, hasEgress: hasEgress}
-}
-
-func (l *Limiter) earliestRPMWaitLocked(targets []Target, now time.Time) time.Duration {
-	var best time.Duration
-	for _, t := range targets {
-		if t.MaxRPM <= 0 {
-			continue
-		}
-		st := l.keys[keyID(t.ProviderID, t.KeyID)]
-		if st == nil {
-			continue
-		}
-		pruneRPM(st, now)
-		if len(st.rpmTimes) < t.MaxRPM {
-			continue
-		}
-		wait := max(st.rpmTimes[0].Add(rpmWindowSize).Sub(now), time.Millisecond)
-		if best == 0 || wait < best {
-			best = wait
-		}
+	if t.MinInterval > 0 {
+		st.nextAllowed = l.nextPacingDeadline(now, t.MinInterval)
 	}
-	return best
+	return &Lease{limiter: l, keyID: k, egressKey: egress, slotID: t.KeyID, hasEgress: hasEgress}
 }
 
 func (l *Limiter) ensureKeyLocked(k string) *keyState {
@@ -360,37 +365,5 @@ func (l *Limiter) removeWaiterLocked(target *waiter) {
 			l.waiters = l.waiters[:len(l.waiters)-1]
 			return
 		}
-	}
-}
-
-func pruneRPM(st *keyState, now time.Time) {
-	cutoff := now.Add(-rpmWindowSize)
-	idx := 0
-	for idx < len(st.rpmTimes) && !st.rpmTimes[idx].After(cutoff) {
-		idx++
-	}
-	if idx > 0 {
-		copy(st.rpmTimes, st.rpmTimes[idx:])
-		st.rpmTimes = st.rpmTimes[:len(st.rpmTimes)-idx]
-	}
-}
-
-func keyID(provider, slot string) string            { return provider + "\x00" + slot }
-func egressID(provider, proxy string) string        { return provider + "\x00" + foundation.NormalizeProxyKey(proxy) }
-func targetLimited(t Target) bool                   { return t.MaxConcurrency > 0 || t.MaxRPM > 0 || t.AccountsAtOnce > 0 }
-func clampRetryAfter(w time.Duration) time.Duration { return min(max(w, time.Second), 60*time.Second) }
-
-func anyTargetLimited(targets []Target) bool {
-	for _, t := range targets {
-		if targetLimited(t) {
-			return true
-		}
-	}
-	return false
-}
-
-func stopTimer(t *time.Timer) {
-	if t != nil {
-		t.Stop()
 	}
 }

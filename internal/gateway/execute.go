@@ -56,18 +56,8 @@ func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboun
 	sessionID, withinTurn := sessionSignalFromSignals(in.Signals)
 	isAux := isTokenCountSuffix(in.Suffix)
 	sess := &attemptSession{
-		h:            h,
-		w:            w,
-		r:            r,
-		in:           in,
-		cfg:          cfg,
-		route:        route,
-		caller:       caller,
-		sessionID:    sessionID,
-		resv:         resv,
-		estTokens:    estTokens,
-		estUSD:       estUSD,
-		isTokenCount: isAux,
+		h: h, w: w, r: r, in: in, cfg: cfg, route: route, caller: caller,
+		sessionID: sessionID, resv: resv, estTokens: estTokens, estUSD: estUSD, isTokenCount: isAux,
 	}
 	defer sess.settle()
 
@@ -82,7 +72,7 @@ func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboun
 		ordered = h.router.Order(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
 	}
 	if len(ordered) == 0 {
-		writeJSONError(w, http.StatusServiceUnavailable, "routing_error", "no available upstream candidates")
+		h.writeNoAvailableCandidates(w, route.Candidates)
 		return
 	}
 
@@ -266,7 +256,7 @@ func (s *attemptSession) finishCommitted(cand Candidate, seq uint64, res protoco
 	totalTokens := usageTokens(res.Usage)
 	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, res.Usage)
 	if err != nil {
-		s.finishCommittedError(cand, res, totalTokens, costUSD)
+		s.finishCommittedError(cand, seq, res, totalTokens, costUSD)
 		return
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 || res.InlineErrorSeen {
@@ -285,12 +275,17 @@ func (s *attemptSession) finishCommitted(cand Candidate, seq uint64, res protoco
 	}
 }
 
-func (s *attemptSession) finishCommittedError(cand Candidate, res protocol.Result, totalTokens int64, costUSD float64) {
+func (s *attemptSession) finishCommittedError(cand Candidate, seq uint64, res protocol.Result, totalTokens int64, costUSD float64) {
 	// Prevent abort-before-[DONE] budget bypass: settle observed usage or conservative input estimate.
 	s.actualTokens = max(totalTokens, s.estTokens)
 	s.actualUSD = maxFloat(costUSD, s.estUSD)
 	canceled := s.r.Context().Err() != nil
 	reason := "stream_error"
+	if res.InlineErrorSeen && !s.isTokenCount {
+		dec := s.h.classifyInlineStreamFailure(res.InlineErrorBody, "inline_stream_error", s.cfg.Routing)
+		s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+		reason = dec.Reason
+	}
 	if canceled {
 		reason = "client_canceled"
 	}
@@ -305,9 +300,10 @@ func (s *attemptSession) finishCommittedNonOK(cand Candidate, seq uint64, res pr
 	s.actualUSD = costUSD
 	reason := "upstream_error"
 	if res.InlineErrorSeen {
-		reason = "inline_stream_error"
+		dec := s.h.classifyInlineStreamFailure(res.InlineErrorBody, "inline_stream_error", s.cfg.Routing)
+		reason = dec.Reason
 		if !s.isTokenCount {
-			s.h.recordCandidateCooldown(cand, seq, ClassifyTransportError(reason), s.cfg.Routing)
+			s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
 		}
 	}
 	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount)

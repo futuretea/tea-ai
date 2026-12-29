@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
 
-	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
@@ -137,13 +135,7 @@ func checkProviderDoctorWarnings(cfg *config.Config) []doctorWarning {
 }
 
 func checkAggregatorPassthroughWarning(id string, p config.ProviderConfig) (doctorWarning, bool) {
-	if p.PassthroughOnly || strings.TrimSpace(p.Preset) != "" {
-		return doctorWarning{}, false
-	}
-	isNamedProxy := isLikelyAggregatorID(id)
-	isMultiLoopback := hasLoopbackEndpoint(p.Endpoints) && len(catalog.NativeEndpointsFor(p.Endpoints)) >= 2
-	isKnownPort := hasKnownAggregatorLoopbackPort(p.Endpoints)
-	if !isNamedProxy && !isMultiLoopback && !isKnownPort {
+	if p.PassthroughOnly || !config.LooksLikeLocalAggregator(id, p) {
 		return doctorWarning{}, false
 	}
 	return doctorWarning{
@@ -155,7 +147,7 @@ func checkAggregatorPassthroughWarning(id string, p config.ProviderConfig) (doct
 }
 
 func checkSharedEgressWarning(id string, p config.ProviderConfig) (doctorWarning, bool) {
-	if !p.PassthroughOnly && !isCodingPlanPreset(p.Preset) {
+	if !p.PassthroughOnly && !config.IsCodingPlanPreset(p.Preset) {
 		return doctorWarning{}, false
 	}
 	if p.AccountsAtOnce > 0 && p.AccountsAtOnce <= 2 {
@@ -238,53 +230,13 @@ func isRotatingStrategy(strat string) bool {
 	return strat == "rotate" || strat == "weight"
 }
 
-func isLikelyAggregatorID(id string) bool {
-	lower := strings.ToLower(strings.TrimSpace(id))
-	return lower == "cpa" || strings.Contains(lower, "cliproxy") || strings.Contains(lower, "magpie")
-}
-
-func hasKnownAggregatorLoopbackPort(ep config.EndpointsConfig) bool {
-	for _, raw := range ep.All() {
-		if !config.IsLoopbackEndpoint(raw) {
-			continue
-		}
-		u, err := url.Parse(strings.TrimSpace(raw))
-		if err != nil {
-			continue
-		}
-		switch u.Port() {
-		case "8317", "8318", "4000", "4096":
-			return true
-		}
-	}
-	return false
-}
-
-func isCodingPlanPreset(preset string) bool {
-	switch strings.ToLower(strings.TrimSpace(preset)) {
-	case "kimi-code", "zhipu-coding", "ark-coding", "minimax", "dashscope":
-		return true
-	default:
-		return false
-	}
-}
-
 func groupHasCodingPlanMember(g config.RouteGroupConfig, providers map[string]config.ProviderConfig) bool {
 	for _, member := range g.Members {
 		gm, err := config.ParseGroupMember(member)
 		if err != nil {
 			continue
 		}
-		if p, exists := providers[gm.ProviderID]; exists && p.IsEnabled() && isCodingPlanPreset(p.Preset) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasLoopbackEndpoint(ep config.EndpointsConfig) bool {
-	for _, raw := range ep.All() {
-		if config.IsLoopbackEndpoint(raw) {
+		if p, exists := providers[gm.ProviderID]; exists && p.IsEnabled() && config.IsCodingPlanPreset(p.Preset) {
 			return true
 		}
 	}

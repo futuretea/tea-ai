@@ -31,6 +31,7 @@ type cooldownRecord struct {
 	backoffLevel int
 	reason       string
 	disabled     bool
+	noProbe      bool
 	cooledSeq    uint64
 	recoveredSeq uint64
 }
@@ -43,6 +44,7 @@ type CooldownStatus struct {
 	Model        string    `json:"model,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
 	Disabled     bool      `json:"disabled,omitempty"`
+	NoProbe      bool      `json:"no_probe,omitempty"`
 	BackoffLevel int       `json:"backoff_level"`
 	Until        time.Time `json:"until"`
 }
@@ -77,12 +79,7 @@ func NewCooldownTrackerWithPersistence(path string, nowFn func() time.Time, flus
 	if flushInterval <= 0 {
 		flushInterval = defaultCooldownFlush
 	}
-	c := &CooldownTracker{
-		nowFn:    nowFn,
-		jitterFn: jitter,
-		byKey:    make(map[string]*cooldownRecord),
-		byModel:  make(map[string]*cooldownRecord),
-	}
+	c := &CooldownTracker{nowFn: nowFn, jitterFn: jitter, byKey: make(map[string]*cooldownRecord), byModel: make(map[string]*cooldownRecord)}
 	c.loadFromDisk(path)
 	c.persister = newDebouncedJSONFile(path, flushInterval, c.marshalDirty, c.restoreDirty)
 	return c
@@ -110,36 +107,33 @@ func (c *CooldownTracker) IsCooling(provider, keyID, model string) (bool, time.T
 // IsCoolingDetailed reports whether the given (provider, keyID, model) is
 // cooled and whether it is hard-quarantined due to account suspension/TOS.
 func (c *CooldownTracker) IsCoolingDetailed(provider, keyID, model string) (bool, time.Time, string, bool) {
+	cooling, until, reason, disabled, _ := c.coolingState(provider, keyID, model)
+	return cooling, until, reason, disabled
+}
+
+func (c *CooldownTracker) coolingState(provider, keyID, model string) (bool, time.Time, string, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.nowFn()
 
 	var latest time.Time
 	var reason string
-	var disabled bool
+	var disabled, noProbe bool
 	if rec := c.byKey[keyScopeKey(provider, keyID)]; rec != nil && now.Before(rec.until) {
-		latest = rec.until
-		reason = rec.reason
-		disabled = rec.disabled
+		latest, reason, disabled, noProbe = rec.until, rec.reason, rec.disabled, rec.noProbe || rec.disabled
 	}
 	if rec := c.byModel[modelScopeKey(provider, keyID, model)]; rec != nil && now.Before(rec.until) {
 		if rec.until.After(latest) {
-			latest = rec.until
-			reason = rec.reason
+			latest, reason = rec.until, rec.reason
 		}
 		disabled = disabled || rec.disabled
+		noProbe = noProbe || rec.noProbe || rec.disabled
 	}
-	return !latest.IsZero(), latest, reason, disabled
+	return !latest.IsZero(), latest, reason, disabled, noProbe
 }
 
 // RecordFailure applies a failure decision using monotonic ExecutionSeq watermarks.
-func (c *CooldownTracker) RecordFailure(
-	provider, keyID, model string,
-	seq uint64,
-	decision FailureDecision,
-	rc config.RoutingConfig,
-	disableCooling bool,
-) {
+func (c *CooldownTracker) RecordFailure(provider, keyID, model string, seq uint64, decision FailureDecision, rc config.RoutingConfig, disableCooling bool) {
 	if disableCooling || !decision.ShouldCooldown() {
 		return
 	}
@@ -170,36 +164,33 @@ func (c *CooldownTracker) RecordFailure(
 	c.markDirtyLocked()
 }
 
+func minSameWindowFloor(kind CooldownKind) time.Duration {
+	switch kind {
+	case KindDisabled:
+		return disabledAccountCooldown
+	case KindAuthBilling:
+		return defaultAuthBillingFloor
+	default:
+		return 0
+	}
+}
+
 func extendSameWindow(rec *cooldownRecord, now time.Time, seq uint64, decision FailureDecision, maxCap time.Duration) {
-	// Same-window concurrent failure: preserve backoffLevel to avoid storm.
 	if decision.Kind == KindDisabled {
 		rec.disabled = true
-		if ext := now.Add(disabledAccountCooldown); ext.After(rec.until) {
-			rec.until = ext
-		}
 	}
-	if decision.RetryAfter > 0 {
-		if ext := now.Add(minDuration(decision.RetryAfter, maxCap)); ext.After(rec.until) {
-			rec.until = ext
-		}
+	rec.noProbe = rec.noProbe || shouldBlockProbing(decision)
+	extDur := maxDuration(minSameWindowFloor(decision.Kind), minDuration(decision.RetryAfter, maxCap))
+	if ext := now.Add(extDur); extDur > 0 && ext.After(rec.until) {
+		rec.until = ext
 	}
-	if seq > rec.cooledSeq {
-		rec.cooledSeq = seq
-	}
-	if decision.Reason != "" {
+	rec.cooledSeq = max(rec.cooledSeq, seq)
+	if decision.Reason != "" && (!rec.disabled || decision.Kind == KindDisabled) {
 		rec.reason = decision.Reason
 	}
 }
 
-func escalateWindow(
-	rec *cooldownRecord,
-	now time.Time,
-	seq uint64,
-	decision FailureDecision,
-	rc config.RoutingConfig,
-	maxCap time.Duration,
-	jitterFn func(time.Duration) time.Duration,
-) {
+func escalateWindow(rec *cooldownRecord, now time.Time, seq uint64, decision FailureDecision, rc config.RoutingConfig, maxCap time.Duration, jitterFn func(time.Duration) time.Duration) {
 	rec.backoffLevel++
 	delay := computeBackoffDelay(decision, rec.backoffLevel, rc, maxCap)
 	if jitterFn != nil && (decision.Kind == KindOverload || decision.Kind == KindRateLimit) {
@@ -207,6 +198,7 @@ func escalateWindow(
 	}
 	rec.until = now.Add(delay)
 	rec.disabled = decision.Kind == KindDisabled
+	rec.noProbe = shouldBlockProbing(decision)
 	if seq > rec.cooledSeq {
 		rec.cooledSeq = seq
 	}
@@ -237,6 +229,7 @@ func clearRecordIfFresh(m map[string]*cooldownRecord, k string, seq uint64) bool
 	rec.backoffLevel = 0
 	rec.reason = ""
 	rec.disabled = false
+	rec.noProbe = false
 	if wasCooling && seq > rec.recoveredSeq {
 		rec.recoveredSeq = seq
 	}
@@ -280,6 +273,7 @@ func resetScopeMap(m map[string]*cooldownRecord, now time.Time, watermark uint64
 		rec.backoffLevel = 0
 		rec.reason = ""
 		rec.disabled = false
+		rec.noProbe = false
 		rec.recoveredSeq = watermark
 	}
 	return cleared
@@ -294,26 +288,24 @@ func (c *CooldownTracker) Snapshot() []CooldownStatus {
 
 func (c *CooldownTracker) snapshotLocked(now time.Time) []CooldownStatus {
 	out := make([]CooldownStatus, 0)
-	for k, rec := range c.byKey {
-		if !now.Before(rec.until) {
-			continue
+	appendActive := func(m map[string]*cooldownRecord, scope string) {
+		for k, rec := range m {
+			if !now.Before(rec.until) {
+				continue
+			}
+			p := strings.Split(k, "\x00")
+			st := CooldownStatus{
+				Scope: scope, Provider: p[0], KeyID: p[1], Reason: rec.reason,
+				Disabled: rec.disabled, NoProbe: rec.noProbe, BackoffLevel: rec.backoffLevel, Until: rec.until,
+			}
+			if scope == "model" {
+				st.Model = p[2]
+			}
+			out = append(out, st)
 		}
-		p := strings.Split(k, "\x00")
-		out = append(out, CooldownStatus{
-			Scope: "key", Provider: p[0], KeyID: p[1],
-			Reason: rec.reason, Disabled: rec.disabled, BackoffLevel: rec.backoffLevel, Until: rec.until,
-		})
 	}
-	for k, rec := range c.byModel {
-		if !now.Before(rec.until) {
-			continue
-		}
-		p := strings.Split(k, "\x00")
-		out = append(out, CooldownStatus{
-			Scope: "model", Provider: p[0], KeyID: p[1], Model: p[2],
-			Reason: rec.reason, Disabled: rec.disabled, BackoffLevel: rec.backoffLevel, Until: rec.until,
-		})
-	}
+	appendActive(c.byKey, "key")
+	appendActive(c.byModel, "model")
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Provider != out[j].Provider {
 			return out[i].Provider < out[j].Provider

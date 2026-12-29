@@ -850,4 +850,38 @@ func TestAntiBanHeaderHygieneGzipDecompressionAndSessionExtraction(t *testing.T)
 	if cc2Sig.ExplicitSessionID != "cc-uuid-99" || cc2Sig.SessionSource != "body" {
 		t.Fatalf("Claude Code 2.x JSON metadata.user_id session = %+v, want cc-uuid-99", cc2Sig)
 	}
+
+	// 5. Extended proxy/hosting boundary headers and X-Tea-* prefix are stripped before upstream.
+	dirty := http.Header{
+		"X-Envoy-Upstream-Service-Time": {"12"},
+		"X-Proxy-Id":                    {"edge-1"},
+		"X-Vercel-Id":                   {"sfo1::abc"},
+		"X-Fly-Region":                  {"nrt"},
+		"X-Railway-Request-Id":          {"rw-1"},
+		"X-Render-Origin-Server":        {"render"},
+		"X-Nginx-Proxy":                 {"true"},
+		"X-Cluster-Client-Ip":           {"198.51.100.1"},
+		"Fastly-Client-Ip":              {"198.51.100.2"},
+		"Fly-Client-Ip":                 {"198.51.100.3"},
+		"X-Azure-Clientip":              {"198.51.100.4"},
+		"X-Arr-Log-Id":                  {"arr-1"},
+		"X-Tea-Debug":                   {"internal"},
+		"User-Agent":                    {"claude-cli/2.1.0"},
+		"Anthropic-Beta":                {"prompt-caching-2024-07-31"},
+	}
+	sanitized := http.Header{}
+	CopySanitizedRequestHeaders(sanitized, dirty)
+	for _, stripped := range []string{
+		"X-Envoy-Upstream-Service-Time", "X-Proxy-Id", "X-Vercel-Id", "X-Fly-Region",
+		"X-Railway-Request-Id", "X-Render-Origin-Server", "X-Nginx-Proxy",
+		"X-Cluster-Client-Ip", "Fastly-Client-Ip", "Fly-Client-Ip",
+		"X-Azure-Clientip", "X-Arr-Log-Id", "X-Tea-Debug",
+	} {
+		if sanitized.Get(stripped) != "" {
+			t.Fatalf("boundary header %s leaked through CopySanitizedRequestHeaders: %q", stripped, sanitized.Get(stripped))
+		}
+	}
+	if sanitized.Get("User-Agent") != "claude-cli/2.1.0" || sanitized.Get("Anthropic-Beta") != "prompt-caching-2024-07-31" {
+		t.Fatalf("legitimate client headers lost: %+v", sanitized)
+	}
 }

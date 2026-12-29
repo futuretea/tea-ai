@@ -75,7 +75,8 @@ func (h *Handler) serveResponsesWebSocket(ctx context.Context, r *http.Request, 
 	affTarget, _ := h.affinity.Lookup(route.Scope, sessionID, route.Affinity, withinTurn)
 	ordered := h.router.Order(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
 	if len(ordered) == 0 {
-		h.failWSClient(ctx, clientConn, "routing_error", "no available upstream candidates")
+		errType, errMsg := h.noCandidatesWSError(route.Candidates)
+		h.failWSClient(ctx, clientConn, errType, errMsg)
 		return
 	}
 	dialed, ok := h.dialResponsesUpstreamWS(ctx, r, cfg, route, firstFrame, signals, ordered, clientConn)
@@ -116,22 +117,18 @@ func (h *Handler) readFirstWSFrame(ctx context.Context, clientConn *websocket.Co
 }
 
 type dialedWSUpstream struct {
-	conn                               *websocket.Conn
-	cand                               Candidate
-	spec                               protocol.TargetSpec
-	lease                              *CapacityLease
-	seq                                uint64
-	hadFailover, failoverQuota         bool
-	failoverCount                      int
+	conn                       *websocket.Conn
+	cand                       Candidate
+	spec                       protocol.TargetSpec
+	lease                      *CapacityLease
+	seq                        uint64
+	hadFailover, failoverQuota bool
+	failoverCount              int
 }
 
 func (h *Handler) dialResponsesUpstreamWS(ctx context.Context, r *http.Request, cfg *config.Config, route resolvedRoute, firstFrame []byte, signals protocol.InboundSignals, ordered []Candidate, clientConn *websocket.Conn) (dialedWSUpstream, bool) {
-	inReq := inboundRequest{
-		Proto: protocol.ProtoOpenAIResponses, Body: firstFrame, Suffix: "/responses",
-		RawQuery: r.URL.RawQuery, RewriteBody: true, Signals: signals,
-	}
-	attempted := make(map[string]struct{}, len(ordered))
-	skipped := make(map[string]struct{})
+	inReq := inboundRequest{Proto: protocol.ProtoOpenAIResponses, Body: firstFrame, Suffix: "/responses", RawQuery: r.URL.RawQuery, RewriteBody: true, Signals: signals}
+	attempted, skipped := make(map[string]struct{}, len(ordered)), make(map[string]struct{})
 	queueTimeout := resolveQueueTimeout(cfg)
 	var hadFailover, failoverQuota bool
 
@@ -151,10 +148,7 @@ func (h *Handler) dialResponsesUpstreamWS(ctx context.Context, r *http.Request, 
 		attempted[cand.ID] = struct{}{}
 		upConn, spec, seq, dec, err := h.tryDialOneWS(ctx, r, cfg, cand, inReq, route.ThinkingOverride)
 		if err == nil {
-			return dialedWSUpstream{
-				conn: upConn, cand: cand, spec: spec, lease: lease, seq: seq,
-				hadFailover: hadFailover, failoverQuota: failoverQuota, failoverCount: attempts,
-			}, true
+			return dialedWSUpstream{conn: upConn, cand: cand, spec: spec, lease: lease, seq: seq, hadFailover: hadFailover, failoverQuota: failoverQuota, failoverCount: attempts}, true
 		}
 		lease.Release()
 		if !h.shouldContinueWSDial(ctx, clientConn, ordered, attempted, skipped, cand, dec, err) {
@@ -220,6 +214,7 @@ type wsTurnSession struct {
 	initEstUSD, estUSD     float64
 	active                 bool
 	turnModel              string
+	turnSeq                uint64
 	sniffer                *protocol.UsageSniffer
 	turnStart              time.Time
 }
@@ -227,10 +222,12 @@ type wsTurnSession struct {
 type wsTurnSnapshot struct {
 	resv      *BudgetReservation
 	modelID   string
+	seq       uint64
 	estTokens int64
 	estUSD    float64
 	usage     protocol.Usage
 	duration  time.Duration
+	errBody   []byte
 }
 
 func (s *wsTurnSession) onClientText(relayCtx context.Context, frame []byte, isFirst bool) ([]byte, string, string, error) {
@@ -268,7 +265,11 @@ func (s *wsTurnSession) commitClientTurn(relayCtx context.Context, frame []byte,
 			return rejectType, rejectMsg, err
 		}
 	}
-	if !s.activateTurn(upstreamModel, resv, estTok, estUSD) {
+	turnSeq := s.dialed.seq
+	if !isFirst {
+		turnSeq = s.h.cooldown.NextSeq()
+	}
+	if !s.activateTurn(upstreamModel, turnSeq, resv, estTok, estUSD) {
 		s.h.budgets.Settle(resv, 0, 0)
 		return "concurrent_turn_unsupported", "a response is already in progress on this WebSocket connection", nil
 	}
@@ -305,20 +306,21 @@ func (s *wsTurnSession) reserveTurnBudget(frame []byte, upstreamModel string, is
 	return s.h.budgets.reserveForFrame(s.caller, frame, []Candidate{turnCand})
 }
 
-func (s *wsTurnSession) activateTurn(upstreamModel string, resv *BudgetReservation, estTok int64, estUSD float64) bool {
+func (s *wsTurnSession) activateTurn(upstreamModel string, seq uint64, resv *BudgetReservation, estTok int64, estUSD float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active {
 		return false
 	}
-	s.active, s.turnModel, s.resv, s.estTokens, s.estUSD = true, upstreamModel, resv, estTok, estUSD
+	s.active, s.turnModel, s.turnSeq, s.resv, s.estTokens, s.estUSD = true, upstreamModel, seq, resv, estTok, estUSD
 	s.sniffer, s.turnStart = protocol.NewUsageSniffer(protocol.ProtoOpenAIResponses), s.h.nowFn()
 	return true
 }
 
 func (s *wsTurnSession) onUpstreamText(frame []byte) []byte {
 	evType := protocol.ExtractWebSocketEventType(frame)
-	terminal := evType == "response.completed" || evType == "response.failed" || evType == "response.incomplete" || evType == "error"
+	failed := evType == "response.failed" || evType == "error"
+	terminal := failed || evType == "response.completed" || evType == "response.incomplete"
 	s.mu.Lock()
 	if s.sniffer != nil {
 		s.sniffer.ObserveJSON(frame)
@@ -330,7 +332,10 @@ func (s *wsTurnSession) onUpstreamText(frame []byte) []byte {
 	}
 	s.mu.Unlock()
 	if popped {
-		s.settleCompletedTurn(snap, evType == "response.completed", "ws_"+evType)
+		if failed {
+			snap.errBody = protocol.CapInlineErrorBody(frame)
+		}
+		s.settleCompletedTurn(snap, !failed, "ws_"+evType)
 	}
 	return frame
 }
@@ -344,10 +349,7 @@ func (s *wsTurnSession) popActiveTurnLocked() (wsTurnSnapshot, bool) {
 	if modelID == "" {
 		modelID = s.dialed.cand.ModelID
 	}
-	snap := wsTurnSnapshot{
-		resv: s.resv, modelID: modelID, estTokens: s.estTokens, estUSD: s.estUSD,
-		usage: s.sniffer.Usage(), duration: s.h.nowFn().Sub(s.turnStart),
-	}
+	snap := wsTurnSnapshot{resv: s.resv, modelID: modelID, seq: s.turnSeq, estTokens: s.estTokens, estUSD: s.estUSD, usage: s.sniffer.Usage(), duration: s.h.nowFn().Sub(s.turnStart)}
 	s.resv = nil
 	return snap, true
 }
@@ -358,15 +360,14 @@ func (s *wsTurnSession) settleCompletedTurn(snap wsTurnSnapshot, succeeded bool,
 	s.h.budgets.Settle(snap.resv, totalTokens, costUSD)
 	cand := s.dialed.cand
 	cand.ModelID = snap.modelID
-	res := protocol.Result{
-		StatusCode: http.StatusSwitchingProtocols, HeadersWritten: true,
-		Streamed: true, Usage: snap.usage, Duration: snap.duration, InlineErrorSeen: !succeeded,
-	}
+	res := protocol.Result{StatusCode: http.StatusSwitchingProtocols, HeadersWritten: true, Streamed: true, Usage: snap.usage, Duration: snap.duration, InlineErrorSeen: !succeeded}
 	if !succeeded {
-		s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: failReason}, s.dialed.failoverCount)
+		dec := s.h.classifyInlineStreamFailure(snap.errBody, failReason, s.cfg.Routing)
+		s.h.recordCandidateCooldown(cand, snap.seq, dec, s.cfg.Routing)
+		s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, dec, s.dialed.failoverCount)
 		return
 	}
-	s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, s.dialed.seq)
+	s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, snap.seq)
 	s.h.stats.RecordObservation(cand.ID, totalTokens, snap.duration)
 	s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, snap.usage, s.dialed.hadFailover, s.dialed.failoverQuota)
 	s.h.recordSuccessUsage(s.caller, cand, protocol.ProtoOpenAIResponses, res, costUSD, s.dialed.failoverCount)
@@ -387,9 +388,7 @@ func (s *wsTurnSession) settleAbandoned() {
 	if !ok {
 		return
 	}
-	actualTok := max(usageTokens(snap.usage), snap.estTokens)
-	actualUSD := maxFloat(ComputeActualCostUSD(snap.modelID, s.dialed.cand.Provider, snap.usage), snap.estUSD)
-	s.h.budgets.Settle(snap.resv, actualTok, actualUSD)
+	s.h.budgets.Settle(snap.resv, max(usageTokens(snap.usage), snap.estTokens), maxFloat(ComputeActualCostUSD(snap.modelID, s.dialed.cand.Provider, snap.usage), snap.estUSD))
 	cand := s.dialed.cand
 	cand.ModelID = snap.modelID
 	s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{

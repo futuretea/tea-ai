@@ -108,7 +108,7 @@ func classifyHTTPFailureCore(
 	if dec, ok := classifyAccountOrRiskErrors(status, headers, rawBody, lowerBody, retryAfter); ok {
 		return dec
 	}
-	if dec, ok := classifyAuthOrBilling(status, lowerBody, retryAfter); ok {
+	if dec, ok := classifyAuthOrBilling(status, rawBody, lowerBody, retryAfter); ok {
 		return dec
 	}
 	if status == http.StatusUnavailableForLegalReasons || isRefusalBody(lowerBody) {
@@ -117,7 +117,7 @@ func classifyHTTPFailureCore(
 			SkipSameProvider: true,
 		}
 	}
-	return classifyRetryableStatus(status, lowerBody, retryAfter)
+	return classifyRetryableStatus(status, rawBody, lowerBody, retryAfter)
 }
 
 func classifyEarlyTerminalErrors(status int, lowerBody string) (FailureDecision, bool) {
@@ -158,8 +158,18 @@ func classifyAccountOrRiskErrors(status int, headers http.Header, rawBody, lower
 	return FailureDecision{}, false
 }
 
-func classifyRetryableStatus(status int, lowerBody string, retryAfter time.Duration) FailureDecision {
-	if status == http.StatusTooManyRequests || isRateLimitBody(lowerBody) {
+func isRateLimitFailure(status int, rawBody, lowerBody string) bool {
+	return status == http.StatusTooManyRequests || isRateLimitBody(lowerBody) || isVendorRateLimitCode(rawBody)
+}
+
+func isModelNotFound(status int, lowerBody string) bool {
+	return status == http.StatusNotFound || strings.Contains(lowerBody, "model_not_found")
+}
+
+func isRedirectStatus(status int) bool { return status >= 300 && status < 400 }
+
+func classifyRetryableStatus(status int, rawBody, lowerBody string, retryAfter time.Duration) FailureDecision {
+	if isRateLimitFailure(status, rawBody, lowerBody) {
 		return FailureDecision{
 			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindRateLimit,
 			RetryAfter: retryAfter, Reason: "rate_limited",
@@ -167,28 +177,19 @@ func classifyRetryableStatus(status int, lowerBody string, retryAfter time.Durat
 		}
 	}
 	if status == 529 || isModelOverloadBody(lowerBody) {
-		return FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindOverload,
-			RetryAfter: retryAfter, Reason: "model_overloaded",
-		}
+		return FailureDecision{Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindOverload, RetryAfter: retryAfter, Reason: "model_overloaded"}
 	}
-	if status == http.StatusNotFound || strings.Contains(lowerBody, "model_not_found") {
-		return FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindModelNotFound,
-			RetryAfter: retryAfter, Reason: "model_not_found",
-		}
+	if isModelNotFound(status, lowerBody) {
+		return FailureDecision{Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindModelNotFound, RetryAfter: retryAfter, Reason: "model_not_found"}
 	}
-	if status >= 300 && status < 400 {
-		return FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient,
-			RetryAfter: retryAfter, Reason: "upstream_redirect",
-		}
+	if isRedirectStatus(status) {
+		return FailureDecision{Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient, RetryAfter: retryAfter, Reason: "upstream_redirect"}
+	}
+	if status == 0 && isInlineClientError(rawBody, lowerBody) {
+		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "client_error"}
 	}
 	if isTransientUpstreamStatus(status) {
-		return FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient,
-			RetryAfter: retryAfter, Reason: "upstream_transient",
-		}
+		return FailureDecision{Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient, RetryAfter: retryAfter, Reason: "upstream_transient"}
 	}
 	return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "client_error"}
 }
@@ -245,8 +246,8 @@ func customRuleMatches(rule config.ErrorActionRule, status int, rawBody, lowerBo
 	return true
 }
 
-func classifyAuthOrBilling(status int, lowerBody string, retryAfter time.Duration) (FailureDecision, bool) {
-	isBilling := isBillingExhausted(status, lowerBody)
+func classifyAuthOrBilling(status int, rawBody, lowerBody string, retryAfter time.Duration) (FailureDecision, bool) {
+	isBilling := isBillingExhausted(status, rawBody, lowerBody)
 	isAuth := isAuthStatusOrBody(status, lowerBody)
 	if !isBilling && !isAuth {
 		return FailureDecision{}, false
@@ -266,13 +267,16 @@ func classifyAuthOrBilling(status int, lowerBody string, retryAfter time.Duratio
 	}, true
 }
 
-func isBillingExhausted(status int, lowerBody string) bool {
-	if containsAny(lowerBody, "insufficient_quota", "credit balance", "payment required") {
+func isBillingExhausted(status int, rawBody, lowerBody string) bool {
+	if isVendorBillingCode(rawBody) || containsAny(lowerBody,
+		"insufficient_quota", "billing_hard_limit_reached", "exceeded_current_quota_error",
+		"credit balance", "balance is insufficient", "payment required",
+	) {
 		return true
 	}
 	// Real Gemini 429 RESOURCE_EXHAUSTED bodies include "please check your plan and billing details".
 	// Rate-limit 429 / per-minute quota errors must stay model-scoped rate_limit instead of key-wide billing.
-	isRateQuota := (status == http.StatusTooManyRequests && isRateLimitBody(lowerBody)) ||
+	isRateQuota := ((status == http.StatusTooManyRequests || status == 0) && (isRateLimitBody(lowerBody) || isVendorRateLimitCode(rawBody))) ||
 		containsAny(lowerBody, "per minute", "requests per minute", "tokens per minute", "rate_limit_exceeded")
 	if isRateQuota {
 		return false
@@ -289,34 +293,29 @@ func isAuthStatusOrBody(status int, lowerBody string) bool {
 
 func isContextOverflow(lower string) bool {
 	return containsAny(lower,
-		"context_length_exceeded",
-		"maximum context length",
-		"prompt is too long",
-		"input is too long",
-		"exceeds the maximum number of tokens",
-		"request too large",
-		"context window",
+		"context_length_exceeded", "maximum context length", "prompt is too long", "input is too long",
+		"exceeds the maximum number of tokens", "request too large", "context window",
 	)
 }
 
 func isRefusalBody(lower string) bool {
 	return containsAny(lower,
-		"content_policy_violation",
-		"safety_filter",
-		"blocked by safety",
-		"usage policy",
-		"usage_policy",
-		"acceptable use policy",
-		"violates our usage",
+		"content_policy_violation", "safety_filter", "blocked by safety",
+		"usage policy", "usage_policy", "acceptable use policy", "violates our usage",
 	)
 }
 
 func isRateLimitBody(lower string) bool {
-	return containsAny(lower, "rate_limit_exceeded", "resource_exhausted", "too many requests", "rate limit", "usage_limit_reached")
+	return containsAny(lower,
+		"rate_limit_exceeded", "rate_limit_error", "resource_exhausted",
+		"too many requests", "too_many_concurrent_requests", "reached_max_concurrency",
+		"concurrency limit", "rpm limit", "tpm limit", "requests_per_minute", "tokens_per_minute",
+		"rate limit", "usage_limit_reached",
+	)
 }
 
 func isModelOverloadBody(lower string) bool {
-	return containsAny(lower, "overloaded_error", "server_is_overloaded", "overloaded", "capacity_exceeded", "model_at_capacity")
+	return containsAny(lower, "overloaded_error", "engine_overloaded_error", "server_is_overloaded", "overloaded", "capacity_exceeded", "model_at_capacity")
 }
 
 func containsAny(haystack string, needles ...string) bool {
@@ -340,12 +339,13 @@ func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc
 	}
 	if outcome.HeldResponse != nil {
 		status := outcome.HeldResponse.StatusCode
-		if outcome.InlineError && status == http.StatusOK {
-			status = 0
-		}
 		errBody := outcome.HeldResponse.ErrorBody
 		if len(errBody) == 0 {
 			errBody = outcome.HeldResponse.Body
+		}
+		if outcome.InlineError && status == http.StatusOK {
+			status = 0
+			errBody = extractInlineErrorPayload(errBody)
 		}
 		return ClassifyHTTPFailure(status, outcome.HeldResponse.Headers, errBody, rc.RequestScopedErrors, h.nowFn())
 	}

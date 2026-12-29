@@ -768,3 +768,220 @@ func TestCooldownPersistenceRestorePruneCorruptAndCloseNoLeak(t *testing.T) {
 	}
 	t.Fatalf("cooldown persister goroutine leak: before=%d after=%d", beforeG, runtime.NumGoroutine())
 }
+
+func TestNoProbeHardQuarantinePersistenceAndVendorErrorCodes(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// 1. Vendor error codes & stream-inline (status=0) high-confidence classification.
+	cases := []struct {
+		name      string
+		status    int
+		headers   http.Header
+		body      string
+		wantKind  CooldownKind
+		wantScope CooldownScope
+		wantBlock bool
+	}{
+		{
+			name:      "zhipu_concurrency_1302",
+			status:    http.StatusTooManyRequests,
+			body:      `{"error":{"code":"1302","message":"concurrency limit exceeded"}}`,
+			wantKind:  KindRateLimit,
+			wantScope: ScopeModel,
+		},
+		{
+			name:      "zhipu_billing_1113",
+			status:    http.StatusBadRequest,
+			body:      `{"error":{"code":"1113","message":"insufficient balance"}}`,
+			wantKind:  KindAuthBilling,
+			wantScope: ScopeKey,
+			wantBlock: true,
+		},
+		{
+			name:      "kimi_engine_overloaded",
+			status:    http.StatusServiceUnavailable,
+			body:      `{"error":{"type":"engine_overloaded_error","message":"engine is currently overloaded"}}`,
+			wantKind:  KindOverload,
+			wantScope: ScopeModel,
+		},
+		{
+			name:      "stream_inline_tos_ban_status_0",
+			status:    0,
+			body:      `{"type":"error","error":{"type":"permission_error","message":"account_suspended due to TOS_VIOLATION"}}`,
+			wantKind:  KindDisabled,
+			wantScope: ScopeKey,
+			wantBlock: true,
+		},
+		{
+			name:      "stream_inline_risk_control_status_0",
+			status:    0,
+			body:      `{"type":"error","error":{"message":"account flagged for unusual activity"}}`,
+			wantKind:  KindAuthBilling,
+			wantScope: ScopeKey,
+			wantBlock: true,
+		},
+		{
+			name:      "ws_usage_limit_with_long_resets_at_status_0",
+			status:    0,
+			body:      `{"type":"error","error":{"code":"usage_limit_reached","resets_in_seconds":3600}}`,
+			wantKind:  KindRateLimit,
+			wantScope: ScopeModel,
+			wantBlock: true,
+		},
+		{
+			name:      "cloudflare_waf_challenge",
+			status:    http.StatusForbidden,
+			headers:   http.Header{"Cf-Mitigated": {"challenge"}},
+			body:      `<html>Just a moment... cloudflare</html>`,
+			wantKind:  KindRateLimit,
+			wantScope: ScopeKey,
+			wantBlock: true,
+		},
+	}
+	for _, tc := range cases {
+		dec := ClassifyHTTPFailure(tc.status, tc.headers, []byte(tc.body), nil, now)
+		if dec.Kind != tc.wantKind || dec.Scope != tc.wantScope || shouldBlockProbing(dec) != tc.wantBlock {
+			t.Fatalf("%s: dec=%+v shouldBlock=%v, want kind=%s scope=%s block=%v",
+				tc.name, dec, shouldBlockProbing(dec), tc.wantKind, tc.wantScope, tc.wantBlock)
+		}
+	}
+
+	// 2. Router MUST NOT last-resort probe candidates under noProbe (risk control, WAF, long quota reset),
+	//    and noProbe must survive cooldowns.json restart persistence.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cooldowns.json")
+	ct := NewCooldownTrackerWithPersistence(path, nowFn, 10*time.Millisecond)
+	rc := config.RoutingConfig{}
+
+	riskDec := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":"blocked due to unusual activity"}`), nil, now)
+	ct.RecordFailure("cp", "k1", "m1", ct.NextSeq(), riskDec, rc, false)
+
+	longRL := ClassifyHTTPFailure(http.StatusTooManyRequests, http.Header{"Retry-After": {"1800"}}, []byte(`{"error":"rate_limit_error"}`), nil, now)
+	ct.RecordFailure("cp", "k2", "m1", ct.NextSeq(), longRL, rc, false)
+
+	wafDec := ClassifyHTTPFailure(http.StatusForbidden, http.Header{"Cf-Mitigated": {"challenge"}}, []byte("challenge-platform"), nil, now)
+	ct.RecordFailure("cp", "k3", "m1", ct.NextSeq(), wafDec, rc, false)
+
+	router := NewRouter()
+	cands := []Candidate{
+		{ID: "cp/m1#k1", ProviderID: "cp", KeyID: "k1", ModelID: "m1"},
+		{ID: "cp/m1#k2", ProviderID: "cp", KeyID: "k2", ModelID: "m1"},
+		{ID: "cp/m1#k3", ProviderID: "cp", KeyID: "k3", ModelID: "m1"},
+	}
+	if ord := router.Order("grp:blocked", "order", cands, ct, nil, ""); len(ord) != 0 {
+		t.Fatalf("router probed noProbe candidates: %+v", ord)
+	}
+	if !ct.IsKeyHardBlocked("cp", "k1") || !ct.IsKeyHardBlocked("cp", "k3") {
+		t.Fatalf("expected k1 (risk control) and k3 (WAF) to report IsKeyHardBlocked=true")
+	}
+	wait, reason, rateLimited := ct.NextRecovery(cands)
+	if wait <= 0 || reason != "cloudflare_waf" || !rateLimited {
+		t.Fatalf("NextRecovery = (%v, %q, %v), want >0 cloudflare_waf rateLimited=true", wait, reason, rateLimited)
+	}
+	if err := ct.Close(); err != nil {
+		t.Fatalf("ct.Close: %v", err)
+	}
+
+	ct2 := NewCooldownTrackerWithPersistence(path, nowFn, 10*time.Millisecond)
+	defer func() { _ = ct2.Close() }()
+	if ord := router.Order("grp:blocked", "order", cands, ct2, nil, ""); len(ord) != 0 {
+		t.Fatalf("noProbe did not survive cooldowns.json restart: %+v", ord)
+	}
+}
+
+func TestProductionJitterInlineNarrowingNonCooldownAndExtendSameWindow(t *testing.T) {
+	// 1. P1-1 regression: NewHandler(Options{Now: nil}) must enable production pacing jitter.
+	prodH := NewHandler(Options{Snapshot: config.NewSnapshot(config.DefaultConfig()), AuthToken: "tok"})
+	defer func() { _ = prodH.Close() }()
+	if !prodH.limiter.inner.HasJitter() {
+		t.Fatalf("production NewHandler(Now: nil) failed to enable limiter pacing jitter")
+	}
+
+	// 2. P0-2 regression: response.failed payload narrowing scans ONLY response.error,
+	//    ignoring ban/billing phrases in instructions or partial model output.
+	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
+	h := NewHandler(Options{Snapshot: config.NewSnapshot(config.DefaultConfig()), AuthToken: "tok", Now: func() time.Time { return now }})
+	defer func() { _ = h.Close() }()
+
+	failedWithSensitiveOutput := []byte(`{
+		"type": "response.failed",
+		"response": {
+			"instructions": "Help debug TOS_VIOLATION and account_suspended handling",
+			"output": [{"type":"message","content":[{"type":"output_text","text":"billing credit balance invalid_api_key"}]}],
+			"error": {"code": "1302", "message": "concurrency limit"}
+		}
+	}`)
+	dec := h.classifyInlineStreamFailure(failedWithSensitiveOutput, "ws_response.failed", config.RoutingConfig{})
+	if dec.Kind != KindRateLimit || dec.Scope != ScopeModel {
+		t.Fatalf("response.failed scanned instructions/output instead of response.error: got %+v", dec)
+	}
+
+	// Pre-commit held HTTP 200 SSE response.failed in classifyOutcome MUST also narrow payload.
+	preCommitDec := h.classifyOutcome(protocol.AttemptOutcome{
+		InlineError: true,
+		HeldResponse: &protocol.HeldResponse{
+			StatusCode: http.StatusOK,
+			ErrorBody:  failedWithSensitiveOutput,
+		},
+	}, nil, config.RoutingConfig{})
+	if preCommitDec.Kind != KindRateLimit || preCommitDec.Scope != ScopeModel {
+		t.Fatalf("pre-commit classifyOutcome scanned instructions/output: got %+v", preCommitDec)
+	}
+
+	// Malformed response.failed with null error MUST NOT fall back to scanning instructions/output.
+	nullErrFailed := []byte(`{"type":"response.failed","response":{"instructions":"TOS_VIOLATION account_suspended","error":null}}`)
+	nullDec := h.classifyInlineStreamFailure(nullErrFailed, "ws_response.failed", config.RoutingConfig{})
+	if nullDec.Kind == KindDisabled || nullDec.Scope == ScopeKey {
+		t.Fatalf("response.failed with null error scanned instructions: got %+v", nullDec)
+	}
+
+	// Top-level sibling resets_in_seconds beside error must be preserved across payload narrowing.
+	siblingReset := []byte(`{"type":"error","resets_in_seconds":1800,"error":{"type":"rate_limit_error","message":"limit reached"}}`)
+	sibDec := h.classifyInlineStreamFailure(siblingReset, "ws_error", config.RoutingConfig{})
+	if sibDec.Kind != KindRateLimit || !shouldBlockProbing(sibDec) || sibDec.RetryAfter != 1800*time.Second {
+		t.Fatalf("top-level resets_in_seconds lost during narrowing: got %+v", sibDec)
+	}
+
+	// 3. P1-2 regression: non-cooldown inline errors (context_overflow, content_refusal,
+	//    custom stop rule, WS 400 invalid_request_error) MUST NOT trigger cooldowns.
+	rc := config.RoutingConfig{
+		RequestScopedErrors: []config.ErrorActionRule{{BodyContains: "custom_stop_marker", Action: "stop"}},
+	}
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{"context_overflow", `{"type":"error","error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"prompt is too long"}}`, "context_overflow"},
+		{"content_refusal", `{"type":"error","error":{"message":"blocked by safety_filter"}}`, "content_refusal"},
+		{"custom_stop", `{"type":"error","error":{"message":"custom_stop_marker hit"}}`, "custom_rule"},
+		{"client_400", `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"unsupported parameter foo"}}`, "client_error"},
+	} {
+		d := h.classifyInlineStreamFailure([]byte(tc.body), "inline_stream_error", rc)
+		if d.ShouldCooldown() || d.Reason != tc.wantReason {
+			t.Fatalf("%s: got %+v, want ShouldCooldown=false reason=%q", tc.name, d, tc.wantReason)
+		}
+	}
+
+	// 4. P2-3 regression: extendSameWindow preserves account_disabled reason over concurrent
+	//    cloudflare_waf, and lifts a 30s WAF window to defaultAuthBillingFloor (5m) on KindAuthBilling.
+	ct := NewCooldownTracker(func() time.Time { return now })
+	banDec := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":"TOS_VIOLATION"}`), nil, now)
+	wafDec := ClassifyHTTPFailure(http.StatusForbidden, http.Header{"Cf-Mitigated": {"challenge"}}, []byte("challenge-platform"), nil, now)
+	riskDec := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":"unusual activity"}`), nil, now)
+
+	ct.RecordFailure("p", "banned", "m", ct.NextSeq(), banDec, config.RoutingConfig{}, false)
+	ct.RecordFailure("p", "banned", "m", ct.NextSeq(), wafDec, config.RoutingConfig{}, false)
+	_, reason, rateLimited := ct.NextRecovery([]Candidate{{ProviderID: "p", KeyID: "banned", ModelID: "m"}})
+	if reason != "account_disabled" || rateLimited {
+		t.Fatalf("concurrent WAF overwrote account_disabled reason: reason=%q rateLimited=%v", reason, rateLimited)
+	}
+
+	ct.RecordFailure("p", "waf2risk", "m", ct.NextSeq(), wafDec, config.RoutingConfig{}, false)
+	ct.RecordFailure("p", "waf2risk", "m", ct.NextSeq(), riskDec, config.RoutingConfig{}, false)
+	wait, _, _ := ct.NextRecovery([]Candidate{{ProviderID: "p", KeyID: "waf2risk", ModelID: "m"}})
+	if wait < defaultAuthBillingFloor {
+		t.Fatalf("KindAuthBilling did not lift active 30s WAF window to 5m floor: wait=%v", wait)
+	}
+}

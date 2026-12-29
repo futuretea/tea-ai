@@ -114,6 +114,7 @@ type KeyAccountConfig struct {
 	DisableCooling *bool   `yaml:"disable_cooling,omitempty"`
 	MaxConcurrency *int    `yaml:"max_concurrency,omitempty"`
 	MaxRPM         *int    `yaml:"max_rpm,omitempty"`
+	MinIntervalMs  *int    `yaml:"min_interval_ms,omitempty"`
 }
 
 func (k KeyAccountConfig) IsEnabled() bool { return k.Enabled == nil || *k.Enabled }
@@ -128,6 +129,7 @@ type EffectiveKey struct {
 	DisableCooling bool   `json:"disable_cooling,omitempty"`
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
 	MaxRPM         int    `json:"max_rpm,omitempty"`
+	MinIntervalMs  int    `json:"min_interval_ms,omitempty"`
 }
 
 // PayloadRulesConfig defines lightweight final outbound JSON body mutations.
@@ -154,6 +156,7 @@ type ProviderConfig struct {
 	MaxConcurrency             int                      `yaml:"max_concurrency,omitempty"`
 	MaxRPM                     int                      `yaml:"max_rpm,omitempty"`
 	AccountsAtOnce             int                      `yaml:"accounts_at_once,omitempty"`
+	MinIntervalMs              int                      `yaml:"min_interval_ms,omitempty"`
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
 	Headers                    map[string]string        `yaml:"headers,omitempty"`

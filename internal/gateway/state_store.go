@@ -3,10 +3,16 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/gateway/ratelimit"
 	"github.com/futuretea/tea-ai/internal/paths"
 )
@@ -177,18 +183,22 @@ func (c *CooldownTracker) loadFromDisk(path string) {
 	}
 	now := c.nowFn()
 	for _, e := range list {
-		if e.Provider == "" || e.KeyID == "" || !now.Before(e.Until) {
-			continue
-		}
-		rec := &cooldownRecord{until: e.Until, backoffLevel: e.BackoffLevel, reason: e.Reason, disabled: e.Disabled}
-		switch e.Scope {
-		case "key":
-			c.byKey[keyScopeKey(e.Provider, e.KeyID)] = rec
-		case "model":
-			if e.Model != "" {
-				c.byModel[modelScopeKey(e.Provider, e.KeyID, e.Model)] = rec
-			}
-		}
+		c.restoreCooldownStatus(e, now)
+	}
+}
+
+func (c *CooldownTracker) restoreCooldownStatus(e CooldownStatus, now time.Time) {
+	if e.Provider == "" || e.KeyID == "" || !now.Before(e.Until) {
+		return
+	}
+	rec := &cooldownRecord{
+		until: e.Until, backoffLevel: e.BackoffLevel, reason: e.Reason,
+		disabled: e.Disabled, noProbe: e.NoProbe || e.Disabled,
+	}
+	if e.Scope == "key" {
+		c.byKey[keyScopeKey(e.Provider, e.KeyID)] = rec
+	} else if e.Scope == "model" && e.Model != "" {
+		c.byModel[modelScopeKey(e.Provider, e.KeyID, e.Model)] = rec
 	}
 }
 
@@ -254,13 +264,130 @@ func (l *UpstreamLimiter) AcquireRPMSlot(ctx context.Context, cand Candidate, qu
 	return l.inner.AcquireRPMSlot(ctx, candidateLimitTarget(cand), queueTimeout)
 }
 
+func shouldBlockProbing(dec FailureDecision) bool {
+	return dec.Kind == KindDisabled ||
+		dec.Kind == KindAuthBilling ||
+		dec.Reason == "cloudflare_waf" ||
+		(dec.Kind == KindRateLimit && dec.NoClientRetry)
+}
+
+// IsKeyHardBlocked reports whether the given (provider, keyID) has an active
+// key-scoped hard cooldown (account ban, risk control, or auth/billing block).
+func (c *CooldownTracker) IsKeyHardBlocked(provider, keyID string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec := c.byKey[keyScopeKey(provider, keyID)]
+	return rec != nil && (rec.noProbe || rec.disabled) && c.nowFn().Before(rec.until)
+}
+
+// NextRecovery returns the shortest remaining cooldown across candidates when
+// all candidates are blocked from last-resort probing.
+func (c *CooldownTracker) NextRecovery(candidates []Candidate) (wait time.Duration, reason string, rateLimited bool) {
+	if c == nil || len(candidates) == 0 {
+		return 0, "", false
+	}
+	now := c.nowFn()
+	var earliest time.Time
+	for _, cand := range candidates {
+		cooling, until, rsn, _, _ := c.coolingState(cand.ProviderID, cand.KeyID, cand.ModelID)
+		if !cooling || !now.Before(until) {
+			continue
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest, reason = until, rsn
+		}
+	}
+	if earliest.IsZero() {
+		return 0, "", false
+	}
+	return max(earliest.Sub(now), time.Second), reason, reason == "rate_limited" || reason == "cloudflare_waf"
+}
+
+var errCatalogKeyQuarantined = errors.New("provider key is hard-quarantined")
+
+func (h *Handler) writeNoAvailableCandidates(w http.ResponseWriter, candidates []Candidate) {
+	w.Header().Set("X-Should-Retry", "false")
+	wait, reason, rateLimited := h.cooldown.NextRecovery(candidates)
+	if wait <= 0 {
+		writeJSONError(w, http.StatusServiceUnavailable, "routing_error", "no available upstream candidates")
+		return
+	}
+	secs := max(int(math.Ceil(wait.Seconds())), 1)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	if rateLimited {
+		writeJSONError(w, http.StatusTooManyRequests, "upstream_cooldown_active",
+			fmt.Sprintf("all upstream accounts are in protective cooldown (%s); retry after %ds", reason, secs))
+		return
+	}
+	writeJSONError(w, http.StatusServiceUnavailable, "upstream_account_quarantined",
+		fmt.Sprintf("all upstream accounts are quarantined (%s); retry after %ds or run `tea-ai cooldown reset`", reason, secs))
+}
+
+func (h *Handler) noCandidatesWSError(candidates []Candidate) (errType, msg string) {
+	wait, reason, rateLimited := h.cooldown.NextRecovery(candidates)
+	if wait <= 0 {
+		return "routing_error", "no available upstream candidates"
+	}
+	secs := max(int(math.Ceil(wait.Seconds())), 1)
+	if rateLimited {
+		return "upstream_cooldown_active", fmt.Sprintf("all upstream accounts are in protective cooldown (%s); retry after %ds", reason, secs)
+	}
+	return "upstream_account_quarantined", fmt.Sprintf("all upstream accounts are quarantined (%s); retry after %ds or run `tea-ai cooldown reset`", reason, secs)
+}
+
+func (h *Handler) classifyInlineStreamFailure(body []byte, fallbackReason string, rc config.RoutingConfig) FailureDecision {
+	if len(body) == 0 {
+		return ClassifyTransportError(fallbackReason)
+	}
+	dec := ClassifyHTTPFailure(0, nil, extractInlineErrorPayload(body), rc.RequestScopedErrors, h.nowFn())
+	if dec.Reason == "upstream_transient" {
+		dec.Reason = fallbackReason
+	}
+	return dec
+}
+
+// extractInlineErrorPayload narrows a full Responses/WS/SSE JSON frame down to
+// its error sub-object so model output or instructions are never scanned.
+func extractInlineErrorPayload(raw []byte) []byte {
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil || root == nil {
+		return raw
+	}
+	if resp, ok := root["response"].(map[string]any); ok {
+		if resp["error"] != nil {
+			return marshalNarrowError(resp["error"], root, raw)
+		}
+		if typ, _ := root["type"].(string); typ == "response.failed" {
+			return []byte("{}")
+		}
+	}
+	if root["error"] != nil {
+		return marshalNarrowError(root["error"], root, raw)
+	}
+	return raw
+}
+
+func marshalNarrowError(errObj any, root map[string]any, fallback []byte) []byte {
+	narrow := map[string]any{"error": errObj}
+	for _, key := range []string{"status", "code", "type", "resets_in_seconds", "resets_at", "retryDelay"} {
+		switch root[key].(type) {
+		case string, float64, bool:
+			narrow[key] = root[key]
+		}
+	}
+	if out, err := json.Marshal(narrow); err == nil {
+		return out
+	}
+	return fallback
+}
+
 func candidateLimitTarget(c Candidate) ratelimit.Target {
 	return ratelimit.Target{
-		ProviderID:     c.ProviderID,
-		KeyID:          c.KeyID,
-		ProxyURL:       c.ProxyURL,
-		MaxConcurrency: c.MaxConcurrency,
-		MaxRPM:         c.MaxRPM,
-		AccountsAtOnce: c.AccountsAtOnce,
+		ProviderID: c.ProviderID, KeyID: c.KeyID, ProxyURL: c.ProxyURL,
+		MaxConcurrency: c.MaxConcurrency, MaxRPM: c.MaxRPM, AccountsAtOnce: c.AccountsAtOnce,
+		MinInterval: time.Duration(c.MinIntervalMs) * time.Millisecond,
 	}
 }

@@ -43,6 +43,14 @@ type providerAddOpts struct {
 	apiKeyEnv                  string
 	noAuth                     bool
 	allowUnauthenticatedRemote bool
+	passthroughSet             bool
+	passthroughOnly            bool
+	disableCooling             bool
+	proxyURL                   string
+	maxConcurrency             int
+	maxRPM                     int
+	accountsAtOnce             int
+	minIntervalMs              int
 	authHeader                 string
 	chatURL                    string
 	responsesURL               string
@@ -62,6 +70,13 @@ func parseProviderAddArgs(args []string) (providerAddOpts, error) {
 	fs.StringVar(&opts.apiKeyEnv, "api-key-env", "", "reference an environment variable name (stores ${VAR})")
 	fs.BoolVar(&opts.noAuth, "no-auth", false, "configure api_key: none (for local loopback or explicitly authorized remote endpoints)")
 	fs.BoolVar(&opts.allowUnauthenticatedRemote, "allow-unauthenticated-remote", false, "explicitly allow api_key: none with non-loopback endpoint")
+	fs.BoolVar(&opts.passthroughOnly, "passthrough-only", false, "enforce native passthrough only (auto-enabled for local aggregator proxies)")
+	fs.BoolVar(&opts.disableCooling, "disable-cooling", false, "disable tea-ai-side failure cooldowns for this provider")
+	fs.StringVar(&opts.proxyURL, "proxy-url", "", "outbound proxy URL (http/https/socks5/socks5h or 'direct')")
+	fs.IntVar(&opts.maxConcurrency, "max-concurrency", 0, "max concurrent upstream requests per key")
+	fs.IntVar(&opts.maxRPM, "max-rpm", 0, "max requests per minute per key")
+	fs.IntVar(&opts.accountsAtOnce, "accounts-at-once", 0, "max concurrent active keys sharing the same egress/proxy")
+	fs.IntVar(&opts.minIntervalMs, "min-interval-ms", 0, "minimum interval in milliseconds between requests per key")
 	fs.StringVar(&opts.authHeader, "auth-header", "", "override auth header mode (bearer|x-api-key|x-goog-api-key)")
 	fs.StringVar(&opts.chatURL, "chat-url", "", "OpenAI Chat Completions base URL")
 	fs.StringVar(&opts.responsesURL, "responses-url", "", "OpenAI Responses base URL")
@@ -70,6 +85,11 @@ func parseProviderAddArgs(args []string) (providerAddOpts, error) {
 	if err := fs.Parse(args[1:]); err != nil {
 		return providerAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "passthrough-only" {
+			opts.passthroughSet = true
+		}
+	})
 	if opts.preset == "" {
 		if _, ok := config.LookupPreset(opts.id); ok {
 			opts.preset = opts.id
@@ -93,7 +113,7 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 		apiKeyStdin: opts.apiKeyStdin,
 		secretID:    opts.id + "/default",
 	}
-	p := buildProviderConfig(opts, planKeyRef(keySrc))
+	p, autoPassthrough := buildProviderConfig(opts, planKeyRef(keySrc))
 	// Validate provider and readable existing config BEFORE mutating vault so invalid options leave no orphan secrets.
 	if err := config.ValidateProvider(opts.id, p); err != nil {
 		return err
@@ -110,23 +130,69 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	}); err != nil {
 		return err
 	}
-	if jsonMode {
-		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{
-			"id":          opts.id,
-			"preset":      p.Preset,
-			"api_key":     p.APIKey,
-			"config_path": cfgPath,
-		})
-	}
-	_, err = fmt.Fprintf(ioCfg.Stdout, "Added provider %s (%s) to %s\n", opts.id, p.APIKey, cfgPath)
-	return err
+	return emitProviderAddResult(ioCfg.Stdout, jsonMode, opts.id, cfgPath, p, autoPassthrough)
 }
 
-func buildProviderConfig(opts providerAddOpts, keyRef string) config.ProviderConfig {
+func emitProviderAddResult(w io.Writer, jsonMode bool, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
+	if jsonMode {
+		return emitProviderAddJSON(w, id, cfgPath, p, autoPassthrough)
+	}
+	return emitProviderAddText(w, id, cfgPath, p, autoPassthrough)
+}
+
+func emitProviderAddJSON(w io.Writer, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
+	out := map[string]any{
+		"id":               id,
+		"preset":           p.Preset,
+		"api_key":          p.APIKey,
+		"config_path":      cfgPath,
+		"passthrough_only": p.PassthroughOnly,
+	}
+	if autoPassthrough {
+		out["auto_passthrough_only"] = true
+	}
+	for k, v := range map[string]int{
+		"max_concurrency":  p.MaxConcurrency,
+		"max_rpm":          p.MaxRPM,
+		"accounts_at_once": p.AccountsAtOnce,
+		"min_interval_ms":  p.MinIntervalMs,
+	} {
+		if v > 0 {
+			out[k] = v
+		}
+	}
+	return foundation.WriteJSON(w, out)
+}
+
+func emitProviderAddText(w io.Writer, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
+	if _, err := fmt.Fprintf(w, "Added provider %s (%s) to %s\n", id, p.APIKey, cfgPath); err != nil {
+		return err
+	}
+	if autoPassthrough {
+		if _, err := fmt.Fprintln(w, "  guardrail: auto-enabled passthrough_only: true for local aggregator proxy (override with --passthrough-only=false)"); err != nil {
+			return err
+		}
+	}
+	if p.MaxConcurrency > 0 || p.MaxRPM > 0 || p.AccountsAtOnce > 0 || p.MinIntervalMs > 0 {
+		_, err := fmt.Fprintf(w, "  guardrail: max_concurrency=%d max_rpm=%d accounts_at_once=%d min_interval_ms=%d\n",
+			p.MaxConcurrency, p.MaxRPM, p.AccountsAtOnce, p.MinIntervalMs)
+		return err
+	}
+	return nil
+}
+
+func buildProviderConfig(opts providerAddOpts, keyRef string) (config.ProviderConfig, bool) {
 	p := config.ProviderConfig{
 		Preset:                     opts.preset,
 		APIKey:                     keyRef,
 		AllowUnauthenticatedRemote: opts.allowUnauthenticatedRemote,
+		PassthroughOnly:            opts.passthroughOnly,
+		DisableCooling:             opts.disableCooling,
+		ProxyURL:                   strings.TrimSpace(opts.proxyURL),
+		MaxConcurrency:             opts.maxConcurrency,
+		MaxRPM:                     opts.maxRPM,
+		AccountsAtOnce:             opts.accountsAtOnce,
+		MinIntervalMs:              opts.minIntervalMs,
 		AuthHeader:                 opts.authHeader,
 		Endpoints: config.EndpointsConfig{
 			Chat:      opts.chatURL,
@@ -135,7 +201,13 @@ func buildProviderConfig(opts providerAddOpts, keyRef string) config.ProviderCon
 			Gemini:    opts.geminiURL,
 		},
 	}
-	return p.Effective()
+	eff := p.Effective()
+	autoPassthrough := false
+	if !opts.passthroughSet && config.LooksLikeLocalAggregator(opts.id, eff) {
+		eff.PassthroughOnly = true
+		autoPassthrough = true
+	}
+	return eff, autoPassthrough
 }
 
 func readSecretKey(fromStdin bool, ioCfg IO) (string, error) {

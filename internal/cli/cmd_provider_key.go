@@ -40,11 +40,17 @@ type providerKeyAddOpts struct {
 	proxyURL       string
 	disableSet     bool
 	disableCooling bool
+	maxConcSet     bool
+	maxConcurrency int
+	maxRPMSet      bool
+	maxRPM         int
+	minIntervalSet bool
+	minIntervalMs  int
 }
 
 func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 	if len(args) < 2 || strings.HasPrefix(args[0], "-") || strings.HasPrefix(args[1], "-") {
-		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env VAR|--no-auth] [--weight N] [--priority N] [--proxy-url URL]")
+		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env VAR|--no-auth] [--weight N] [--priority N] [--proxy-url URL] [--max-concurrency N] [--max-rpm N] [--min-interval-ms MS]")
 	}
 	opts := providerKeyAddOpts{
 		providerID: strings.ToLower(strings.TrimSpace(args[0])),
@@ -59,20 +65,31 @@ func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 	fs.IntVar(&opts.priority, "priority", 0, "override provider priority tier")
 	fs.StringVar(&opts.proxyURL, "proxy-url", "", "override provider proxy_url (or 'direct')")
 	fs.BoolVar(&opts.disableCooling, "disable-cooling", false, "override provider disable_cooling")
+	fs.IntVar(&opts.maxConcurrency, "max-concurrency", 0, "override provider max_concurrency (0 disables)")
+	fs.IntVar(&opts.maxRPM, "max-rpm", 0, "override provider max_rpm (0 disables)")
+	fs.IntVar(&opts.minIntervalMs, "min-interval-ms", 0, "override provider min_interval_ms (0 disables)")
 	if err := fs.Parse(args[2:]); err != nil {
 		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
 	}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "priority":
-			opts.prioritySet = true
-		case "proxy-url":
-			opts.proxySet = true
-		case "disable-cooling":
-			opts.disableSet = true
-		}
-	})
+	fs.Visit(func(f *flag.Flag) { markVisitedProviderKeyFlag(&opts, f.Name) })
 	return opts, nil
+}
+
+func markVisitedProviderKeyFlag(opts *providerKeyAddOpts, name string) {
+	switch name {
+	case "priority":
+		opts.prioritySet = true
+	case "proxy-url":
+		opts.proxySet = true
+	case "disable-cooling":
+		opts.disableSet = true
+	case "max-concurrency":
+		opts.maxConcSet = true
+	case "max-rpm":
+		opts.maxRPMSet = true
+	case "min-interval-ms":
+		opts.minIntervalSet = true
+	}
 }
 
 func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
@@ -147,6 +164,18 @@ func buildKeySlotConfig(opts providerKeyAddOpts, keyRef string) config.KeyAccoun
 		d := opts.disableCooling
 		slot.DisableCooling = &d
 	}
+	if opts.maxConcSet {
+		c := opts.maxConcurrency
+		slot.MaxConcurrency = &c
+	}
+	if opts.maxRPMSet {
+		r := opts.maxRPM
+		slot.MaxRPM = &r
+	}
+	if opts.minIntervalSet {
+		m := opts.minIntervalMs
+		slot.MinIntervalMs = &m
+	}
 	return slot
 }
 
@@ -177,7 +206,7 @@ func runProviderKeyList(args []string, jsonMode bool, ioCfg IO) error {
 	if !exists {
 		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", provID))
 	}
-	keys := prov.EffectiveKeys()
+	keys := prov.Effective().EffectiveKeys()
 	if jsonMode {
 		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{"provider": provID, "keys": keys})
 	}

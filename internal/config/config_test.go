@@ -854,3 +854,74 @@ providers:
 		}
 	}
 }
+
+func TestCodingPlanOutOfBoxGuardrailsAndMinIntervalValidation(t *testing.T) {
+	raw := []byte(`version: 1
+providers:
+  kimi-code:
+    preset: kimi-code
+    api_key: ${K1}
+  zhipu-coding:
+    preset: zhipu-coding
+    max_concurrency: 4
+    min_interval_ms: 100
+    keys:
+      - id: k1
+        api_key: ${Z1}
+      - id: k2
+        api_key: ${Z2}
+        min_interval_ms: 0
+  openai:
+    preset: openai
+    api_key: ${O1}
+`)
+	cfg, err := config.DecodeBytes(raw)
+	if err != nil {
+		t.Fatalf("DecodeBytes: %v", err)
+	}
+
+	kimi := cfg.Providers["kimi-code"].Effective()
+	if kimi.MaxConcurrency != 2 || kimi.AccountsAtOnce != 1 || kimi.MinIntervalMs != 300 {
+		t.Fatalf("kimi-code out-of-box defaults = (%d, %d, %d), want (2, 1, 300)",
+			kimi.MaxConcurrency, kimi.AccountsAtOnce, kimi.MinIntervalMs)
+	}
+	kimiKeys := kimi.EffectiveKeys()
+	if len(kimiKeys) != 1 || kimiKeys[0].MaxConcurrency != 2 || kimiKeys[0].MinIntervalMs != 300 {
+		t.Fatalf("kimi-code EffectiveKeys = %+v, want conc=2 min_interval_ms=300", kimiKeys)
+	}
+
+	zhipu := cfg.Providers["zhipu-coding"].Effective()
+	if zhipu.MaxConcurrency != 4 || zhipu.AccountsAtOnce != 1 || zhipu.MinIntervalMs != 100 {
+		t.Fatalf("zhipu-coding overrides = (%d, %d, %d), want (4, 1, 100)",
+			zhipu.MaxConcurrency, zhipu.AccountsAtOnce, zhipu.MinIntervalMs)
+	}
+	zKeys := zhipu.EffectiveKeys()
+	if zKeys[0].MinIntervalMs != 100 || zKeys[1].MinIntervalMs != 0 {
+		t.Fatalf("zhipu-coding key tri-state min_interval_ms = (%d, %d), want (100, 0)",
+			zKeys[0].MinIntervalMs, zKeys[1].MinIntervalMs)
+	}
+
+	oa := cfg.Providers["openai"].Effective()
+	if oa.MaxConcurrency != 0 || oa.AccountsAtOnce != 0 || oa.MinIntervalMs != 0 {
+		t.Fatalf("standard openai preset should not inject coding-plan limits: %+v", oa)
+	}
+
+	if !config.IsCodingPlanPreset("ark-coding") || config.IsCodingPlanPreset("openai") {
+		t.Fatalf("IsCodingPlanPreset classification mismatch")
+	}
+	if !config.LooksLikeLocalAggregator("cpa", config.ProviderConfig{Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:8317/v1"}}) {
+		t.Fatalf("LooksLikeLocalAggregator should detect cpa loopback proxy")
+	}
+	if config.LooksLikeLocalAggregator("kimi-code", config.ProviderConfig{Preset: "kimi-code", Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:8317/v1"}}) {
+		t.Fatalf("LooksLikeLocalAggregator must ignore built-in preset providers")
+	}
+
+	for _, bad := range []string{
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    min_interval_ms: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    keys:\n      - id: k1\n        api_key: ${K}\n        min_interval_ms: -5\n",
+	} {
+		if _, err := config.DecodeBytes([]byte(bad)); err == nil {
+			t.Fatalf("expected negative min_interval_ms rejection:\n%s", bad)
+		}
+	}
+}

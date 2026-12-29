@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1691,7 +1692,7 @@ func TestCooldownChangeTelemetryOnAllFailurePaths(t *testing.T) {
 	}{
 		{provider: "badproxy", reason: "invalid_proxy_url"},
 		{provider: "badkey", reason: "key_resolve_error"},
-		{provider: "sseerr", reason: "inline_stream_error"},
+		{provider: "sseerr", reason: "rate_limited"},
 	}
 	for _, w := range want {
 		found := false
@@ -2635,5 +2636,312 @@ func TestGatewayWebSocketSecurityReviewRegressions(t *testing.T) {
 	}
 	if upFrameCount.Load() != 2 {
 		t.Fatalf("expected exactly 2 upstream frames (turn1 + turn2), got %d", upFrameCount.Load())
+	}
+}
+
+func TestHardCooldownNoProbeHeadersCatalogSkipAndWSInlineErrorQuarantine(t *testing.T) {
+	// 1. Long 429 Retry-After (1800s) triggers noProbe -> 2nd HTTP call returns 429 with
+	//    X-Should-Retry: false + Retry-After and ZERO upstream hits.
+	var rlHits atomic.Int32
+	rlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rlHits.Add(1)
+		w.Header().Set("Retry-After", "1800")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"5h window exhausted"}}`)
+	}))
+	defer rlSrv.Close()
+
+	// 2. Post-commit SSE inline TOS_VIOLATION quarantines account for 24h AND prevents
+	//    /v1/models from probing the quarantined key upstream.
+	var banChatHits, banModelsHits atomic.Int32
+	banSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			banModelsHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"m1"}]}`)
+			return
+		}
+		banChatHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"account_suspended due to TOS_VIOLATION\"}}\n\n")
+	}))
+	defer banSrv.Close()
+
+	// 3. WebSocket terminal error frame (usage_limit_reached with resets_in_seconds=1800)
+	//    triggers noProbe cooldown so the next WS connection is rejected with 0 upstream dials.
+	var wsDials atomic.Int32
+	wsUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		wsDials.Add(1)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, _, err = conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","error":{"code":"usage_limit_reached","resets_in_seconds":1800}}`))
+	}))
+	defer wsUp.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["rl"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: rlSrv.URL + "/v1"},
+	}
+	cfg.Providers["ban"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: banSrv.URL + "/v1"},
+	}
+	cfg.Providers["codexws"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Responses: wsUp.URL + "/v1"},
+	}
+
+	home := t.TempDir()
+	h := gateway.NewHandler(gateway.Options{
+		Snapshot:  config.NewSnapshot(cfg),
+		Catalog:   catalog.NewService(home, nil),
+		AuthToken: "tok",
+		Getenv:    func(string) string { return "" },
+	})
+	defer func() { _ = h.Close() }()
+
+	// Verify 1: long 429 blocks subsequent probe with X-Should-Retry: false + Retry-After.
+	req1 := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"rl/m1","messages":[{"role":"user","content":"hi"}]}`))
+	req1.Header.Set("Authorization", "Bearer tok")
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusTooManyRequests || rlHits.Load() != 1 {
+		t.Fatalf("first long-429 = %d hits=%d", rec1.Code, rlHits.Load())
+	}
+	req2 := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"rl/m1","messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("Authorization", "Bearer tok")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests || rlHits.Load() != 1 {
+		t.Fatalf("second call probed long-429 account: code=%d hits=%d body=%s", rec2.Code, rlHits.Load(), rec2.Body.String())
+	}
+	if rec2.Header().Get("X-Should-Retry") != "false" || rec2.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing protective retry headers on blocked 429: headers=%+v", rec2.Header())
+	}
+
+	// Verify 2: post-commit SSE TOS_VIOLATION quarantines account and suppresses /v1/models probing.
+	sseReq := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"ban/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	sseReq.Header.Set("Authorization", "Bearer tok")
+	sseRec := httptest.NewRecorder()
+	h.ServeHTTP(sseRec, sseReq)
+	if banChatHits.Load() != 1 {
+		t.Fatalf("expected 1 SSE hit, got %d", banChatHits.Load())
+	}
+	afterBan := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"ban/m1","messages":[{"role":"user","content":"hi"}]}`))
+	afterBan.Header.Set("Authorization", "Bearer tok")
+	afterBanRec := httptest.NewRecorder()
+	h.ServeHTTP(afterBanRec, afterBan)
+	if afterBanRec.Code != http.StatusServiceUnavailable || banChatHits.Load() != 1 || afterBanRec.Header().Get("X-Should-Retry") != "false" {
+		t.Fatalf("quarantined SSE ban was probed or missing headers: code=%d hits=%d hdr=%+v", afterBanRec.Code, banChatHits.Load(), afterBanRec.Header())
+	}
+	modReq := newLocalRequest(http.MethodGet, "/v1/models?refresh=1", nil)
+	modReq.Header.Set("Authorization", "Bearer tok")
+	modRec := httptest.NewRecorder()
+	h.ServeHTTP(modRec, modReq)
+	if modRec.Code != http.StatusOK || banModelsHits.Load() != 0 {
+		t.Fatalf("/v1/models probed quarantined key: code=%d hits=%d", modRec.Code, banModelsHits.Load())
+	}
+
+	// Verify 3: WebSocket inline error frame triggers noProbe cooldown for subsequent WS connections.
+	gwSrv := httptest.NewServer(h)
+	defer gwSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/v1/responses"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatalf("ws dial 1: %v", err)
+	}
+	_ = c1.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"codexws/gpt-5","input":"hi"}`))
+	_, errFrame, err := c1.Read(ctx)
+	if err != nil || !strings.Contains(string(errFrame), "usage_limit_reached") {
+		t.Fatalf("ws turn 1 error frame = %q err=%v", errFrame, err)
+	}
+	_ = c1.CloseNow()
+
+	// Wait briefly for relay goroutine to settle cooldown, then dial a 2nd WS session.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.CooldownSnapshot()) >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c2, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatalf("ws dial 2: %v", err)
+	}
+	_ = c2.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"codexws/gpt-5","input":"hi2"}`))
+	_, blockedFrame, err := c2.Read(ctx)
+	_ = c2.CloseNow()
+	if err != nil || !strings.Contains(string(blockedFrame), "upstream_cooldown_active") {
+		t.Fatalf("2nd WS session was not blocked by cooldown: %q err=%v", blockedFrame, err)
+	}
+	if wsDials.Load() != 1 {
+		t.Fatalf("2nd WS session dialed quarantined upstream: dials=%d", wsDials.Load())
+	}
+}
+
+func TestWSIncompleteNoCooldownTurn2SeqAfterResetAndAbruptSSEBan(t *testing.T) {
+	// 1. WS Turn 1 returns response.incomplete (max_output_tokens) containing ban/billing text in
+	//    model output -> MUST NOT cool down or quarantine.
+	//    Then operator calls ResetCooldown (advancing recoveredSeq > dial seq), and Turn 2 returns
+	//    a real TOS_VIOLATION error frame -> fresh per-turn seq MUST quarantine the account!
+	var wsDials, wsTurns atomic.Int32
+	wsUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		wsDials.Add(1)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for {
+			_, _, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			turn := wsTurns.Add(1)
+			if turn == 1 {
+				_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{
+					"type": "response.incomplete",
+					"response": {
+						"status": "incomplete",
+						"incomplete_details": {"reason": "max_output_tokens"},
+						"output": [{"type":"message","content":[{"type":"output_text","text":"Handling TOS_VIOLATION and account_suspended and billing"}]}],
+						"usage": {"input_tokens": 10, "output_tokens": 50}
+					}
+				}`))
+				continue
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"error","error":{"type":"permission_error","message":"account_suspended due to TOS_VIOLATION"}}`))
+		}
+	}))
+	defer wsUp.Close()
+
+	// 2. Post-commit SSE inline TOS_VIOLATION followed immediately by abrupt TCP close
+	//    (hijack+close causing unexpected EOF) MUST still quarantine the key.
+	var abruptHits atomic.Int32
+	abruptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		abruptHits.Add(1)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("upstream ResponseWriter does not support Hijack")
+			return
+		}
+		conn, bw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = bw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		chunk1 := "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+		chunk2 := "data: {\"error\":{\"message\":\"account_suspended due to TOS_VIOLATION\"}}\n\n"
+		_, _ = fmt.Fprintf(bw, "%x\r\n%s\r\n%x\r\n%s\r\n", len(chunk1), chunk1, len(chunk2), chunk2)
+		// Deliberately omit terminating 0\r\n\r\n chunk and sever TCP socket to trigger err != nil after commit.
+		_ = bw.Flush()
+		_ = conn.Close()
+	}))
+	defer abruptSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["codexws"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Responses: wsUp.URL + "/v1"},
+	}
+	cfg.Providers["abrupt"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: abruptSrv.URL + "/v1"},
+	}
+	h := gateway.NewHandler(gateway.Options{
+		Snapshot:  config.NewSnapshot(cfg),
+		AuthToken: "tok",
+		Getenv:    func(string) string { return "" },
+	})
+	defer func() { _ = h.Close() }()
+
+	gwSrv := httptest.NewServer(h)
+	defer gwSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/v1/responses"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatalf("ws dial 1: %v", err)
+	}
+	_ = c1.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"codexws/gpt-5","input":"hi"}`))
+	_, incFrame, err := c1.Read(ctx)
+	if err != nil || !strings.Contains(string(incFrame), `"response.incomplete"`) {
+		t.Fatalf("turn 1 incomplete frame = %q err=%v", incFrame, err)
+	}
+	if snaps := h.CooldownSnapshot(); len(snaps) != 0 {
+		t.Fatalf("response.incomplete falsely cooled down healthy account: %+v", snaps)
+	}
+
+	// Simulate an intervening cooldown reset while c1 stays open (bumps recoveredSeq past dial seq).
+	h.ResetCooldown("codexws", "", "")
+
+	// Turn 2 receives a genuine TOS_VIOLATION -> fresh per-turn seq MUST quarantine codexws.
+	_ = c1.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"codexws/gpt-5","input":"turn2"}`))
+	_, errFrame, err := c1.Read(ctx)
+	if err != nil || !strings.Contains(string(errFrame), "TOS_VIOLATION") {
+		t.Fatalf("turn 2 error frame = %q err=%v", errFrame, err)
+	}
+	_ = c1.CloseNow()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.CooldownSnapshot()) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snaps := h.CooldownSnapshot(); len(snaps) == 0 || !snaps[0].Disabled {
+		t.Fatalf("WS Turn 2 TOS_VIOLATION after ResetCooldown failed to quarantine account: %+v", snaps)
+	}
+
+	c2, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatalf("ws dial 2: %v", err)
+	}
+	_ = c2.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"codexws/gpt-5","input":"after"}`))
+	_, blocked, err := c2.Read(ctx)
+	_ = c2.CloseNow()
+	if err != nil || !strings.Contains(string(blocked), "upstream_account_quarantined") || wsDials.Load() != 1 {
+		t.Fatalf("2nd WS session after Turn 2 ban not quarantined: frame=%q err=%v dials=%d", blocked, err, wsDials.Load())
+	}
+
+	// Verify 2: abrupt TCP drop after post-commit inline TOS_VIOLATION still quarantines account.
+	req1, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"abrupt/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req1.Header.Set("Authorization", "Bearer tok")
+	if resp1, err := gwSrv.Client().Do(req1); err == nil {
+		_, _ = io.Copy(io.Discard, resp1.Body)
+		_ = resp1.Body.Close()
+	}
+	req2 := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"abrupt/m1","messages":[{"role":"user","content":"hi2"}]}`))
+	req2.Header.Set("Authorization", "Bearer tok")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable || abruptHits.Load() != 1 {
+		t.Fatalf("abrupt SSE TOS_VIOLATION did not quarantine account: code=%d hits=%d body=%s", rec2.Code, abruptHits.Load(), rec2.Body.String())
 	}
 }

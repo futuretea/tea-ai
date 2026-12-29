@@ -64,11 +64,12 @@ func ParseModelRef(raw string) ModelRef {
 }
 
 const (
-	MaxInboundBodyBytes  int64 = 64 << 20 // 64 MiB (accommodates multimodal base64)
-	MaxSSELineBytes      int   = 32 << 20 // 32 MiB (accommodates large tool-echo trailing events)
-	DefaultHoldMaxFrames int   = 48
-	DefaultHoldMaxBytes  int   = 1 << 20 // 1 MiB
-	DefaultBootstrapWait       = 20 * time.Second
+	MaxInboundBodyBytes   int64 = 64 << 20 // 64 MiB (accommodates multimodal base64)
+	MaxSSELineBytes       int   = 32 << 20 // 32 MiB (accommodates large tool-echo trailing events)
+	MaxInlineErrorBytes   int   = 64 << 10 // 64 KiB cap for retained inline error payloads
+	DefaultHoldMaxFrames  int   = 48
+	DefaultHoldMaxBytes   int   = 1 << 20 // 1 MiB
+	DefaultBootstrapWait        = 20 * time.Second
 )
 
 var (
@@ -119,9 +120,21 @@ type Result struct {
 	HeadersWritten  bool
 	Streamed        bool
 	InlineErrorSeen bool
+	InlineErrorBody []byte
 	Usage           Usage
 	TTFT            time.Duration
 	Duration        time.Duration
+}
+
+// CapInlineErrorBody returns a bounded copy of an inline error payload.
+func CapInlineErrorBody(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > MaxInlineErrorBytes {
+		raw = raw[:MaxInlineErrorBytes]
+	}
+	return append([]byte(nil), raw...)
 }
 
 // HoldOptions configures pre-commit response buffering for transparent failover.

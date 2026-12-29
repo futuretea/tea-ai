@@ -278,3 +278,128 @@ func TestLimiterHotReloadProxyChangeNoPermanentEgressLeakAndRPMFIFO(t *testing.T
 		t.Fatalf("older queued RPM waiter did not receive freed slot: %v", err)
 	}
 }
+
+func TestLimiterMinIntervalPacingJitterAndWSTurns(t *testing.T) {
+	// 1. Multi-key pacing bypasses cooling key immediately to ready sibling.
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	lim := ratelimit.New(nowFn)
+	lim.SetJitterFunc(func(base time.Duration) time.Duration { return base / 5 }) // +20% deterministic jitter
+
+	pair := []ratelimit.Target{
+		{ProviderID: "cp", KeyID: "k1", MinInterval: 100 * time.Millisecond},
+		{ProviderID: "cp", KeyID: "k2", MinInterval: 100 * time.Millisecond},
+	}
+	idx1, l1, _, err := lim.Acquire(context.Background(), pair, time.Second)
+	if err != nil || idx1 != 0 {
+		t.Fatalf("first acquire = (%d, %v), want idx=0", idx1, err)
+	}
+	l1.Release()
+
+	// Within k1's 120ms jittered interval, Acquire immediately shifts to k2 without blocking.
+	idx2, l2, _, err := lim.Acquire(context.Background(), pair, time.Second)
+	if err != nil || idx2 != 1 {
+		t.Fatalf("second acquire during k1 pacing window = (%d, %v), want sibling idx=1", idx2, err)
+	}
+	l2.Release()
+
+	// Both keys are now inside 120ms window: advancing only 100ms is NOT enough due to +20ms jitter.
+	advance(100 * time.Millisecond)
+	_, _, _, capErr := lim.Acquire(context.Background(), pair[:1], 10*time.Millisecond)
+	if !errors.Is(capErr, ratelimit.ErrCapacity) {
+		t.Fatalf("expected ErrCapacity inside +20%% jittered pacing window, got %v", capErr)
+	}
+	advance(25 * time.Millisecond)
+	idx3, l3, _, err := lim.Acquire(context.Background(), pair[:1], time.Second)
+	if err != nil || idx3 != 0 {
+		t.Fatalf("acquire after jittered pacing window expired = (%d, %v), want idx=0", idx3, err)
+	}
+	l3.Release()
+
+	// 2. Real-clock single-key pacing transparently queues and enforces WebSocket turn spacing.
+	realLim := ratelimit.New(nil)
+	realLim.SetJitterFunc(nil)
+	single := ratelimit.Target{ProviderID: "cp", KeyID: "solo", MinInterval: 60 * time.Millisecond}
+
+	start := time.Now()
+	_, rl, _, err := realLim.Acquire(context.Background(), []ratelimit.Target{single}, time.Second)
+	if err != nil {
+		t.Fatalf("real acquire 1: %v", err)
+	}
+	rl.Release()
+
+	if _, err := realLim.AcquireRPMSlot(context.Background(), single, time.Second); err != nil {
+		t.Fatalf("WS turn pacing AcquireRPMSlot: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 45*time.Millisecond {
+		t.Fatalf("WS turn pacing did not wait MinInterval: elapsed=%v", elapsed)
+	}
+
+	// 3. P0-1 regression: combined MaxConcurrency=2 + MinInterval=80ms MUST NOT lose wakeup
+	//    when queued waiters enter after nextAllowed expired and an earlier waiter finishes
+	//    faster than MinInterval.
+	if !ratelimit.New(nil).HasJitter() || ratelimit.New(nowFn).HasJitter() {
+		t.Fatalf("HasJitter mismatch: prod=%v customClock=%v", ratelimit.New(nil).HasJitter(), ratelimit.New(nowFn).HasJitter())
+	}
+	combLim := ratelimit.New(nil)
+	combLim.SetJitterFunc(nil)
+	combTarget := []ratelimit.Target{{ProviderID: "kimi-code", KeyID: "k1", MaxConcurrency: 2, MinInterval: 80 * time.Millisecond}}
+
+	_, cl1, _, err := combLim.Acquire(context.Background(), combTarget, time.Second)
+	if err != nil {
+		t.Fatalf("comb req1: %v", err)
+	}
+	time.Sleep(90 * time.Millisecond)
+	_, cl2, _, err := combLim.Acquire(context.Background(), combTarget, time.Second)
+	if err != nil {
+		t.Fatalf("comb req2: %v", err)
+	}
+	// Wait until nextAllowed has passed so both w3 and w4 enqueue solely on MaxConcurrency=2.
+	time.Sleep(90 * time.Millisecond)
+
+	w3Ch := make(chan *ratelimit.Lease, 1)
+	w4ErrCh := make(chan error, 1)
+	go func() {
+		_, l, _, err := combLim.Acquire(context.Background(), combTarget, 2*time.Second)
+		if err != nil {
+			w3Ch <- nil
+			return
+		}
+		w3Ch <- l
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		_, l, _, err := combLim.Acquire(context.Background(), combTarget, 2*time.Second)
+		if err == nil {
+			l.Release()
+		}
+		w4ErrCh <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Release req1 -> dispatches w3 (sets fresh nextAllowed=+80ms). Then immediately release req2 & w3
+	// so key becomes completely idle while w4 is still inside w3's 80ms pacing window.
+	cl1.Release()
+	cl3 := <-w3Ch
+	if cl3 == nil {
+		t.Fatalf("w3 failed to acquire after req1 release")
+	}
+	cl2.Release()
+	cl3.Release()
+
+	waitStart := time.Now()
+	select {
+	case err := <-w4ErrCh:
+		if err != nil {
+			t.Fatalf("w4 suffered lost wakeup under MaxConcurrency+MinInterval: %v", err)
+		}
+		if elapsed := time.Since(waitStart); elapsed > 600*time.Millisecond {
+			t.Fatalf("w4 took too long to wake up after pacing window: %v", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("w4 hung due to lost wakeup under MaxConcurrency+MinInterval")
+	}
+}

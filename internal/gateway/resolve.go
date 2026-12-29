@@ -3,6 +3,7 @@ package gateway
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -194,6 +195,7 @@ func expandProviderCandidates(providerID, modelID, keyFilter string, upProto pro
 			MaxConcurrency:   k.MaxConcurrency,
 			MaxRPM:           k.MaxRPM,
 			AccountsAtOnce:   p.AccountsAtOnce,
+			MinIntervalMs:    k.MinIntervalMs,
 			CostPerMTok:      cost,
 			UpstreamProtocol: upProto,
 			Provider:         p,
@@ -362,4 +364,23 @@ func (h *Handler) resolveInitialWSRoutePayload(r *http.Request, caller *CallerId
 		return resolvedRoute{}, protocol.InboundSignals{}, "routing_error", h.cleanError(err)
 	}
 	return route, protocol.InspectInboundRequest(protocol.ProtoOpenAIResponses, r, firstFrame, "/responses"), "", ""
+}
+
+func isInlineClientError(rawBody, lowerBody string) bool {
+	if containsAny(lowerBody, `"invalid_request_error"`, `"invalid_request"`) {
+		return true
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(rawBody), &obj) != nil || obj == nil {
+		return false
+	}
+	if st, ok := obj["status"].(float64); ok && int(st) == http.StatusBadRequest {
+		return true
+	}
+	if inner, ok := obj["error"].(map[string]any); ok {
+		if st, ok := inner["status"].(float64); ok && int(st) == http.StatusBadRequest {
+			return true
+		}
+	}
+	return false
 }

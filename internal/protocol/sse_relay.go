@@ -71,13 +71,14 @@ func newSSELineAdapter(spec TargetSpec) (sseLineAdapter, error) {
 }
 
 type sseRelay struct {
-	committer *attemptCommitter
-	resp      *http.Response
-	adapter   sseLineAdapter
-	maxFrames int
-	maxBytes  int
-	start     time.Time
-	ttft      time.Duration
+	committer     *attemptCommitter
+	resp          *http.Response
+	adapter       sseLineAdapter
+	maxFrames     int
+	maxBytes      int
+	start         time.Time
+	ttft          time.Duration
+	inlineErrBody []byte
 }
 
 func (r *sseRelay) outcome(err error) (AttemptOutcome, error) {
@@ -85,16 +86,11 @@ func (r *sseRelay) outcome(err error) (AttemptOutcome, error) {
 	committed := r.committer.isCommitted()
 	return AttemptOutcome{
 		Result: Result{
-			StatusCode:      r.resp.StatusCode,
-			HeadersWritten:  committed,
-			Streamed:        true,
-			InlineErrorSeen: inlineErr,
-			Usage:           r.adapter.usage(),
-			TTFT:            r.ttft,
-			Duration:        time.Since(r.start),
+			StatusCode: r.resp.StatusCode, HeadersWritten: committed, Streamed: true,
+			InlineErrorSeen: inlineErr, InlineErrorBody: r.inlineErrBody,
+			Usage: r.adapter.usage(), TTFT: r.ttft, Duration: time.Since(r.start),
 		},
-		Committed:   committed,
-		InlineError: inlineErr,
+		Committed: committed, InlineError: inlineErr,
 	}, err
 }
 
@@ -121,6 +117,9 @@ func (r *sseRelay) handleLine(line []byte) (bool, AttemptOutcome, error) {
 	if step.inlineError {
 		if raw, committed := r.committer.snapshotUncommitted(step.frames); !committed {
 			return true, r.holdPreCommitError(step, raw), nil
+		}
+		if len(r.inlineErrBody) == 0 && len(step.rawPayload) > 0 {
+			r.inlineErrBody = CapInlineErrorBody(step.rawPayload)
 		}
 	}
 	if step.substantive && r.ttft == 0 {
