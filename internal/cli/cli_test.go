@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -485,7 +486,9 @@ func TestCLITopOnceJSONAndLiveCancel(t *testing.T) {
 				}
 				if r.URL.Path == "/v1/tea-ai/status" {
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"status":"ok","version":"0.6.0-top","uptime_seconds":12,"mode":"local","providers_count":2,"groups_count":1,"cooldowns":[],"in_flight":[],"usage_24h":{"requests":7,"input_tokens":100,"output_tokens":50,"cost_usd":0.0123}}`))
+					shortUntil := time.Now().UTC().Add(400 * time.Millisecond).Format(time.RFC3339Nano)
+					payload := fmt.Sprintf(`{"status":"ok","version":"0.6.0-top","uptime_seconds":12,"mode":"local","providers_count":2,"groups_count":1,"cooldowns":[{"provider":"oa","key_id":"k1","model":"gpt-5","reason":"rate_limited","until":%q},{"provider":"oa","key_id":"k2","model":"gpt-5","reason":"rate_limited","until":"2020-01-01T00:00:00Z"}],"in_flight":[],"usage_24h":{"requests":7,"input_tokens":100,"output_tokens":50,"cost_usd":0.0123}}`, shortUntil)
+					_, _ = w.Write([]byte(payload))
 					return
 				}
 				if r.URL.Path == "/v1/tea-ai/events" {
@@ -512,18 +515,18 @@ func TestCLITopOnceJSONAndLiveCancel(t *testing.T) {
 	}
 	defer func() { _ = srv.Shutdown(context.Background()) }()
 
-	// 1. top --once human readable output
+	// 1. top --once human readable output (verifies sub-500ms cooldown rounds up to 1s, not 0s)
 	var out, errBuf bytes.Buffer
 	code := cli.Run(context.Background(), []string{"top", "--once"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
-	if code != foundation.ExitOK || !strings.Contains(out.String(), "0.6.0-top") || !strings.Contains(out.String(), "$0.0123") {
+	if code != foundation.ExitOK || !strings.Contains(out.String(), "0.6.0-top") || !strings.Contains(out.String(), "$0.0123") || !strings.Contains(out.String(), "oa/k1/gpt-5 (rate_limited, 1s remaining)") {
 		t.Fatalf("top --once unexpected: code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 
-	// 2. top --once --json pure JSON output
+	// 2. top --once --json pure JSON output (active cooldown carries remaining_seconds=1; expired omits remaining_seconds)
 	out.Reset()
 	errBuf.Reset()
 	code = cli.Run(context.Background(), []string{"top", "--once", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
-	if code != foundation.ExitOK || !strings.Contains(out.String(), `"version": "0.6.0-top"`) {
+	if code != foundation.ExitOK || !strings.Contains(out.String(), `"version": "0.6.0-top"`) || !strings.Contains(out.String(), `"remaining_seconds": 1`) || strings.Contains(out.String(), `"remaining_seconds": 0`) {
 		t.Fatalf("top --once --json unexpected: code=%d out=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 
@@ -739,5 +742,78 @@ groups:
 	}
 	if len(cleanRep.Warnings) != 0 {
 		t.Fatalf("clean Scenario A config emitted unexpected doctor warnings: %+v", cleanRep.Warnings)
+	}
+}
+
+func TestCLIDoctorCatchesDualVaultMissingSecretAndRemotePresetNone(t *testing.T) {
+	// 1. Remote preset + api_key: none without opt-in must be rejected by doctor AND provider key add.
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	badPresetYAML := "version: 1\nproviders:\n  openai:\n    preset: openai\n    api_key: none\n"
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(badPresetYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitSecurity {
+		t.Fatalf("doctor on remote preset+none exited %d (want ExitSecurity 4), stderr=%q", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"models", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitSecurity {
+		t.Fatalf("offline models on remote preset+none exited %d (want ExitSecurity 4), stderr=%q", code, errBuf.String())
+	}
+
+	// provider key add --no-auth on remote preset with omitted endpoints must also fail.
+	validPresetYAML := "version: 1\nproviders:\n  openai:\n    preset: openai\n    api_key: ${OPENAI_API_KEY}\n"
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(validPresetYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "key", "add", "openai", "k2", "--no-auth"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitSecurity {
+		t.Fatalf("provider key add --no-auth on remote preset exited %d (want ExitSecurity 4), stderr=%q", code, errBuf.String())
+	}
+
+	// 2. Dual vault conflict must be detected by doctor even if config.yaml has no vault: refs.
+	if err := os.WriteFile(filepath.Join(home, "credentials.enc"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitSecurity {
+		t.Fatalf("doctor on conflicting credentials.enc under keychain mode exited %d (want ExitSecurity 4), stderr=%q", code, errBuf.String())
+	}
+
+	// 3. Missing vault secret referenced by enabled provider must fail doctor (not report vault: ok).
+	home2 := t.TempDir()
+	passFile := filepath.Join(home2, "pass.txt")
+	if err := os.WriteFile(passFile, []byte("test-pass-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv2 := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home2
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		case "TEA_AI_VAULT_PASSPHRASE_FILE":
+			return passFile
+		default:
+			return ""
+		}
+	}
+	missingSecretYAML := "version: 1\nproviders:\n  openai:\n    preset: openai\n    api_key: vault:openai/missing\n"
+	if err := os.WriteFile(filepath.Join(home2, "config.yaml"), []byte(missingSecretYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv2}); code != foundation.ExitNotFound {
+		t.Fatalf("doctor on missing vault secret exited %d (want ExitNotFound 3), stderr=%q", code, errBuf.String())
 	}
 }

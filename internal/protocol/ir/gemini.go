@@ -3,6 +3,7 @@ package ir
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // ParseGeminiRequest decodes a Gemini generateContent JSON request into star IR.
@@ -12,9 +13,10 @@ func ParseGeminiRequest(body []byte, model string, stream bool) (*Request, error
 		return nil, fmt.Errorf("parse gemini request: %w", err)
 	}
 	req := &Request{
-		Model:  model,
-		Stream: stream,
-		Tools:  parseGeminiTools(raw["tools"]),
+		Model:      model,
+		Stream:     stream,
+		Tools:      parseGeminiTools(raw["tools"]),
+		ToolChoice: parseGeminiToolChoice(raw["toolConfig"]),
 	}
 	if si, ok := raw["systemInstruction"].(map[string]any); ok {
 		if txt := extractGeminiPartsText(si["parts"]); txt != "" {
@@ -162,6 +164,51 @@ func parseGeminiTools(raw any) []ToolDef {
 	return out
 }
 
+func parseGeminiToolChoice(raw any) *ToolChoice {
+	tc, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	fcc, ok := tc["functionCallingConfig"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	switch strings.ToUpper(strVal(fcc["mode"])) {
+	case "AUTO":
+		return &ToolChoice{Mode: "auto"}
+	case "NONE":
+		return &ToolChoice{Mode: "none"}
+	case "ANY":
+		if names, ok := fcc["allowedFunctionNames"].([]any); ok && len(names) == 1 {
+			if name := strVal(names[0]); name != "" {
+				return &ToolChoice{Mode: "tool", Name: name}
+			}
+		}
+		return &ToolChoice{Mode: "required"}
+	default:
+		return nil
+	}
+}
+
+func buildGeminiToolConfig(tc *ToolChoice) map[string]any {
+	if tc == nil {
+		return nil
+	}
+	switch tc.Mode {
+	case "auto":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "AUTO"}}
+	case "none":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
+	case "required":
+		return map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY"}}
+	case "tool":
+		if tc.Name != "" {
+			return map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY", "allowedFunctionNames": []any{tc.Name}}}
+		}
+	}
+	return nil
+}
+
 func parseGeminiThinking(raw any) *ThinkingSpec {
 	m, ok := raw.(map[string]any)
 	if !ok {
@@ -196,6 +243,9 @@ func BuildGeminiRequest(req *Request) ([]byte, error) {
 			})
 		}
 		out["tools"] = []any{map[string]any{"functionDeclarations": decls}}
+	}
+	if tc := buildGeminiToolConfig(req.ToolChoice); tc != nil {
+		out["toolConfig"] = tc
 	}
 	if gc := buildGeminiGenConfig(req); len(gc) > 0 {
 		out["generationConfig"] = gc
@@ -302,58 +352,6 @@ func buildGeminiGenConfig(req *Request) map[string]any {
 		}
 	}
 	return gc
-}
-
-func decodeGeminiUsage(raw any) Usage {
-	u, ok := raw.(map[string]any)
-	if !ok {
-		return Usage{}
-	}
-	prompt := int64(intFromAny(u["promptTokenCount"]))
-	out := int64(intFromAny(u["candidatesTokenCount"]))
-	cached := int64(intFromAny(u["cachedContentTokenCount"]))
-	thoughts := int64(intFromAny(u["thoughtsTokenCount"]))
-	inDirect := max(prompt-cached, 0)
-	return Usage{InputTokens: inDirect, OutputTokens: out + thoughts, CacheReadTokens: cached, ReasoningTokens: thoughts}
-}
-
-func encodeGeminiUsage(u Usage) map[string]any {
-	promptTotal := u.InputTokens + u.CacheReadTokens
-	candTokens := max(u.OutputTokens-u.ReasoningTokens, 0)
-	out := map[string]any{
-		"promptTokenCount":     promptTotal,
-		"candidatesTokenCount": candTokens,
-		"totalTokenCount":      promptTotal + u.OutputTokens,
-	}
-	if u.CacheReadTokens > 0 {
-		out["cachedContentTokenCount"] = u.CacheReadTokens
-	}
-	if u.ReasoningTokens > 0 {
-		out["thoughtsTokenCount"] = u.ReasoningTokens
-	}
-	return out
-}
-
-func normalizeGeminiStop(r string) string {
-	switch r {
-	case "MAX_TOKENS":
-		return "max_tokens"
-	case "SAFETY", "RECITATION":
-		return "content_filter"
-	default:
-		return "end_turn"
-	}
-}
-
-func geminiFinishReason(stop string) string {
-	switch stop {
-	case "max_tokens":
-		return "MAX_TOKENS"
-	case "content_filter":
-		return "SAFETY"
-	default:
-		return "STOP"
-	}
 }
 
 func extractGeminiPartsText(raw any) string {

@@ -14,6 +14,7 @@ import (
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
+	"github.com/futuretea/tea-ai/internal/redact"
 )
 
 func TestDaemonRefusesNonLoopbackBind(t *testing.T) {
@@ -211,5 +212,96 @@ func TestDaemonGracefulDrainInFlightSSEAndConcurrentProbes(t *testing.T) {
 
 	if _, err := os.Stat(daemon.MetaPath(home)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("daemon.json still exists after drained shutdown")
+	}
+}
+
+func TestDaemonRedactorMasksOpaqueSecretsInErrorBodies(t *testing.T) {
+	home := t.TempDir()
+	const opaqueSecret = "opaque-custom-relay-secret-987654321"
+	reg := redact.NewRegistry()
+	reg.Add(opaqueSecret)
+
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:    home,
+		ListenAddr: "127.0.0.1:0",
+		Version:    "test",
+		Redactor:   reg,
+		OnReload: func(context.Context) (bool, error) {
+			return false, errors.New("reload failed with key " + opaqueSecret)
+		},
+		OnConfigRead: func(context.Context) ([]byte, string, error) {
+			return nil, "", errors.New("read failed with key " + opaqueSecret)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/_internal/reload"},
+		{http.MethodGet, "/_internal/config"},
+	} {
+		req, _ := http.NewRequest(tc.method, "http://"+srv.Meta().Addr+tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(raw) == "" || len(raw) == 0 {
+			t.Fatalf("%s %s returned empty error body", tc.method, tc.path)
+		}
+		if containsSubstr(string(raw), opaqueSecret) {
+			t.Fatalf("%s %s leaked opaque secret in error body: %s", tc.method, tc.path, string(raw))
+		}
+	}
+}
+
+func containsSubstr(haystack, needle string) bool {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDaemonShutdownPropagatesOnShutdownError(t *testing.T) {
+	wantErr := errors.New("sqlite final flush failed")
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		Version:    "test",
+		OnShutdown: func() error { return wantErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Shutdown(context.Background()); !errors.Is(err, wantErr) {
+		t.Fatalf("Shutdown err = %v, want wrapped %v", err, wantErr)
+	}
+}
+
+func TestDaemonHealthReportsSafeMode(t *testing.T) {
+	home := t.TempDir()
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:    home,
+		ListenAddr: "127.0.0.1:0",
+		Version:    "test",
+		SafeMode:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	health, _, err := daemon.Probe(context.Background(), home)
+	if err != nil || health == nil || !health.SafeMode {
+		t.Fatalf("Probe health = (%+v, %v), want SafeMode=true", health, err)
 	}
 }

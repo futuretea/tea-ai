@@ -284,18 +284,30 @@ func isValidGeminiAction(action string) bool {
 	return geminiActionRe.MatchString(action)
 }
 
-// isSafeModelPath rejects traversal (".."), query/fragment injection, backslashes,
-// whitespace, and control characters in decoded model identifiers.
+// isSafeModelPath rejects traversal ("..", "."), empty segments, query/fragment
+// injection, backslashes, whitespace, and control characters in model IDs.
 func isSafeModelPath(s string) bool {
-	if s == "" || strings.Contains(s, "..") || strings.ContainsAny(s, "?#\\ \t\r\n") {
+	if s == "" || strings.Contains(s, "..") || hasUnsafePathChars(s) {
 		return false
 	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
 	}
 	return true
+}
+
+func hasUnsafePathChars(s string) bool {
+	if strings.ContainsAny(s, "?#\\ \t\r\n") {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // EscapeModelPathSegments safely URL-escapes each slash-delimited segment of a model ID.

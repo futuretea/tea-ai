@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
@@ -98,6 +99,9 @@ func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	prov.Keys = upsertKeySlot(prov.Keys, slot)
 	cfg.Providers[opts.providerID] = prov
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := catalog.ValidateEffectiveProvider(opts.providerID, prov); err != nil {
 		return err
 	}
 	if _, err := storeSlotSecret(ctx, home, opts, ioCfg); err != nil {

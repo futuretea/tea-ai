@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -29,13 +30,16 @@ func runModels(ctx context.Context, args []string, jsonMode bool, ioCfg IO) erro
 	if err != nil {
 		return err
 	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+		return err
+	}
 	vaultGet, err := buildLazyVaultGetter(ctx, home, cfg, "", ioCfg)
 	if err != nil {
 		return err
 	}
 	svc := catalog.NewService(home, nil)
 	models := svc.ListModels(ctx, cfg, func(_ string, p config.ProviderConfig) (string, error) {
-		return config.ResolveProviderKey(p, ioCfg.Getenv, vaultGet)
+		return resolveAndRedactProviderKey(p, ioCfg, vaultGet)
 	}, forceRefresh)
 	return renderModels(ioCfg.Stdout, jsonMode, models)
 }
@@ -64,7 +68,7 @@ func fetchModelsFromDaemon(ctx context.Context, meta *daemon.Meta, refresh bool)
 	var payload struct {
 		Data []catalog.ModelEntry `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
 		return nil, err
 	}
 	return payload.Data, nil

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -76,6 +77,9 @@ func runDetachedDaemon(ctx context.Context, args []string, ioCfg IO) error {
 func runServerLoop(ctx context.Context, home, cfgPath, listenOverride, explicitPass string, ioCfg IO, announce bool) error {
 	cfg, err := loadOrDefaultConfig(cfgPath)
 	if err != nil {
+		return err
+	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
 		return err
 	}
 	listenAddr := cfg.EffectiveListen()
@@ -156,6 +160,7 @@ func buildDaemonStartOptions(
 		HomeDir: home, ListenAddr: listenAddr, Version: ioCfg.Version,
 		AllowRemote: cfg.Server.AllowRemote, ManagementSecret: mgmtSecret, SafeMode: cfg.Server.SafeMode,
 		TrustedProxies: cfg.Server.TrustedProxies,
+		Redactor:       ioCfg.Redactor,
 		WebUIHandler:   webui.NewHandler(),
 		BuildHandler: func(token string) http.Handler {
 			ioCfg.Redactor.Add(token)
@@ -185,11 +190,11 @@ func buildDaemonStartOptions(
 			}
 		},
 		OnShutdown: func() error {
-			_ = watcher.Close()
+			var gwErr error
 			if h := gw.Load(); h != nil {
-				_ = h.Close()
+				gwErr = h.Close()
 			}
-			return st.Close()
+			return errors.Join(watcher.Close(), gwErr, st.Close())
 		},
 	}
 }
@@ -201,7 +206,7 @@ func validateReloadTopology(next *config.Config, bootListen string, bootAllowRem
 	if next.EffectiveListen() != bootListen {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "changing server.listen requires `tea-ai daemon restart`")
 	}
-	return nil
+	return catalog.ValidateEffectiveProviders(next)
 }
 
 func handleManagedConfigWrite(
@@ -305,13 +310,14 @@ type reloadableVault struct {
 }
 
 func (rv *reloadableVault) ensureReady(ctx context.Context, cfg *config.Config) error {
+	registerConfigEnvSecrets(cfg, rv.ioCfg)
 	if !configUsesVault(cfg) {
 		return nil
 	}
 	rv.mu.Lock()
 	defer rv.mu.Unlock()
 	if rv.opened == nil {
-		v, err := openVaultForCLI(ctx, rv.home, rv.explicitPass, rv.ioCfg)
+		v, err := openVaultReadOnlyForCLI(ctx, rv.home, rv.explicitPass, rv.ioCfg)
 		if err != nil {
 			return err
 		}

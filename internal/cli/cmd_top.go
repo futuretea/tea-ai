@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os/signal"
 	"strings"
@@ -34,11 +35,12 @@ type topStatusSnapshot struct {
 }
 
 type topCooldown struct {
-	Provider         string `json:"provider"`
-	KeyID            string `json:"key_id"`
-	Model            string `json:"model"`
-	Reason           string `json:"reason"`
-	RemainingSeconds int64  `json:"remaining_seconds"`
+	Provider         string    `json:"provider"`
+	KeyID            string    `json:"key_id"`
+	Model            string    `json:"model"`
+	Reason           string    `json:"reason"`
+	Until            time.Time `json:"until,omitempty"`
+	RemainingSeconds int64     `json:"remaining_seconds,omitempty"`
 }
 
 type topInFlight struct {
@@ -141,6 +143,9 @@ func fetchTopStatus(ctx context.Context, client *http.Client, meta *daemon.Meta)
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTopPayloadBytes)).Decode(&snap); err != nil {
 		return topStatusSnapshot{}, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("decode daemon status: %v", err)).WithCause(err)
 	}
+	for i := range snap.Cooldowns {
+		snap.Cooldowns[i].RemainingSeconds = cooldownRemainingSeconds(snap.Cooldowns[i])
+	}
 	return snap, nil
 }
 
@@ -185,6 +190,8 @@ func readTopSSELoop(
 	scanner.Buffer(make([]byte, 0, 64<<10), maxTopPayloadBytes)
 	var evType string
 	var dataLines []string
+	var dataBytes int
+	var frameOversized bool
 	var lastStatusFetch time.Time
 	for scanner.Scan() {
 		select {
@@ -194,15 +201,27 @@ func readTopSSELoop(
 		}
 		line := scanner.Text()
 		if line == "" {
-			applyTopSSEFrame(ctx, client, meta, evType, strings.Join(dataLines, "\n"), out, snap, events, &lastStatusFetch)
+			if !frameOversized {
+				applyTopSSEFrame(ctx, client, meta, evType, strings.Join(dataLines, "\n"), out, snap, events, &lastStatusFetch)
+			}
 			evType = ""
 			dataLines = dataLines[:0]
+			dataBytes = 0
+			frameOversized = false
 			continue
 		}
 		if after, ok := strings.CutPrefix(line, "event:"); ok {
 			evType = strings.TrimSpace(after)
-		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
-			dataLines = append(dataLines, strings.TrimSpace(after))
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok && !frameOversized {
+			chunk := strings.TrimSpace(after)
+			if dataBytes+len(chunk)+1 > maxTopPayloadBytes {
+				frameOversized = true
+				dataLines = nil
+				dataBytes = 0
+				continue
+			}
+			dataLines = append(dataLines, chunk)
+			dataBytes += len(chunk) + 1
 		}
 	}
 	select {
@@ -279,6 +298,16 @@ func renderTopView(out io.Writer, snap topStatusSnapshot, events []string, clear
 	return err
 }
 
+func cooldownRemainingSeconds(c topCooldown) int64 {
+	if !c.Until.IsZero() {
+		if d := time.Until(c.Until); d > 0 {
+			return int64(math.Ceil(d.Seconds()))
+		}
+		return 0
+	}
+	return max(c.RemainingSeconds, 0)
+}
+
 func writeTopCooldowns(b *strings.Builder, items []topCooldown) {
 	if len(items) == 0 {
 		return
@@ -286,7 +315,7 @@ func writeTopCooldowns(b *strings.Builder, items []topCooldown) {
 	b.WriteString("\nActive cooldowns:\n")
 	for _, c := range items {
 		fmt.Fprintf(b, "  - %s/%s/%s (%s, %ds remaining)\n",
-			sanitizeTerm(c.Provider), sanitizeTerm(c.KeyID), sanitizeTerm(c.Model), sanitizeTerm(c.Reason), c.RemainingSeconds)
+			sanitizeTerm(c.Provider), sanitizeTerm(c.KeyID), sanitizeTerm(c.Model), sanitizeTerm(c.Reason), cooldownRemainingSeconds(c))
 	}
 }
 

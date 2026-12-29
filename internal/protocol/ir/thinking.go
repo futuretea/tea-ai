@@ -179,8 +179,38 @@ func applyThinkingAnthropic(root map[string]any, spec *ThinkingSpec) {
 		root["thinking"] = map[string]any{"type": "disabled"}
 		return
 	}
+	if budget < 1024 {
+		budget = 1024
+	}
 	root["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 	ensureAnthropicMaxTokens(root, budget)
+	sanitizeAnthropicThinkingSampling(root)
+}
+
+func sanitizeAnthropicThinkingSampling(root map[string]any) {
+	delete(root, "top_k")
+	if temp, ok := floatFromAny(root["temperature"]); ok && temp != 1 {
+		delete(root, "temperature")
+	}
+	if topP, ok := floatFromAny(root["top_p"]); ok && topP < 0.95 {
+		delete(root, "top_p")
+	}
+}
+
+func floatFromAny(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func ensureAnthropicMaxTokens(root map[string]any, budget int) {

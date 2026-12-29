@@ -98,6 +98,9 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+		return err
+	}
 	if _, err := resolveAndStoreKeyRef(ctx, home, opts, ioCfg); err != nil {
 		return err
 	}
@@ -293,16 +296,19 @@ func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO
 	if !exists {
 		return foundation.NewError(foundation.ExitNotFound, foundation.CategoryNotFound, fmt.Sprintf("provider %q not found", id))
 	}
+	if err := catalog.ValidateEffectiveProvider(id, p); err != nil {
+		return err
+	}
 	vaultGet, err := buildLazyVaultGetter(ctx, home, cfg, "", ioCfg)
 	if err != nil {
 		return err
 	}
-	if _, err := config.ResolveProviderKey(p, ioCfg.Getenv, vaultGet); err != nil {
+	if _, err := resolveAndRedactProviderKey(p, ioCfg, vaultGet); err != nil {
 		return err
 	}
 	svc := catalog.NewService(home, nil)
 	count, skipped, probeErr := svc.ProbeProvider(ctx, id, p, func(_ string, pc config.ProviderConfig) (string, error) {
-		return config.ResolveProviderKey(pc, ioCfg.Getenv, vaultGet)
+		return resolveAndRedactProviderKey(pc, ioCfg, vaultGet)
 	})
 	if probeErr != nil {
 		return foundation.NewError(foundation.ExitUpstream, foundation.CategoryUpstream, fmt.Sprintf("provider %s probe failed: %v", id, probeErr)).WithCause(probeErr)
@@ -317,4 +323,12 @@ func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO
 	}
 	_, err = fmt.Fprintf(ioCfg.Stdout, "Provider %s ok (%d models available, skipped_remote_list=%v)\n", id, count, skipped)
 	return err
+}
+
+func resolveAndRedactProviderKey(p config.ProviderConfig, ioCfg IO, vaultGet func(string) (string, error)) (string, error) {
+	sec, err := config.ResolveProviderKey(p, ioCfg.Getenv, vaultGet)
+	if err == nil && sec != "" && ioCfg.Redactor != nil {
+		ioCfg.Redactor.Add(sec)
+	}
+	return sec, err
 }

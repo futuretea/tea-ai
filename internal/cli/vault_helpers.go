@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
@@ -25,7 +26,7 @@ func buildLazyVaultGetter(ctx context.Context, home string, cfg *config.Config, 
 	if !configUsesVault(cfg) {
 		return nil, nil
 	}
-	v, err := openVaultForCLI(ctx, home, explicitPass, ioCfg)
+	v, err := openVaultReadOnlyForCLI(ctx, home, explicitPass, ioCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -114,5 +115,38 @@ func keyRefMatchesVault(raw, secretID string) bool {
 	return err == nil && ref.Kind == config.KeyRefVault && ref.Name == secretID
 }
 
-// Keep explicit vault import reference clear for cross-file helpers.
-var _ = vault.ModeKeychain
+func openVaultReadOnlyForCLI(ctx context.Context, home, explicitPass string, ioCfg IO) (*vault.Vault, error) {
+	mode, err := vault.ResolveMode(ioCfg.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	return vault.Open(ctx, vault.Options{
+		HomeDir:    home,
+		Mode:       mode,
+		Passphrase: explicitPass,
+		ReadOnly:   true,
+		Getenv:     ioCfg.Getenv,
+	})
+}
+
+func registerConfigEnvSecrets(cfg *config.Config, ioCfg IO) {
+	if cfg == nil || ioCfg.Redactor == nil {
+		return
+	}
+	addEnvRef := func(raw string) {
+		ref, err := config.ParseKeyRef(raw)
+		if err != nil || ref.Kind != config.KeyRefEnv {
+			return
+		}
+		if val := strings.TrimSpace(ioCfg.Getenv(ref.Name)); val != "" {
+			ioCfg.Redactor.Add(val)
+		}
+	}
+	addEnvRef(cfg.Server.ManagementSecret)
+	for _, p := range cfg.Providers {
+		addEnvRef(p.APIKey)
+		for _, k := range p.Keys {
+			addEnvRef(k.APIKey)
+		}
+	}
+}

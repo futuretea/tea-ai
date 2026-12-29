@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-//go:embed assets/index.html assets/style.css assets/app.js
+//go:embed assets/index.html assets/style.css assets/render.js assets/app.js
 var assetsFS embed.FS
 
 const cspHeader = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -20,6 +20,7 @@ var allowedAssets = map[string]staticAsset{
 	"":           {file: "assets/index.html", contentType: "text/html; charset=utf-8"},
 	"index.html": {file: "assets/index.html", contentType: "text/html; charset=utf-8"},
 	"style.css":  {file: "assets/style.css", contentType: "text/css; charset=utf-8"},
+	"render.js":  {file: "assets/render.js", contentType: "application/javascript; charset=utf-8"},
 	"app.js":     {file: "assets/app.js", contentType: "application/javascript; charset=utf-8"},
 }
 

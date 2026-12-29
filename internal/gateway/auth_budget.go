@@ -335,11 +335,23 @@ func ComputeActualCostUSD(modelID string, p config.ProviderConfig, u protocol.Us
 	return total
 }
 
+func estimateBlendedCost(modelID string, p config.ProviderConfig) float64 {
+	inP, outP, _, _ := modelPricingPerMillion(modelID, p)
+	if inP == 0 && outP == 0 {
+		if meta, ok := catalog.LookupMetadata(modelID); !ok || meta.Pricing == nil {
+			if ov, has := config.LookupModelOverride(p.Models, modelID); !has || ov.Pricing == nil || (ov.Pricing.Input == nil && ov.Pricing.Output == nil) {
+				return 1e9
+			}
+		}
+	}
+	return (inP + 3*outP) / 4
+}
+
 func modelPricingPerMillion(modelID string, p config.ProviderConfig) (inP, outP, crP, cwP float64) {
 	if meta, ok := catalog.LookupMetadata(modelID); ok && meta.Pricing != nil {
 		inP, outP, crP, cwP = meta.Pricing.Input, meta.Pricing.Output, meta.Pricing.CacheRead, meta.Pricing.CacheWrite
 	}
-	if ov, ok := p.Models[modelID]; ok && ov.Pricing != nil {
+	if ov, ok := config.LookupModelOverride(p.Models, modelID); ok && ov.Pricing != nil {
 		if ov.Pricing.Input != nil {
 			inP = *ov.Pricing.Input
 		}

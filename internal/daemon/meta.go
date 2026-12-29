@@ -43,6 +43,7 @@ type HealthStatus struct {
 	PID       int       `json:"pid"`
 	Addr      string    `json:"addr"`
 	Version   string    `json:"version"`
+	SafeMode  bool      `json:"safe_mode,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 }
 
@@ -69,7 +70,7 @@ func IsLoopbackListenAddr(addr string) bool {
 	if err != nil {
 		return false
 	}
-	return ip.IsLoopback()
+	return ip.WithZone("").Unmap().IsLoopback()
 }
 
 // ReadMeta loads daemon.json without acquiring daemon.lock (read-only probe).

@@ -106,6 +106,9 @@ func (d *anthropicStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 	if json.Unmarshal(trimmed, &ev) != nil {
 		return nil
 	}
+	if isInlineStreamError(ev) {
+		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
+	}
 	switch strVal(ev["type"]) {
 	case "message_start":
 		return d.decodeMessageStart(ev)
@@ -115,8 +118,6 @@ func (d *anthropicStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 		return d.decodeBlockDelta(ev)
 	case "message_delta":
 		return d.decodeMessageDelta(ev)
-	case "error":
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
 	default:
 		return nil
 	}
@@ -204,21 +205,32 @@ func (d *anthropicStreamDecoder) decodeMessageDelta(ev map[string]any) []StreamE
 }
 
 type anthropicStreamEncoder struct {
-	id         string
-	model      string
-	started    bool
-	done       bool
-	blockIdx   int
-	openKind   string // "" | "thinking" | "text" | "tool"
-	usage      Usage
-	stopReason string
+	id            string
+	model         string
+	started       bool
+	done          bool
+	blockIdx      int
+	openKind      string // "" | "thinking" | "text" | "tool"
+	activeToolIdx int
+	toolOrder     []int
+	tools         map[int]*anthropicToolBuf
+	usage         Usage
+	stopReason    string
 }
 
 func newAnthropicStreamEncoder(model string) *anthropicStreamEncoder {
-	return &anthropicStreamEncoder{id: defaultRespID("", "msg_"), model: model}
+	return &anthropicStreamEncoder{
+		id:            defaultRespID("", "msg_"),
+		model:         model,
+		activeToolIdx: -1,
+		tools:         make(map[int]*anthropicToolBuf),
+	}
 }
 
 func (e *anthropicStreamEncoder) Encode(ev StreamEvent) [][]byte {
+	if e.done {
+		return nil
+	}
 	switch ev.Type {
 	case EventStart:
 		return e.encodeStart(ev)
@@ -268,19 +280,6 @@ func (e *anthropicStreamEncoder) encodeContentDelta(ev StreamEvent) [][]byte {
 	})}
 }
 
-func (e *anthropicStreamEncoder) encodeToolEvent(ev StreamEvent) [][]byte {
-	if ev.Type == EventToolStart {
-		return e.encodeToolStart(ev)
-	}
-	if e.openKind != "tool" {
-		return nil
-	}
-	return [][]byte{sseNamedFrame("content_block_delta", map[string]any{
-		"type": "content_block_delta", "index": e.blockIdx,
-		"delta": map[string]any{"type": "input_json_delta", "partial_json": ev.ToolArgsDelta},
-	})}
-}
-
 func (e *anthropicStreamEncoder) Flush() [][]byte {
 	if e.done {
 		return nil
@@ -307,10 +306,11 @@ func (e *anthropicStreamEncoder) closeOpenBlock() [][]byte {
 	if e.openKind == "" {
 		return nil
 	}
-	frame := sseNamedFrame("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.blockIdx})
+	out := [][]byte{sseNamedFrame("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.blockIdx})}
 	e.blockIdx++
 	e.openKind = ""
-	return [][]byte{frame}
+	e.activeToolIdx = -1
+	return out
 }
 
 func (e *anthropicStreamEncoder) encodeThinkingDelta(txt string) [][]byte {
@@ -347,20 +347,6 @@ func (e *anthropicStreamEncoder) encodeTextDelta(txt string) [][]byte {
 	return out
 }
 
-func (e *anthropicStreamEncoder) encodeToolStart(ev StreamEvent) [][]byte {
-	out := e.ensureMessageStart()
-	out = append(out, e.closeOpenBlock()...)
-	e.openKind = "tool"
-	out = append(out, sseNamedFrame("content_block_start", map[string]any{
-		"type": "content_block_start", "index": e.blockIdx,
-		"content_block": map[string]any{
-			"type": "tool_use", "id": EncodeToolID(ev.ToolID, maxSafeToolID),
-			"name": ev.ToolName, "input": map[string]any{},
-		},
-	}))
-	return out
-}
-
 func (e *anthropicStreamEncoder) finish() [][]byte {
 	if e.done {
 		return nil
@@ -368,6 +354,7 @@ func (e *anthropicStreamEncoder) finish() [][]byte {
 	e.done = true
 	out := e.ensureMessageStart()
 	out = append(out, e.closeOpenBlock()...)
+	out = append(out, e.flushPendingTools()...)
 	out = append(out, sseNamedFrame("message_delta", map[string]any{
 		"type":  "message_delta",
 		"delta": map[string]any{"stop_reason": anthropicStopReason(e.stopReason), "stop_sequence": nil},

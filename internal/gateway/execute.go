@@ -1,10 +1,8 @@
 package gateway
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -62,6 +60,10 @@ func (h *Handler) executeRoute(
 		hadFailover = true
 		failoverQuota = failoverQuota || decision.IsQuotaOrAuth
 		if !decision.ShouldContinue() || !hasNext {
+			if obsTok := usageTokens(outcome.Result.Usage); obsTok > 0 {
+				actualTokens = obsTok
+				actualUSD = ComputeActualCostUSD(cand.ModelID, cand.Provider, outcome.Result.Usage)
+			}
 			h.recordFailedUsage(caller, cand, proto, outcome, decision, idx)
 			h.writeFinalFailure(w, cand, outcome, decision, err)
 			return
@@ -111,12 +113,7 @@ func (h *Handler) tryCandidate(
 	seq := h.cooldown.NextSeq()
 	spec, err := h.buildTargetSpec(cand, proto, body, suffix, rawQuery, rewriteBody, route.ThinkingOverride)
 	if err != nil {
-		dec := FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
-			Reason: "key_resolve_error", IsQuotaOrAuth: true, NoClientRetry: true,
-		}
-		h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, cfg.Routing, cand.DisableCooling)
-		return false, dec, protocol.AttemptOutcome{}, err
+		return false, h.handleSpecBuildError(cand, seq, err, cfg.Routing), protocol.AttemptOutcome{}, err
 	}
 
 	h.stats.MarkProbed(cand.ID)
@@ -137,12 +134,30 @@ func (h *Handler) tryCandidate(
 		return true, FailureDecision{}, outcome, nil
 	}
 	if ctxErr := r.Context().Err(); ctxErr != nil {
+		settleObservedOrEstimated(cand, outcome.Result.Usage, estTokens, estUSD, actualTokens, actualUSD)
 		h.recordFailedUsage(callerFromContext(r.Context()), cand, proto, outcome, FailureDecision{Reason: "client_canceled"}, failoverCount)
 		return true, FailureDecision{}, outcome, ctxErr
 	}
 	dec := h.classifyOutcome(outcome, err, cfg.Routing)
 	h.recordCandidateCooldown(cand, seq, dec, cfg.Routing)
 	return false, dec, outcome, err
+}
+
+func (h *Handler) handleSpecBuildError(cand Candidate, seq uint64, err error, rc config.RoutingConfig) FailureDecision {
+	if errors.Is(err, protocol.ErrInvalidRequest) {
+		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "invalid_request"}
+	}
+	dec := FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
+		Reason: "key_resolve_error", IsQuotaOrAuth: true, NoClientRetry: true,
+	}
+	h.cooldown.RecordFailure(cand.ProviderID, cand.KeyID, cand.ModelID, seq, dec, rc, cand.DisableCooling)
+	return dec
+}
+
+func settleObservedOrEstimated(cand Candidate, u protocol.Usage, estTokens int64, estUSD float64, actualTokens *int64, actualUSD *float64) {
+	*actualTokens = max(usageTokens(u), estTokens)
+	*actualUSD = maxFloat(ComputeActualCostUSD(cand.ModelID, cand.Provider, u), estUSD)
 }
 
 func (h *Handler) recordCandidateCooldown(cand Candidate, seq uint64, dec FailureDecision, rc config.RoutingConfig) {
@@ -172,7 +187,7 @@ func (h *Handler) finishCommittedAttempt(
 	actualTokens *int64,
 	actualUSD *float64,
 ) {
-	totalTokens := res.Usage.InputTokens + res.Usage.OutputTokens + res.Usage.CacheReadTokens + res.Usage.CacheWriteTokens
+	totalTokens := usageTokens(res.Usage)
 	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, res.Usage)
 	if err != nil {
 		// Prevent abort-before-[DONE] budget bypass: settle observed usage or conservative input estimate.
@@ -189,6 +204,8 @@ func (h *Handler) finishCommittedAttempt(
 		return
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 || res.InlineErrorSeen {
+		*actualTokens = totalTokens
+		*actualUSD = costUSD
 		reason := "upstream_error"
 		if res.InlineErrorSeen {
 			reason = "inline_stream_error"
@@ -200,7 +217,7 @@ func (h *Handler) finishCommittedAttempt(
 	h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, seq)
 	*actualTokens = totalTokens
 	*actualUSD = costUSD
-	h.stats.RecordObservation(cand.ID, totalTokens, res.TTFT)
+	h.stats.RecordObservation(cand.ID, totalTokens, effectiveLatency(res))
 	h.affinity.Record(route.Scope, sessionID, cand.ID, route.Affinity, res.Usage, hadFailover, failoverQuota)
 	h.recordSuccessUsage(callerFromContext(r.Context()), cand, proto, res, costUSD, failoverCount)
 	if h.opts.OnResult != nil {
@@ -208,8 +225,22 @@ func (h *Handler) finishCommittedAttempt(
 	}
 }
 
+func effectiveLatency(res protocol.Result) time.Duration {
+	if res.TTFT > 0 {
+		return res.TTFT
+	}
+	if !res.Streamed && res.Duration > 0 {
+		return res.Duration
+	}
+	return 0
+}
+
+func usageTokens(u protocol.Usage) int64 {
+	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
+}
+
 func (h *Handler) recordSuccessUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, res protocol.Result, costUSD float64, failovers int) {
-	totalTokens := res.Usage.InputTokens + res.Usage.OutputTokens + res.Usage.CacheReadTokens + res.Usage.CacheWriteTokens
+	totalTokens := usageTokens(res.Usage)
 	if h.opts.Store != nil {
 		h.opts.Store.RecordUsageAsync(store.UsageRecord{
 			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
@@ -230,7 +261,7 @@ func (h *Handler) recordSuccessUsage(caller *CallerIdentity, cand Candidate, pro
 
 func (h *Handler) recordFailedUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, outcome protocol.AttemptOutcome, dec FailureDecision, failovers int) {
 	u := outcome.Result.Usage
-	totalTokens := u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
+	totalTokens := usageTokens(u)
 	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, u)
 	status := outcome.Result.StatusCode
 	if h.opts.Store != nil {
@@ -249,44 +280,6 @@ func (h *Handler) recordFailedUsage(caller *CallerIdentity, cand Candidate, prot
 		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: status,
 		Tokens: totalTokens, CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(), Reason: dec.Reason,
 	})
-}
-
-func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc config.RoutingConfig) FailureDecision {
-	if errors.Is(err, protocol.ErrInvalidRequest) {
-		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "invalid_request"}
-	}
-	if outcome.EmptyStream {
-		return ClassifyTransportError("empty_stream")
-	}
-	if outcome.TimedOut {
-		return ClassifyTransportError("bootstrap_timeout")
-	}
-	if outcome.HeldResponse != nil {
-		status := outcome.HeldResponse.StatusCode
-		if outcome.InlineError && status == http.StatusOK {
-			status = 0
-		}
-		errBody := outcome.HeldResponse.ErrorBody
-		if len(errBody) == 0 {
-			errBody = outcome.HeldResponse.Body
-		}
-		return ClassifyHTTPFailure(status, outcome.HeldResponse.Headers, errBody, rc.RequestScopedErrors, h.nowFn())
-	}
-	reason := "transport_error"
-	if isTimeoutError(err) {
-		reason = "upstream_timeout"
-	}
-	return ClassifyTransportError(reason)
-}
-
-func (h *Handler) applyFinalFailureHeaders(headers http.Header, status int, passthroughOnly bool, dec FailureDecision) {
-	if !passthroughOnly {
-		CapRetryAfterHeader(headers, h.nowFn(), maxClientRetryAfterSeconds, dec.NoClientRetry)
-		return
-	}
-	if dec.NoClientRetry || dec.IsQuotaOrAuth || status == http.StatusTooManyRequests || status == 529 {
-		headers.Set("X-Should-Retry", "false")
-	}
 }
 
 func (h *Handler) writeFinalFailure(w http.ResponseWriter, cand Candidate, outcome protocol.AttemptOutcome, dec FailureDecision, err error) {
@@ -314,14 +307,6 @@ func (h *Handler) writeFinalFailure(w http.ResponseWriter, cand Candidate, outco
 		msg = fmt.Sprintf("upstream request failed: %s", h.cleanError(err))
 	}
 	writeJSONError(w, code, "upstream_error", msg)
-}
-
-func isTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, protocol.ErrBootstrapTimeout) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // ProxyPool reuses per-proxy_url HTTP clients that always clone DefaultTransport,

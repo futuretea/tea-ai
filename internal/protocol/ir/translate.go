@@ -206,34 +206,6 @@ func (t *StreamTranslator) Usage() Usage          { return t.usage }
 func (t *StreamTranslator) InlineError() bool     { return t.inlineErrorSeen }
 func (t *StreamTranslator) SubstantiveSeen() bool { return t.substantiveSeen }
 
-func isSubstantiveEvent(et StreamEventType) bool {
-	switch et {
-	case EventTextDelta, EventThinkingDelta, EventToolStart, EventToolDelta:
-		return true
-	default:
-		return false
-	}
-}
-
-func mergeUsage(prev, next Usage) Usage {
-	if next.InputTokens > prev.InputTokens {
-		prev.InputTokens = next.InputTokens
-	}
-	if next.OutputTokens > prev.OutputTokens {
-		prev.OutputTokens = next.OutputTokens
-	}
-	if next.CacheReadTokens > prev.CacheReadTokens {
-		prev.CacheReadTokens = next.CacheReadTokens
-	}
-	if next.CacheWriteTokens > prev.CacheWriteTokens {
-		prev.CacheWriteTokens = next.CacheWriteTokens
-	}
-	if next.ReasoningTokens > prev.ReasoningTokens {
-		prev.ReasoningTokens = next.ReasoningTokens
-	}
-	return prev
-}
-
 // Small pure helpers shared across protocol codecs.
 func strVal(v any) string {
 	s, _ := v.(string)
@@ -365,34 +337,4 @@ func joinSystemParts(parts []SystemPart) string {
 		sb.WriteString(p.Text)
 	}
 	return sb.String()
-}
-
-func hasTruthyError(v any) bool {
-	if v == nil {
-		return false
-	}
-	switch x := v.(type) {
-	case bool:
-		return x
-	case string:
-		return strings.TrimSpace(x) != ""
-	default:
-		return true
-	}
-}
-
-func extractErrorMessage(ev map[string]any) string {
-	if em, ok := ev["error"].(map[string]any); ok {
-		if msg := strVal(em["message"]); msg != "" {
-			return msg
-		}
-	}
-	if resp, ok := ev["response"].(map[string]any); ok {
-		if em, ok := resp["error"].(map[string]any); ok {
-			if msg := strVal(em["message"]); msg != "" {
-				return msg
-			}
-		}
-	}
-	return firstNonEmptyStr(strVal(ev["message"]), "upstream error")
 }

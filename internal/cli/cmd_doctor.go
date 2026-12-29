@@ -13,6 +13,7 @@ import (
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
+	"github.com/futuretea/tea-ai/internal/vault"
 )
 
 type doctorWarning struct {
@@ -53,6 +54,13 @@ func runDoctor(ctx context.Context, _ []string, jsonMode bool, ioCfg IO) error {
 }
 
 func populateConfigAndVaultHealth(ctx context.Context, home, cfgPath string, ioCfg IO, report *doctorReport) error {
+	mode, err := vault.ResolveMode(ioCfg.Getenv)
+	if err != nil {
+		return err
+	}
+	if err := vault.CheckBackendConflict(home, mode); err != nil {
+		return err
+	}
 	cfg, exists, err := inspectConfig(cfgPath)
 	if err != nil {
 		return err
@@ -64,8 +72,16 @@ func populateConfigAndVaultHealth(ctx context.Context, home, cfgPath string, ioC
 	report.ProviderCount = len(cfg.Providers)
 	report.Warnings = collectDoctorWarnings(cfg)
 	if configUsesVault(cfg) {
-		if _, vErr := openVaultForCLI(ctx, home, "", ioCfg); vErr != nil {
+		v, vErr := openVaultReadOnlyForCLI(ctx, home, "", ioCfg)
+		if vErr != nil {
 			return vErr
+		}
+		for _, secretID := range collectEnabledVaultIDs(cfg) {
+			sec, getErr := v.Get(ctx, secretID)
+			if getErr != nil {
+				return getErr
+			}
+			ioCfg.Redactor.Add(sec)
 		}
 	}
 	return nil
@@ -231,6 +247,9 @@ func inspectConfig(cfgPath string) (*config.Config, bool, error) {
 	}
 	cfg, err := config.LoadFile(cfgPath)
 	if err != nil {
+		return nil, true, err
+	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
 		return nil, true, err
 	}
 	return cfg, true, nil

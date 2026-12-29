@@ -34,7 +34,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 }
 
 export function parseJsonc(text: string): unknown {
-  return JSON.parse(stripJsonComments(text.replace(/^\uFEFF/, "")));
+  return JSON.parse(stripTrailingCommas(stripJsonComments(text.replace(/^\uFEFF/, ""))));
 }
 
 function readJsonStringEnd(text: string, start: number): number {
@@ -81,6 +81,35 @@ function stripJsonComments(text: string): string {
       continue;
     }
     out += text[i];
+  }
+  return out;
+}
+
+const NON_VALUE_PREV = new Set(["", "[", "{", ","]);
+
+function isTrailingComma(text: string, idx: number, prev: string): boolean {
+  if (text[idx] !== "," || NON_VALUE_PREV.has(prev)) return false;
+  let j = idx + 1;
+  while (j < text.length && /\s/.test(text[j]!)) j += 1;
+  const next = text[j];
+  return next === "}" || next === "]";
+}
+
+function stripTrailingCommas(text: string): string {
+  let out = "";
+  let prev = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      const end = readJsonStringEnd(text, i);
+      out += text.slice(i, end + 1);
+      prev = '"';
+      i = end;
+      continue;
+    }
+    if (isTrailingComma(text, i, prev)) continue;
+    out += ch;
+    if (!/\s/.test(ch)) prev = ch;
   }
   return out;
 }

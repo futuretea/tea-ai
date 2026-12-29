@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -292,9 +293,10 @@ func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.
 
 	proxyCfg := config.DefaultConfig()
 	proxyCfg.Providers["via-proxy"] = config.ProviderConfig{
-		APIKey:    "none",
-		ProxyURL:  proxySrv.URL,
-		Endpoints: config.EndpointsConfig{Chat: "http://upstream.example.invalid/v1"},
+		APIKey:                     "none",
+		AllowUnauthenticatedRemote: true,
+		ProxyURL:                   proxySrv.URL,
+		Endpoints:                  config.EndpointsConfig{Chat: "http://upstream.example.invalid/v1"},
 	}
 	proxySvc := catalog.NewService(t.TempDir(), nil)
 	defer proxySvc.CloseIdleConnections()
@@ -330,5 +332,147 @@ func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.
 		Endpoints: config.EndpointsConfig{Chat: directUp.URL + "/v1"},
 	}, nil); err == nil {
 		t.Fatalf("invalid proxy_url scheme succeeded instead of failing closed")
+	}
+}
+
+func TestValidateEffectiveProvidersRejectsRemotePresetNone(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Preset: "openai",
+		APIKey: "none",
+	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err == nil {
+		t.Fatalf("expected preset=openai + api_key=none without allow_unauthenticated_remote to be rejected")
+	}
+
+	// Keys[] slot with api_key: none on a remote preset must also fail.
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Preset: "openai",
+		Keys:   []config.KeyAccountConfig{{ID: "k1", APIKey: "none"}},
+	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err == nil {
+		t.Fatalf("expected preset=openai + keys[0]=none without allow_unauthenticated_remote to be rejected")
+	}
+
+	// NoList remote preset (ark-coding) + api_key: none must fail ProbeProvider AND be filtered from ListModels & groups.
+	svc := catalog.NewService(t.TempDir(), nil)
+	noListProv := config.ProviderConfig{Preset: "ark-coding", APIKey: "none"}
+	if _, _, err := svc.ProbeProvider(context.Background(), "ark-coding", noListProv, nil); err == nil {
+		t.Fatalf("ProbeProvider allowed NoList remote preset with api_key: none")
+	}
+	badCfg := config.DefaultConfig()
+	badCfg.Providers["ark-coding"] = noListProv
+	badCfg.Groups["g"] = config.RouteGroupConfig{Members: []string{"ark-coding/ark-code-latest"}}
+	for _, m := range svc.ListModels(context.Background(), badCfg, nil, false) {
+		if m.OwnedBy == "ark-coding" {
+			t.Fatalf("ListModels advertised disallowed remote preset+none provider: %+v", m)
+		}
+		if m.ID == "group/g" && len(m.NativeEndpoints) > 0 {
+			t.Fatalf("group/g inherited endpoints from disallowed provider: %+v", m)
+		}
+	}
+
+	// Explicit opt-in is permitted, and loopback preset (ollama) is permitted without opt-in.
+	cfg.Providers["openai"] = config.ProviderConfig{
+		Preset:                     "openai",
+		APIKey:                     "none",
+		AllowUnauthenticatedRemote: true,
+	}
+	cfg.Providers["ollama"] = config.ProviderConfig{
+		Preset: "ollama",
+		APIKey: "none",
+	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+		t.Fatalf("expected opt-in remote preset and loopback ollama preset to pass: %v", err)
+	}
+}
+
+func TestCatalogGroupPrecisionAndAnthropicFetchHeadersAndKeyError(t *testing.T) {
+	// P1-21 + P2-17: buildModelsRequest sends anthropic-version under bearer/none, suppresses Go-http-client/1.1,
+	// and propagates resolveKey errors instead of sending an unauthenticated request.
+	var gotUA, gotAnthVer string
+	var hitCount atomic.Int32
+	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount.Add(1)
+		gotUA = r.Header.Get("User-Agent")
+		gotAnthVer = r.Header.Get("anthropic-version")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6","modalities":{"input":["text","image"],"output":["text"]},"native_endpoints":["/v1/responses"]}]}`))
+	}))
+	defer anthSrv.Close()
+
+	svc := catalog.NewService(t.TempDir(), nil)
+	defer svc.CloseIdleConnections()
+
+	// resolveKey error must fail fast without hitting upstream.
+	if _, _, err := svc.ProbeProvider(context.Background(), "anth", config.ProviderConfig{
+		APIKey:     "${MISSING_KEY}",
+		AuthHeader: "bearer",
+		Endpoints:  config.EndpointsConfig{Anthropic: anthSrv.URL},
+	}, func(string, config.ProviderConfig) (string, error) {
+		return "", errors.New("vault locked")
+	}); err == nil || hitCount.Load() != 0 {
+		t.Fatalf("resolveKey error should abort without HTTP call: err=%v hits=%d", err, hitCount.Load())
+	}
+
+	// Valid probe with AuthHeader=bearer against Anthropic endpoint must still send anthropic-version and empty User-Agent.
+	if n, _, err := svc.ProbeProvider(context.Background(), "anth", config.ProviderConfig{
+		APIKey:     "none",
+		AuthHeader: "bearer",
+		Endpoints:  config.EndpointsConfig{Anthropic: anthSrv.URL},
+	}, nil); err != nil || n != 1 {
+		t.Fatalf("anth probe failed: n=%d err=%v", n, err)
+	}
+	if gotAnthVer != "2023-06-01" {
+		t.Fatalf("Anthropic /models anthropic-version = %q, want 2023-06-01", gotAnthVer)
+	}
+	if strings.Contains(gotUA, "Go-http-client") {
+		t.Fatalf("catalog /models leaked Go default User-Agent: %q", gotUA)
+	}
+
+	// P1-20 + P2-21: Disjoint empty native_endpoints preserved on group, disabled #key_id skipped,
+	// vision input modalities intersected, and case-insensitive p.Models override matched.
+	falseVal := false
+	visionSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"Claude-Sonnet-4-6","modalities":{"input":["text","image"],"output":["text"]}}]}`))
+	}))
+	defer visionSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["disjoint"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Anthropic: anthSrv.URL, Chat: anthSrv.URL + "/v1"},
+	}
+	cfg.Providers["vision"] = config.ProviderConfig{
+		Endpoints: config.EndpointsConfig{Anthropic: visionSrv.URL},
+		Keys: []config.KeyAccountConfig{
+			{ID: "disabled", APIKey: "none", Enabled: &falseVal},
+			{ID: "active", APIKey: "none"},
+		},
+		Models: map[string]config.ModelOverride{
+			"claude-sonnet-4-6": {ContextLength: 555000},
+		},
+	}
+	cfg.Groups["disjoint-g"] = config.RouteGroupConfig{Members: []string{"disjoint/claude-sonnet-4-6"}}
+	cfg.Groups["disabled-key-g"] = config.RouteGroupConfig{Members: []string{"vision/Claude-Sonnet-4-6#disabled"}}
+	cfg.Groups["vision-g"] = config.RouteGroupConfig{Members: []string{"vision/Claude-Sonnet-4-6#active"}}
+
+	models := svc.ListModels(context.Background(), cfg, nil, true)
+	byID := make(map[string]catalog.ModelEntry, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	if got := byID["group/disjoint-g"].NativeEndpoints; len(got) != 0 {
+		t.Fatalf("group/disjoint-g falsely fell back to heuristic instead of empty disjoint native_endpoints: %v", got)
+	}
+	if got := byID["group/disabled-key-g"].NativeEndpoints; len(got) != 0 {
+		t.Fatalf("group/disabled-key-g included disabled #key_id member: %v", got)
+	}
+	if vm := byID["vision/Claude-Sonnet-4-6"]; vm.ContextLength != 555000 {
+		t.Fatalf("case-insensitive p.Models override missed: ctx=%d, want 555000", vm.ContextLength)
+	}
+	if vg := byID["group/vision-g"]; vg.Modalities == nil || !slices.Equal(vg.Modalities.Input, []string{"text", "image"}) {
+		t.Fatalf("group/vision-g lost image modality: %+v", vg.Modalities)
 	}
 }

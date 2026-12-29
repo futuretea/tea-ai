@@ -38,6 +38,9 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 }
 
 func buildModelsRequest(ctx context.Context, id string, p config.ProviderConfig, resolveKey KeyResolver) (*http.Request, error) {
+	if err := ValidateEffectiveProvider(id, p); err != nil {
+		return nil, err
+	}
 	endpoint, proto := selectModelsFetchURL(p.Endpoints)
 	if endpoint == "" {
 		return nil, errors.New("no list endpoint configured")
@@ -46,16 +49,30 @@ func buildModelsRequest(ctx context.Context, id string, p config.ProviderConfig,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	for k, v := range p.Headers {
-		req.Header.Set(k, v)
-	}
+	applyCatalogBaseHeaders(req, proto, p)
 	if resolveKey != nil {
-		if key, keyErr := resolveKey(id, p); keyErr == nil && key != "" {
+		key, keyErr := resolveKey(id, p)
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		if key != "" {
 			applyCatalogAuthHeader(req, proto, p.AuthHeader, key)
 		}
 	}
 	return req, nil
+}
+
+func applyCatalogBaseHeaders(req *http.Request, proto string, p config.ProviderConfig) {
+	req.Header.Set("Accept", "application/json")
+	for k, v := range p.Headers {
+		req.Header.Set(k, v)
+	}
+	if _, hasUA := req.Header["User-Agent"]; !hasUA {
+		req.Header["User-Agent"] = []string{""}
+	}
+	if proto == "anthropic" && req.Header.Get("anthropic-version") == "" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
@@ -94,9 +111,6 @@ func applyCatalogAuthHeader(req *http.Request, proto, authMode, key string) {
 	switch {
 	case mode == "x-api-key" || (isDefault && proto == "anthropic"):
 		req.Header.Set("x-api-key", key)
-		if proto == "anthropic" {
-			req.Header.Set("anthropic-version", "2023-06-01")
-		}
 	case mode == "x-goog-api-key" || (isDefault && proto == "gemini"):
 		req.Header.Set("x-goog-api-key", key)
 	default:

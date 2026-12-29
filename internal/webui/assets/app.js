@@ -3,136 +3,26 @@
 // Keep auth token strictly in memory (never browser storage, cookies, or query strings).
 let authToken = "";
 let currentETag = "";
+let connGen = 0;
+let connAbort = null;
 let sseAbort = null;
+let sseRetryTimer = null;
+let sseBackoffMs = 1000;
 let sseGen = 0;
 let lastEventId = "";
 
-const el = (id) => document.getElementById(id);
+const MAX_SSE_BUFFER_CHARS = 1024 * 1024;
+const MAX_SSE_BACKOFF_MS = 30000;
 
-function showBanner(msg, kind) {
-  const b = el("banner");
-  b.textContent = msg;
-  b.className = "banner" + (kind ? " " + kind : "");
-}
-
-function clearBanner() {
-  el("banner").className = "banner hidden";
-}
-
-function fmtTokens(n) {
-  const v = Number(n || 0);
-  if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
-  if (v >= 1e3) return (v / 1e3).toFixed(1) + "k";
-  return String(v);
-}
-
-function fmtUSD(v) {
-  return "$" + Number(v || 0).toFixed(4);
-}
+const isLiveConn = (c) => c === connGen;
+const isLiveSSE = (c, g) => c === connGen && g === sseGen;
 
 async function apiFetch(path, opts) {
   const headers = Object.assign({ Accept: "application/json" }, (opts && opts.headers) || {});
   if (authToken) headers.Authorization = "Bearer " + authToken;
-  return fetch(path, Object.assign({}, opts, { headers }));
-}
-
-function setManagementControlsEnabled(enabled) {
-  el("btn-reload").disabled = !enabled;
-  el("btn-reset-cd").disabled = !enabled;
-  el("btn-config-load").disabled = !enabled;
-  el("btn-config-save").disabled = !enabled;
-}
-
-function renderUsageSummary(u) {
-  el("stat-req").textContent = String(u.requests || 0);
-  el("stat-tok").textContent = fmtTokens((u.input_tokens || 0) + (u.output_tokens || 0));
-  el("stat-usd").textContent = fmtUSD(u.cost_usd);
-}
-
-function renderStatus(st) {
-  el("badge-version").textContent = "v" + (st.version || "?");
-  el("badge-mode").textContent = st.mode || "local";
-  el("badge-safe").classList.toggle("hidden", !st.safe_mode);
-  el("btn-config-save").disabled = Boolean(st.safe_mode) || authToken.startsWith("tea_sk_");
-  el("stat-pg").textContent = String(st.providers_count || 0) + " / " + String(st.groups_count || 0);
-  renderUsageSummary(st.usage_24h || {});
-  const cd = Array.isArray(st.cooldowns) ? st.cooldowns : [];
-  const inf = Array.isArray(st.in_flight) ? st.in_flight : [];
-  el("stat-live").textContent = String(inf.length) + " / " + String(cd.length);
-  renderCooldowns(cd);
-}
-
-function renderUserSummary(me) {
-  const day = (me.used && me.used.day) || {};
-  el("badge-version").textContent = me.name || me.key_id || "client";
-  el("badge-mode").textContent = "role=" + (me.role || "user");
-  el("badge-safe").classList.add("hidden");
-  el("stat-pg").textContent = "scoped key";
-  el("stat-req").textContent = "-";
-  el("stat-tok").textContent = fmtTokens(day.tokens);
-  el("stat-usd").textContent = fmtUSD(day.usd);
-  el("stat-live").textContent = String(me.in_flight || 0) + " / -";
-  el("cooldown-list").textContent = "Global cooldowns require admin or readonly role.";
-}
-
-function renderCooldowns(items) {
-  const box = el("cooldown-list");
-  box.textContent = "";
-  if (items.length === 0) {
-    box.textContent = "No active cooldowns.";
-    return;
-  }
-  for (const item of items) {
-    const row = document.createElement("div");
-    row.className = "mono";
-    const key = [item.provider, item.key_id, item.model].filter(Boolean).join("/");
-    row.textContent = key + " — " + (item.reason || "cooling") + " (" + String(item.remaining_seconds || 0) + "s)";
-    box.appendChild(row);
-  }
-}
-
-function appendUsageRow(tbody, cells) {
-  const tr = document.createElement("tr");
-  for (const text of cells) {
-    const td = document.createElement("td");
-    td.textContent = text;
-    tr.appendChild(td);
-  }
-  tbody.appendChild(tr);
-}
-
-function renderUsageTable(report) {
-  const tbody = el("usage-rows");
-  tbody.textContent = "";
-  const list = Array.isArray(report.by_model) ? report.by_model : [];
-  if (list.length === 0) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 4;
-    td.className = "muted";
-    td.textContent = "No recorded usage in this range.";
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-    return;
-  }
-  for (const row of list) {
-    appendUsageRow(tbody, [
-      String(row.provider || "") + "/" + String(row.model || ""),
-      String(row.requests || 0),
-      fmtTokens(row.total_tokens),
-      fmtUSD(row.cost_usd),
-    ]);
-  }
-}
-
-function appendEventRow(evType, data) {
-  const list = el("event-list");
-  const li = document.createElement("li");
-  const ts = data.ts ? new Date(data.ts * 1000).toLocaleTimeString() : new Date().toLocaleTimeString();
-  const detail = [data.provider, data.model, data.status_code, data.reason].filter(Boolean).join(" ");
-  li.textContent = "[" + ts + "] " + evType + (detail ? " · " + detail : "");
-  list.prepend(li);
-  while (list.children.length > 50) list.removeChild(list.lastChild);
+  const init = Object.assign({}, opts, { headers });
+  if (!init.signal && connAbort) init.signal = connAbort.signal;
+  return fetch(path, init);
 }
 
 function parseSSEFrame(frame) {
@@ -146,26 +36,34 @@ function parseSSEFrame(frame) {
   if (dataLines.length === 0) return;
   try {
     const parsed = JSON.parse(dataLines.join("\n"));
-    if (evType === "snapshot") renderStatus(parsed);
+    if (evType === "snapshot") renderStatus(parsed, authToken);
     else appendEventRow(evType, parsed);
   } catch {
     return;
   }
 }
 
-async function pumpSSEStream(reader) {
+async function pumpSSEStream(reader, myConn, myGen) {
   const dec = new TextDecoder();
   let buf = "";
+  let discarding = false;
   try {
     for (;;) {
       const chunk = await reader.read();
-      if (chunk.done) break;
-      buf += dec.decode(chunk.value, { stream: true });
+      if (chunk.done || !isLiveSSE(myConn, myGen)) break;
+      const text = dec.decode(chunk.value, { stream: true });
+      if (buf.endsWith("\r") && text.startsWith("\n")) buf = buf.slice(0, -1);
+      buf += text.replace(/\r\n/g, "\n");
       let idx = buf.indexOf("\n\n");
       while (idx >= 0) {
-        parseSSEFrame(buf.slice(0, idx));
+        if (!discarding) parseSSEFrame(buf.slice(0, idx));
+        discarding = false;
         buf = buf.slice(idx + 2);
         idx = buf.indexOf("\n\n");
+      }
+      if (buf.length > MAX_SSE_BUFFER_CHARS) {
+        discarding = true;
+        buf = buf.slice(-2);
       }
     }
   } finally {
@@ -174,9 +72,34 @@ async function pumpSSEStream(reader) {
   }
 }
 
-async function startEvents() {
+function scheduleSSEReconnect(myConn, myGen) {
+  if (!isLiveSSE(myConn, myGen) || !authToken) return;
+  const delay = sseBackoffMs;
+  sseBackoffMs = Math.min(MAX_SSE_BACKOFF_MS, sseBackoffMs * 2);
+  el("sse-state").textContent = "reconnecting (" + String(Math.round(delay / 1000)) + "s)";
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = null;
+    if (isLiveSSE(myConn, myGen) && authToken) void startEvents(true);
+  }, delay);
+}
+
+async function handleEventsResponse(res, myConn, myGen) {
+  if (!res.ok || !res.body) {
+    el("sse-state").textContent = "HTTP " + String(res.status);
+    if (res.status >= 500) scheduleSSEReconnect(myConn, myGen);
+    return;
+  }
+  sseBackoffMs = 1000;
+  el("sse-state").textContent = "live";
+  await pumpSSEStream(res.body.getReader(), myConn, myGen);
+  scheduleSSEReconnect(myConn, myGen);
+}
+
+async function startEvents(isRetry) {
   stopEvents();
   if (!authToken) return;
+  if (!isRetry) sseBackoffMs = 1000;
+  const myConn = connGen;
   const myGen = ++sseGen;
   sseAbort = new AbortController();
   const headers = { Accept: "text/event-stream" };
@@ -184,21 +107,19 @@ async function startEvents() {
   el("sse-state").textContent = "connecting";
   try {
     const res = await apiFetch("/v1/tea-ai/events", { headers, signal: sseAbort.signal });
-    if (myGen !== sseGen) return;
-    if (!res.ok || !res.body) {
-      el("sse-state").textContent = "HTTP " + String(res.status);
-      return;
-    }
-    el("sse-state").textContent = "live";
-    await pumpSSEStream(res.body.getReader());
-    if (myGen === sseGen) el("sse-state").textContent = "closed";
+    if (!isLiveSSE(myConn, myGen)) return;
+    await handleEventsResponse(res, myConn, myGen);
   } catch {
-    if (myGen === sseGen) el("sse-state").textContent = "stopped";
+    scheduleSSEReconnect(myConn, myGen);
   }
 }
 
 function stopEvents() {
   sseGen += 1;
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
   if (sseAbort) sseAbort.abort();
   sseAbort = null;
   el("sse-state").textContent = "idle";
@@ -206,9 +127,15 @@ function stopEvents() {
 
 async function loadUsage() {
   if (!authToken) return;
-  const range = el("usage-range").value || "24h";
-  const res = await apiFetch("/v1/tea-ai/usage?range=" + encodeURIComponent(range));
-  if (res.ok) renderUsageTable(await res.json());
+  const myConn = connGen;
+  try {
+    const res = await apiFetch("/v1/tea-ai/usage?range=" + encodeURIComponent(el("usage-range").value || "24h"));
+    if (!isLiveConn(myConn) || !res.ok) return;
+    const data = await res.json();
+    if (isLiveConn(myConn)) renderUsageTable(data);
+  } catch {
+    if (isLiveConn(myConn)) showBanner("Failed to load usage summary (network error).", "error");
+  }
 }
 
 async function loadConfig() {
@@ -216,111 +143,174 @@ async function loadConfig() {
     el("config-etag").textContent = "etag: management token required";
     return;
   }
-  const res = await apiFetch("/_internal/config", { headers: { Accept: "application/yaml" } });
-  if (!res.ok) {
-    el("config-etag").textContent = "etag: unavailable (" + String(res.status) + ")";
-    return;
+  const myConn = connGen;
+  try {
+    const res = await apiFetch("/_internal/config", { headers: { Accept: "application/yaml" } });
+    if (!isLiveConn(myConn)) return;
+    if (!res.ok) {
+      el("config-etag").textContent = "etag: unavailable (" + String(res.status) + ")";
+      return;
+    }
+    const text = await res.text();
+    if (!isLiveConn(myConn)) return;
+    currentETag = res.headers.get("ETag") || "";
+    el("config-etag").textContent = "etag: " + (currentETag || "-");
+    el("config-editor").value = text;
+  } catch {
+    if (isLiveConn(myConn)) el("config-etag").textContent = "etag: network error";
   }
-  currentETag = res.headers.get("ETag") || "";
-  el("config-etag").textContent = "etag: " + (currentETag || "-");
-  el("config-editor").value = await res.text();
 }
 
-async function saveConfig() {
-  if (!authToken || !currentETag) {
-    showBanner("Load config.yaml first to acquire an ETag.", "error");
-    return;
+function validateConfigSaveReady() {
+  if (!authToken || authToken.startsWith("tea_sk_")) {
+    showBanner("Management token is required to save config.yaml.", "error");
+    return false;
   }
-  const res = await apiFetch("/_internal/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/yaml", "If-Match": currentETag },
-    body: el("config-editor").value,
-  });
+  if (!currentETag) {
+    showBanner("Load config.yaml first to acquire an ETag.", "error");
+    return false;
+  }
+  return true;
+}
+
+async function applySaveConfigResponse(res, myConn) {
   if (res.status === 412) {
     showBanner("Conflict (412): config.yaml changed concurrently. Click Refresh and retry.", "error");
     return;
   }
   if (!res.ok) {
-    showBanner("Save failed (" + String(res.status) + "): " + (await res.text()), "error");
+    const errText = await res.text();
+    if (isLiveConn(myConn)) showBanner("Save failed (" + String(res.status) + "): " + errText, "error");
     return;
   }
   currentETag = res.headers.get("ETag") || currentETag;
   el("config-etag").textContent = "etag: " + currentETag;
   showBanner("config.yaml saved and reloaded.", "ok");
+  await refreshAll({ keepBanner: true });
 }
 
-async function connectClientKey() {
+async function saveConfig() {
+  if (!validateConfigSaveReady()) return;
+  const myConn = connGen;
+  try {
+    const res = await apiFetch("/_internal/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/yaml", "If-Match": currentETag },
+      body: el("config-editor").value,
+    });
+    if (isLiveConn(myConn)) await applySaveConfigResponse(res, myConn);
+  } catch {
+    if (isLiveConn(myConn)) showBanner("Save failed (network error).", "error");
+  }
+}
+
+async function connectClientKey(myConn) {
   // Never call /_internal/* with a tea_sk_* client key to avoid management IP ban.
-  setManagementControlsEnabled(false);
+  setManagementControlsEnabled(false, false);
   el("config-etag").textContent = "etag: management token required";
   const meRes = await apiFetch("/v1/tea-ai/me");
+  if (!isLiveConn(myConn)) return;
   if (!meRes.ok) {
     showBanner("Client key authentication failed (HTTP " + String(meRes.status) + ").", "error");
     return;
   }
   const me = await meRes.json();
+  if (!isLiveConn(myConn)) return;
   if (me.role === "admin" || me.role === "readonly") {
     const stRes = await apiFetch("/v1/tea-ai/status");
-    if (stRes.ok) renderStatus(await stRes.json());
+    if (isLiveConn(myConn) && stRes.ok) {
+      const st = await stRes.json();
+      if (isLiveConn(myConn)) renderStatus(st, authToken);
+    }
     await loadUsage();
-    void startEvents();
+    if (isLiveConn(myConn)) void startEvents(false);
     return;
   }
   renderUserSummary(me);
   await loadUsage();
 }
 
-async function connectManagementSecret() {
+async function connectManagementSecret(myConn, keepBanner) {
   const hRes = await apiFetch("/_internal/health");
+  if (!isLiveConn(myConn)) return;
   if (!hRes.ok) {
     showBanner("Authentication failed (HTTP " + String(hRes.status) + ").", "error");
     return;
   }
   const health = await hRes.json();
+  if (!isLiveConn(myConn)) return;
+  const safe = Boolean(health.safe_mode);
   el("badge-version").textContent = "v" + (health.version || "?");
   el("badge-mode").textContent = "management";
-  setManagementControlsEnabled(true);
+  el("badge-safe").classList.toggle("hidden", !safe);
+  setManagementControlsEnabled(true, safe);
   await loadConfig();
-  showBanner("Connected with management secret (config and daemon controls enabled).", "ok");
+  if (!isLiveConn(myConn) || keepBanner) return;
+  const msg = safe
+    ? "Connected in safe_mode (read-only config view; mutations disabled)."
+    : "Connected with management secret (config and daemon controls enabled).";
+  showBanner(msg, "ok");
 }
 
-async function refreshAll() {
-  clearBanner();
+async function connectWithToken(myConn, keepBanner) {
   if (authToken.startsWith("tea_sk_")) {
-    await connectClientKey();
+    await connectClientKey(myConn);
     return;
   }
   const stRes = await apiFetch("/v1/tea-ai/status");
+  if (!isLiveConn(myConn)) return;
   if (stRes.ok) {
-    setManagementControlsEnabled(true);
-    renderStatus(await stRes.json());
+    const st = await stRes.json();
+    if (!isLiveConn(myConn)) return;
+    renderStatus(st, authToken);
     await Promise.all([loadUsage(), loadConfig()]);
-    void startEvents();
+    if (isLiveConn(myConn)) void startEvents(false);
     return;
   }
   if (stRes.status === 401) {
-    await connectManagementSecret();
+    await connectManagementSecret(myConn, keepBanner);
     return;
   }
   showBanner("Authentication failed (HTTP " + String(stRes.status) + ").", "error");
 }
 
+async function refreshAll(opts) {
+  const keepBanner = Boolean(opts && opts.keepBanner);
+  if (!keepBanner) clearBanner();
+  const myConn = connGen;
+  try {
+    await connectWithToken(myConn, keepBanner);
+  } catch {
+    if (isLiveConn(myConn)) showBanner("Connection failed (network error).", "error");
+  }
+}
+
 async function postInternal(path, label) {
   if (!authToken || authToken.startsWith("tea_sk_")) return;
-  const res = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-  if (!res.ok) {
-    showBanner(label + " failed (HTTP " + String(res.status) + ").", "error");
-    return;
+  const myConn = connGen;
+  try {
+    const res = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    if (!isLiveConn(myConn)) return;
+    if (!res.ok) {
+      showBanner(label + " failed (HTTP " + String(res.status) + ").", "error");
+      return;
+    }
+    showBanner(label + " succeeded.", "ok");
+    await refreshAll({ keepBanner: true });
+  } catch {
+    if (isLiveConn(myConn)) showBanner(label + " failed (network error).", "error");
   }
-  showBanner(label + " succeeded.", "ok");
-  await refreshAll();
 }
 
 function disconnect() {
+  connGen += 1;
+  if (connAbort) connAbort.abort();
+  connAbort = null;
   stopEvents();
   authToken = "";
   currentETag = "";
   lastEventId = "";
+  sseBackoffMs = 1000;
   el("token-input").value = "";
   el("badge-version").textContent = "disconnected";
   el("badge-mode").textContent = "-";
@@ -331,7 +321,7 @@ function disconnect() {
   el("event-list").textContent = "";
   el("config-editor").value = "";
   el("config-etag").textContent = "etag: -";
-  setManagementControlsEnabled(true);
+  setManagementControlsEnabled(true, false);
   clearBanner();
 }
 
@@ -340,7 +330,10 @@ el("auth-form").addEventListener("submit", (e) => {
   const nextToken = el("token-input").value.trim();
   disconnect();
   authToken = nextToken;
-  if (authToken) void refreshAll();
+  if (authToken) {
+    connAbort = new AbortController();
+    void refreshAll();
+  }
 });
 el("btn-disconnect").addEventListener("click", disconnect);
 el("btn-reload").addEventListener("click", () => void postInternal("/_internal/reload", "Config reload"));

@@ -409,3 +409,152 @@ func TestGeminiIDlessToolPairingTextThoughtSignatureAndAnthropicSignatureIsolati
 		t.Fatalf("unsigned cross-protocol thinking block emitted in Anthropic request: %s", string(anthReq))
 	}
 }
+
+func TestIRBatch2StreamPrecisionThinkingToolChoiceAndCacheControl(t *testing.T) {
+	// P1-12 + P1-13: Interleaved parallel OpenAI Chat tool calls + duplicate tool_start + interleaved text -> Anthropic SSE must not drop tool 1 args.
+	trOA2Anth, err := NewStreamTranslator(ProtoOpenAIChat, ProtoAnthropicMessages, "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oaChunks := []string{
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"weather","arguments":""}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","function":{"name":"clock","arguments":""}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"weather","arguments":"{\"city\":\"NYC\"}"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"checking..."}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"tz\":\"UTC\"}"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		`[DONE]`,
+	}
+	var anthOut strings.Builder
+	for _, c := range oaChunks {
+		frames, _ := trOA2Anth.FeedData([]byte(c))
+		for _, f := range frames {
+			anthOut.Write(f)
+		}
+	}
+	for _, f := range trOA2Anth.Flush() {
+		anthOut.Write(f)
+	}
+	rendered := anthOut.String()
+	if strings.Count(rendered, `"type":"tool_use"`) != 2 || !strings.Contains(rendered, `\"city\":\"NYC\"`) || !strings.Contains(rendered, `\"tz\":\"UTC\"`) {
+		t.Fatalf("parallel tool isolation failed across interleaved text:\n%s", rendered)
+	}
+
+	// P1-14: Gemini multi-chunk unnamed functionCalls get unique IDs gem_call_0 & gem_call_1.
+	gemDec := &geminiStreamDecoder{model: "gemini-2.5-pro"}
+	ev1 := gemDec.DecodeData([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_a","args":{}}}]}}]}`))
+	ev2 := gemDec.DecodeData([]byte(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fn_b","args":{}}}]}}]}`))
+	if len(ev1) == 0 || len(ev2) == 0 || ev1[0].ToolID == ev2[0].ToolID {
+		t.Fatalf("Gemini multi-chunk tool IDs collided: %+v vs %+v", ev1, ev2)
+	}
+
+	// P1-15 + post-done encoder guard: all 4 decoders catch overloaded_error; all 4 encoders ignore post-done/post-error EventToolStart without panicking.
+	for _, proto := range []Protocol{ProtoOpenAIChat, ProtoOpenAIResponses, ProtoAnthropicMessages, ProtoGemini} {
+		tr, _ := NewStreamTranslator(proto, ProtoOpenAIChat, "m")
+		if _, _ = tr.FeedData([]byte(`{"type":"overloaded_error","message":"busy"}`)); !tr.InlineError() {
+			t.Fatalf("decoder %s missed overloaded_error", proto)
+		}
+		enc, _ := newEncoder(proto, "m")
+		enc.Encode(StreamEvent{Type: EventToolStart, Index: 0, ToolID: "t0", ToolName: "fn"})
+		enc.Encode(StreamEvent{Type: EventDone, StopReason: "tool_use"})
+		if trailing := enc.Encode(StreamEvent{Type: EventToolStart, Index: 1, ToolID: "t1", ToolName: "late"}); len(trailing) != 0 {
+			t.Fatalf("encoder %s emitted %d frames after EventDone", proto, len(trailing))
+		}
+		encErr, _ := newEncoder(proto, "m")
+		encErr.Encode(StreamEvent{Type: EventError, ErrorType: "err", ErrorMessage: "boom"})
+		if trailing := encErr.Encode(StreamEvent{Type: EventTextDelta, Text: "late"}); len(trailing) != 0 {
+			t.Fatalf("encoder %s emitted %d frames after EventError", proto, len(trailing))
+		}
+	}
+
+	// P1-16: applyThinkingAnthropic enforces budget >= 1024 and strips incompatible sampling params.
+	patched, err := ApplyThinkingToNativeJSON(ProtoAnthropicMessages,
+		[]byte(`{"model":"claude-sonnet-4-6","temperature":0.5,"top_p":0.8,"top_k":40,"messages":[{"role":"user","content":"hi"}]}`),
+		&ThinkingSpec{Mode: ThinkingBudget, Budget: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anthMap map[string]any
+	_ = json.Unmarshal(patched, &anthMap)
+	if _, has := anthMap["temperature"]; has || anthMap["top_p"] != nil || anthMap["top_k"] != nil || intFromAny(anthMap["thinking"].(map[string]any)["budget_tokens"]) != 1024 {
+		t.Fatalf("applyThinkingAnthropic invalid result: %s", string(patched))
+	}
+
+	// P1-17: openAIResponsesStreamEncoder includes reasoning + message + function_call in response.completed.response.output.
+	tr2Resp, _ := NewStreamTranslator(ProtoAnthropicMessages, ProtoOpenAIResponses, "gpt-5")
+	var completedResp map[string]any
+	for _, line := range []string{
+		`{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}`,
+		`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"ping","input":{}}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+	} {
+		fs, _ := tr2Resp.FeedData([]byte(line))
+		for _, f := range fs {
+			if strings.Contains(string(f), "event: response.completed\n") {
+				if _, data, ok := strings.Cut(string(f), "data: "); ok {
+					_ = json.Unmarshal([]byte(strings.TrimSpace(data)), &completedResp)
+				}
+			}
+		}
+	}
+	outItems, _ := completedResp["response"].(map[string]any)["output"].([]any)
+	if len(outItems) != 3 || strVal(outItems[0].(map[string]any)["type"]) != "reasoning" || strVal(outItems[1].(map[string]any)["type"]) != "message" || strVal(outItems[2].(map[string]any)["type"]) != "function_call" {
+		t.Fatalf("response.completed output = %+v", outItems)
+	}
+
+	// P1-18: Anthropic 0-arg tool -> OpenAI Chat SSE emits valid "{}" arguments.
+	trAnth2OA, _ := NewStreamTranslator(ProtoAnthropicMessages, ProtoOpenAIChat, "gpt-5")
+	var chatOut strings.Builder
+	for _, line := range []string{
+		`{"type":"message_start","message":{"id":"msg_2","model":"claude-sonnet-4-6"}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_zero","name":"get_time","input":{}}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`,
+	} {
+		fs, _ := trAnth2OA.FeedData([]byte(line))
+		for _, f := range fs {
+			chatOut.Write(f)
+		}
+	}
+	if !strings.Contains(chatOut.String(), `"arguments":"{}"`) {
+		t.Fatalf("0-arg tool missing {} in OpenAI Chat stream:\n%s", chatOut.String())
+	}
+
+	// P1-19: Gemini ToolChoice bidirectional round-trip.
+	for _, tc := range []*ToolChoice{{Mode: "auto"}, {Mode: "none"}, {Mode: "required"}, {Mode: "tool", Name: "lookup_weather"}} {
+		built, err := BuildGeminiRequest(&Request{Model: "gemini-2.5-pro", Messages: []Message{{Role: "user", Parts: []ContentPart{{Kind: PartText, Text: "hi"}}}}, ToolChoice: tc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseGeminiRequest(built, "gemini-2.5-pro", false)
+		if err != nil || parsed.ToolChoice == nil || parsed.ToolChoice.Mode != tc.Mode || parsed.ToolChoice.Name != tc.Name {
+			t.Fatalf("Gemini ToolChoice round-trip mismatch: got %+v, want %+v (err=%v)", parsed.ToolChoice, tc, err)
+		}
+	}
+
+	// P2-16: parseResponsesRoleMessage merges consecutive assistant items.
+	parsedRespReq, err := ParseOpenAIResponsesRequest([]byte(`{"model":"gpt-5","input":[{"type":"reasoning","summary":[{"text":"think"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part1"}]},{"type":"function_call","call_id":"c1","name":"fn","arguments":"{}"}]}`))
+	if err != nil || len(parsedRespReq.Messages) != 1 || len(parsedRespReq.Messages[0].Parts) != 3 {
+		t.Fatalf("consecutive assistant items not merged: %+v (err=%v)", parsedRespReq.Messages, err)
+	}
+
+	// P2-18: EnforceAnthropicCacheControlRules drops earliest message slots before system/tools.
+	payload := map[string]any{
+		"system": []any{map[string]any{"type": "text", "text": "sys", "cache_control": map[string]any{"type": "ephemeral"}}},
+		"tools":  []any{map[string]any{"name": "t1", "cache_control": map[string]any{"type": "ephemeral"}}},
+		"messages": []any{
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "m1", "cache_control": map[string]any{"type": "ephemeral"}}}},
+			map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": "m2", "cache_control": map[string]any{"type": "ephemeral"}}}},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "m3", "cache_control": map[string]any{"type": "ephemeral"}}}},
+		},
+	}
+	EnforceAnthropicCacheControlRules(payload)
+	sysCC := payload["system"].([]any)[0].(map[string]any)["cache_control"]
+	toolCC := payload["tools"].([]any)[0].(map[string]any)["cache_control"]
+	m1CC := payload["messages"].([]any)[0].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]
+	m3CC := payload["messages"].([]any)[2].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]
+	if sysCC == nil || toolCC == nil || m3CC == nil || m1CC != nil {
+		t.Fatalf("cache_control trim wrong: sys=%v tool=%v m1=%v m3=%v", sysCC, toolCC, m1CC, m3CC)
+	}
+}

@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -495,5 +496,77 @@ func TestDaemonReverseProxyLoopbackIsolationAndTrustedProxiesIPBan(t *testing.T)
 	}
 	if health, _, err := daemon.Probe(context.Background(), home); err != nil || health == nil || health.Status != "ok" {
 		t.Fatalf("local CLI Probe locked out by public listener 127.0.0.1 ban: health=%+v err=%v", health, err)
+	}
+}
+
+func TestIPBanTrackerHardCapPreservesActiveBansAndRecoversAfterExpiry(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tracker := daemon.NewIPBanTracker(func() time.Time { return now })
+
+	// Fill tracker with 4096 actively banned IPs.
+	for i := range 4096 {
+		ip := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		for range 5 {
+			tracker.RecordFailure(ip)
+		}
+	}
+	// Attack A: untracked IP #4097 cannot brute-force past 5 strikes; 5th trips shared overflow ban visible to IsBanned.
+	for i := range 4 {
+		if banned, _ := tracker.RecordFailure("198.51.100.1"); banned {
+			t.Fatalf("overflow strike %d unexpectedly banned early", i+1)
+		}
+	}
+	if banned, rem := tracker.RecordFailure("198.51.100.1"); !banned || rem <= 0 {
+		t.Fatalf("5th overflow strike = (%v, %v), want banned", banned, rem)
+	}
+	if banned, _ := tracker.IsBanned("198.51.100.1"); !banned {
+		t.Fatalf("saturated overflow ban not enforced by IsBanned")
+	}
+	if banned, _ := tracker.IsBanned("198.51.100.2"); !banned {
+		t.Fatalf("untracked IP bypassed saturated overflow ban in IsBanned")
+	}
+	// First tracked banned IP must still be banned (never evicted by flood).
+	if banned, _ := tracker.IsBanned("10.0.0.0"); !banned {
+		t.Fatalf("active ban was evicted during saturation flood")
+	}
+
+	// After 31 minutes, expired bans clear and new IPs track normal 5-strike semantics again.
+	now = now.Add(31 * time.Minute)
+	if banned, _ := tracker.IsBanned("203.0.113.201"); banned {
+		t.Fatalf("overflow ban did not expire after 31 minutes")
+	}
+	if banned, _ := tracker.RecordFailure("203.0.113.201"); banned {
+		t.Fatalf("first failure after ban expiry unexpectedly banned immediately")
+	}
+
+	// Attack B: 4095 active bans + 2 alternating IPs (A & B) must not ping-pong evict each other.
+	tracker2 := daemon.NewIPBanTracker(func() time.Time { return now })
+	for i := range 4095 {
+		ip := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		for range 5 {
+			tracker2.RecordFailure(ip)
+		}
+	}
+	for range 5 {
+		tracker2.RecordFailure("203.0.113.10")
+		tracker2.RecordFailure("203.0.113.11")
+	}
+	if banned, _ := tracker2.IsBanned("203.0.113.10"); !banned {
+		t.Fatalf("alternating IP A evaded ban under 4095+2 ping-pong")
+	}
+	if banned, _ := tracker2.IsBanned("203.0.113.11"); !banned {
+		t.Fatalf("alternating IP B evaded ban under 4095+2 ping-pong")
+	}
+}
+
+func TestIsLoopbackListenAddrUnmapsIPv4MappedIPv6(t *testing.T) {
+	if !daemon.IsLoopbackListenAddr("[::ffff:127.0.0.1]:3435") {
+		t.Fatalf("expected [::ffff:127.0.0.1]:3435 to be loopback")
+	}
+	if !config.IsLoopbackEndpoint("http://[::ffff:127.0.0.1]:8317/v1") {
+		t.Fatalf("expected http://[::ffff:127.0.0.1]:8317/v1 to be loopback")
+	}
+	if !config.IsLoopbackHost("::ffff:127.0.0.1") {
+		t.Fatalf("expected ::ffff:127.0.0.1 to be loopback host")
 	}
 }

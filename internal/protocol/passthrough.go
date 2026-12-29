@@ -40,12 +40,13 @@ var inboundCredentialHeaders = map[string]struct{}{
 }
 
 var proxyBoundaryStripHeaders = map[string]struct{}{
-	"forwarded":      {},
-	"x-real-ip":      {},
-	"true-client-ip": {},
-	"cookie":         {},
-	"origin":         {},
-	"referer":        {},
+	"forwarded":        {},
+	"x-real-ip":        {},
+	"true-client-ip":   {},
+	"x-tea-session-id": {},
+	"cookie":           {},
+	"origin":           {},
+	"referer":          {},
 }
 
 // ReadInboundBody enforces MaxInboundBodyBytes and transparently decompresses
@@ -275,6 +276,11 @@ func relayBufferedResponse(w http.ResponseWriter, resp *http.Response, proto Pro
 	sniffer.ObserveJSON(patched)
 
 	copySanitizedResponseHeaders(w.Header(), resp.Header, changed)
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		w.Header().Del("Content-Length")
+		w.WriteHeader(resp.StatusCode)
+		return true, nil
+	}
 	if changed {
 		w.Header().Set("Content-Length", strconv.Itoa(len(patched)))
 	}

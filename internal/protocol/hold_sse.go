@@ -23,15 +23,17 @@ type sseHoldState struct {
 	bootTimer  *time.Timer
 	rc         *http.ResponseController
 	flushedOut bool
+	inlineErr  bool
 }
 
 func (s *sseHoldState) outcome(err error) (AttemptOutcome, error) {
 	return AttemptOutcome{
 		Result: Result{
 			StatusCode: s.resp.StatusCode, HeadersWritten: s.flushedOut, Streamed: true,
-			Usage: s.sniffer.Usage(), TTFT: s.ttft, Duration: time.Since(s.start),
+			InlineErrorSeen: s.inlineErr, Usage: s.sniffer.Usage(), TTFT: s.ttft, Duration: time.Since(s.start),
 		},
-		Committed: s.flushedOut,
+		Committed:   s.flushedOut,
+		InlineError: s.inlineErr,
 	}, err
 }
 
@@ -104,21 +106,24 @@ func (s *sseHoldState) relay(maxLine int) (AttemptOutcome, error) {
 
 func (s *sseHoldState) handleLine(line []byte) (bool, AttemptOutcome, error) {
 	outLine, payload, hasData := processSSELineDetail(s.proto, line, s.sniffer)
-	if hasData && !s.flushedOut && isInlineErrorJSON(payload) {
-		s.buf.Write(outLine)
-		rawBuf := ensureSSEEventTerminator(s.buf.Bytes())
-		return true, AttemptOutcome{
-			Result:      Result{StatusCode: s.resp.StatusCode, Streamed: true, InlineErrorSeen: true, Usage: s.sniffer.Usage(), Duration: time.Since(s.start)},
-			Committed:   false,
-			InlineError: true,
-			HeldResponse: &HeldResponse{
-				StatusCode: s.resp.StatusCode,
-				Headers:    s.resp.Header.Clone(),
-				Body:       rawBuf,
-				ErrorBody:  append([]byte(nil), payload...),
-				IsSSE:      true,
-			},
-		}, nil
+	if hasData && isInlineErrorJSON(payload) {
+		s.inlineErr = true
+		if !s.flushedOut {
+			s.buf.Write(outLine)
+			rawBuf := ensureSSEEventTerminator(s.buf.Bytes())
+			return true, AttemptOutcome{
+				Result:      Result{StatusCode: s.resp.StatusCode, Streamed: true, InlineErrorSeen: true, Usage: s.sniffer.Usage(), Duration: time.Since(s.start)},
+				Committed:   false,
+				InlineError: true,
+				HeldResponse: &HeldResponse{
+					StatusCode: s.resp.StatusCode,
+					Headers:    s.resp.Header.Clone(),
+					Body:       rawBuf,
+					ErrorBody:  append([]byte(nil), payload...),
+					IsSSE:      true,
+				},
+			}, nil
+		}
 	}
 	substantive := hasData && isSubstantiveSSEPayload(s.proto, payload)
 	if substantive && s.ttft == 0 {

@@ -36,6 +36,7 @@ type StartOptions struct {
 	ManagementSecret string
 	SafeMode         bool
 	TrustedProxies   []string
+	Redactor         *redact.Registry
 	Now              func() time.Time
 	BuildHandler     func(token string) http.Handler
 	WebUIHandler     http.Handler
@@ -63,6 +64,8 @@ type Server struct {
 	trustedProxies   []netip.Prefix
 	isRemoteMode     bool
 	ipBan            *IPBanTracker
+	ctrlIPBan        *IPBanTracker
+	redactor         *redact.Registry
 	lock             *paths.FileLock
 	listener         net.Listener
 	ctrlListener     net.Listener
@@ -169,6 +172,8 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		trustedProxies:   parseTrustedProxies(opts.TrustedProxies),
 		isRemoteMode:     isRemote,
 		ipBan:            NewIPBanTracker(opts.Now),
+		ctrlIPBan:        NewIPBanTracker(opts.Now),
+		redactor:         opts.Redactor,
 		lock:             lock,
 		listener:         ln,
 		ctrlListener:     ctrlLn,
@@ -268,7 +273,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.rootCancel()
 		<-s.serveDone
 		if s.onShutdown != nil {
-			_ = s.onShutdown()
+			err = errors.Join(err, s.onShutdown())
 		}
 		removeMeta(s.homeDir)
 		_ = s.lock.Unlock()
@@ -314,11 +319,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeManagement(w, r, false) {
 		return
 	}
+	s.mgmtMu.RLock()
+	safeMode := s.effectiveSafe
+	s.mgmtMu.RUnlock()
 	writeStatusJSON(w, http.StatusOK, HealthStatus{
 		Status:    "ok",
 		PID:       s.meta.PID,
 		Addr:      s.meta.Addr,
 		Version:   s.meta.Version,
+		SafeMode:  safeMode,
 		StartedAt: s.meta.StartedAt,
 	})
 }
@@ -333,6 +342,16 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
+func (s *Server) cleanError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if s.redactor != nil {
+		return s.redactor.Text(err.Error())
+	}
+	return redact.Text(err.Error())
+}
+
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeManagement(w, r, true) {
 		return
@@ -343,7 +362,7 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	}
 	changed, err := s.onReload(r.Context())
 	if err != nil {
-		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": redact.Text(err.Error())})
+		writeStatusJSON(w, http.StatusBadRequest, map[string]string{"error": s.cleanError(err)})
 		return
 	}
 	writeStatusJSON(w, http.StatusOK, map[string]any{"reloaded": changed})

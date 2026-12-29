@@ -316,6 +316,7 @@ function initDaemonState(opts: TeaAIExtensionOptions, env: NodeJS.ProcessEnv): D
     binPath: opts.binPath?.trim() || "",
     expectedVersion: opts.expectedVersion?.trim() || "",
     autoRestartOnVersionMismatch: opts.autoRestartOnVersionMismatch ?? true,
+    fetchImpl: opts.fetchImpl,
     upgradeAttempted: false,
     upgradeInFlight: null,
   };

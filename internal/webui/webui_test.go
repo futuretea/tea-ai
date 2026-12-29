@@ -12,7 +12,7 @@ import (
 func TestWebUIHeadersNoExternalCDNAndSafeDOM(t *testing.T) {
 	h := webui.NewHandler()
 
-	for _, path := range []string{"/", "/index.html", "/style.css", "/app.js"} {
+	for _, path := range []string{"/", "/index.html", "/style.css", "/render.js", "/app.js"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
@@ -34,18 +34,26 @@ func TestWebUIHeadersNoExternalCDNAndSafeDOM(t *testing.T) {
 		if strings.Contains(body, "http://") || strings.Contains(body, "https://") {
 			t.Fatalf("GET %s contains external URL / CDN reference", path)
 		}
-		if path == "/app.js" {
+		if path == "/render.js" || path == "/app.js" {
 			if strings.Contains(body, "innerHTML") {
-				t.Fatalf("app.js must not use innerHTML")
+				t.Fatalf("%s must not use innerHTML", path)
 			}
 			if strings.Contains(body, "localStorage") || strings.Contains(body, "sessionStorage") {
-				t.Fatalf("app.js must keep auth token strictly in memory")
+				t.Fatalf("%s must keep auth token strictly in memory", path)
 			}
-			if !strings.Contains(body, "row.total_tokens") {
-				t.Fatalf("app.js usage table must render row.total_tokens matching store.ModelUsageBreakdown")
+		}
+		if path == "/render.js" {
+			for _, token := range []string{"row.total_tokens", "cooldownRemainingSeconds", "item.until", "cache_read_tokens"} {
+				if !strings.Contains(body, token) {
+					t.Fatalf("render.js missing expected symbol %q", token)
+				}
 			}
-			if !strings.Contains(body, `authToken.startsWith("tea_sk_")`) {
-				t.Fatalf("app.js must guard /_internal/* calls from tea_sk_* client keys to prevent IP ban")
+		}
+		if path == "/app.js" {
+			for _, token := range []string{`authToken.startsWith("tea_sk_")`, "connGen", "connAbort", "scheduleSSEReconnect", "MAX_SSE_BUFFER_CHARS", "health.safe_mode"} {
+				if !strings.Contains(body, token) {
+					t.Fatalf("app.js missing expected Batch 3 hardening symbol %q", token)
+				}
 			}
 		}
 	}

@@ -19,6 +19,11 @@ test("stage-npm-packages produces 5-platform @futuretea/tea-ai packages with bin
 
   const newToken = "upgraded-token-050";
   const server = http.createServer((req, res) => {
+    if (req.url === "/_internal/health" && req.headers.authorization === "Bearer stale-tok") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", version: "0.4.0" }));
+      return;
+    }
     if (req.headers.authorization !== `Bearer ${newToken}`) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
@@ -65,6 +70,7 @@ exit 1
       const pkg = JSON.parse(fs.readFileSync(path.join(pDir, "package.json"), "utf8"));
       assert.equal(pkg.name, t.pkg);
       assert.equal(pkg.version, "0.5.0");
+      assert.deepEqual(pkg.publishConfig, { access: "public" });
       assert.deepEqual(pkg.os, [t.os]);
       assert.deepEqual(pkg.cpu, [t.cpu]);
       assert.equal(pkg.preferUnplugged, true);
@@ -76,6 +82,7 @@ exit 1
     const mainPkg = JSON.parse(fs.readFileSync(path.join(mainDir, "package.json"), "utf8"));
     assert.equal(mainPkg.name, "@futuretea/tea-ai");
     assert.equal(mainPkg.version, "0.5.0");
+    assert.deepEqual(mainPkg.publishConfig, { access: "public" });
     assert.equal(Object.keys(mainPkg.optionalDependencies).length, 5);
     for (const t of ALL_TARGETS) {
       assert.equal(mainPkg.optionalDependencies[t.pkg], "0.5.0");

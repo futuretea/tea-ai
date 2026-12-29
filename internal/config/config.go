@@ -344,6 +344,26 @@ func ResolveProviderKey(
 	return ResolveKeyRef(keys[0].APIKey, getenv, vaultGet)
 }
 
+// LookupModelOverride returns a provider's model override matching modelID
+// (preferring exact match, then lexicographically smallest case-insensitive match).
+func LookupModelOverride(models map[string]ModelOverride, modelID string) (ModelOverride, bool) {
+	if len(models) == 0 {
+		return ModelOverride{}, false
+	}
+	if ov, ok := models[modelID]; ok {
+		return ov, true
+	}
+	var bestKey string
+	var bestVal ModelOverride
+	for k, ov := range models {
+		if strings.EqualFold(k, modelID) && (bestKey == "" || k < bestKey) {
+			bestKey = k
+			bestVal = ov
+		}
+	}
+	return bestVal, bestKey != ""
+}
+
 // Snapshot stores an immutable Config pointer for lock-free reads.
 type Snapshot struct {
 	ptr atomic.Pointer[Config]

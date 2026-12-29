@@ -78,10 +78,13 @@ func (s *RoutingStats) TTFTSnapshot(candidateID string) (float64, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.metrics[candidateID]
-	if m == nil || !m.hasTTFT {
+	if m == nil {
 		return 0, false, true
 	}
-	needsProbe := s.nowFn().Sub(m.lastProbeAt) >= s.probeWindow
+	needsProbe := m.lastProbeAt.IsZero() || s.nowFn().Sub(m.lastProbeAt) >= s.probeWindow
+	if !m.hasTTFT {
+		return 0, false, needsProbe
+	}
 	return m.emaTTFTMs, true, needsProbe
 }
 

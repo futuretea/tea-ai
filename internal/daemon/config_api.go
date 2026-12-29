@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
-	"github.com/futuretea/tea-ai/internal/redact"
 )
 
 const maxConfigPutBytes = 1 << 20 // 1 MiB
@@ -22,7 +21,7 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, etag, err := s.onConfigRead(r.Context())
 	if err != nil {
-		writeStatusJSON(w, http.StatusInternalServerError, map[string]string{"error": redact.Text(err.Error())})
+		writeStatusJSON(w, http.StatusInternalServerError, map[string]string{"error": s.cleanError(err)})
 		return
 	}
 	w.Header().Set("ETag", etag)
@@ -61,7 +60,7 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, config.ErrConfigConflict) {
 			status = http.StatusPreconditionFailed
 		}
-		writeStatusJSON(w, status, map[string]string{"error": redact.Text(err.Error())})
+		writeStatusJSON(w, status, map[string]string{"error": s.cleanError(err)})
 		return
 	}
 	w.Header().Set("ETag", newETag)

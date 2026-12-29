@@ -103,6 +103,9 @@ func NewService(homeDir string, client *http.Client) *Service {
 // swallowing errors or falling back to cached/preset lists. For NoList presets
 // it reports skipped=true alongside the preset's static model count.
 func (s *Service) ProbeProvider(ctx context.Context, id string, raw config.ProviderConfig, resolveKey KeyResolver) (int, bool, error) {
+	if err := ValidateEffectiveProvider(id, raw); err != nil {
+		return 0, false, err
+	}
 	p := ApplyPresetDefaults(raw)
 	if !p.IsEnabled() {
 		return 0, false, nil
@@ -133,7 +136,11 @@ func (s *Service) ListModels(ctx context.Context, cfg *config.Config, resolveKey
 	var all []ModelEntry
 	byID := make(map[string]ModelEntry)
 	for _, id := range ids {
-		p := ApplyPresetDefaults(cfg.Providers[id])
+		rawProv := cfg.Providers[id]
+		if ValidateEffectiveProvider(id, rawProv) != nil {
+			continue
+		}
+		p := ApplyPresetDefaults(rawProv)
 		if !p.IsEnabled() {
 			continue
 		}
@@ -162,7 +169,8 @@ func (s *Service) providerModels(ctx context.Context, id string, p config.Provid
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, decorateModel(id, raw, native, p.Models[modelID]))
+		ov, _ := config.LookupModelOverride(p.Models, modelID)
+		out = append(out, decorateModel(id, raw, native, ov))
 	}
 	return out
 }

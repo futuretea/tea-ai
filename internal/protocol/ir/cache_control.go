@@ -36,9 +36,9 @@ func EnforceAnthropicCacheControlRules(payload map[string]any) {
 	if payload == nil {
 		return
 	}
-	slots := collectSystemAndToolCacheSlots(payload)
-	slots = append(slots, collectMessageCacheSlots(payload["messages"])...)
-	trimExcessCacheSlots(slots)
+	prefix := collectSystemAndToolCacheSlots(payload)
+	msgSlots := collectMessageCacheSlots(payload["messages"])
+	trimExcessCacheSlots(prefix, msgSlots)
 }
 
 func collectSystemAndToolCacheSlots(payload map[string]any) []map[string]any {
@@ -74,17 +74,21 @@ func collectMessageCacheSlots(raw any) []map[string]any {
 	return slots
 }
 
-func trimExcessCacheSlots(slots []map[string]any) {
-	if len(slots) <= maxAnthropicCacheBreakpoints {
+func trimExcessCacheSlots(prefix, msgSlots []map[string]any) {
+	total := len(prefix) + len(msgSlots)
+	if total <= maxAnthropicCacheBreakpoints {
 		return
 	}
-	excess := len(slots) - maxAnthropicCacheBreakpoints
-	dropStart := 1
-	if dropStart+excess > len(slots) {
-		dropStart = 0
+	excess := total - maxAnthropicCacheBreakpoints
+	// Drop earliest message breakpoints first so stable system+tools prefixes
+	// and the most recent message breakpoints are preserved.
+	for i := 0; i < len(msgSlots) && excess > 0; i++ {
+		delete(msgSlots[i], "cache_control")
+		excess--
 	}
-	for i := dropStart; i < dropStart+excess && i < len(slots); i++ {
-		delete(slots[i], "cache_control")
+	for i := len(prefix) - 1; i >= 0 && excess > 0; i-- {
+		delete(prefix[i], "cache_control")
+		excess--
 	}
 }
 

@@ -63,12 +63,20 @@ func resolvePhysicalRoute(
 	if !p.IsEnabled() {
 		return resolvedRoute{}, http.StatusForbidden, fmt.Errorf("provider %q is disabled", providerID)
 	}
+	if err := catalog.ValidateEffectiveProvider(providerID, rawProvider); err != nil {
+		return resolvedRoute{}, http.StatusForbidden, err
+	}
 	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
 	if err != nil {
 		if p.PassthroughOnly {
 			return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("provider %q is passthrough_only and does not configure a native %s endpoint", providerID, proto)
 		}
 		return resolvedRoute{}, http.StatusBadRequest, err
+	}
+	if upProto == protocol.ProtoGemini {
+		if _, ok := protocol.EscapeModelPathSegments(modelID); !ok {
+			return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("%w: invalid Gemini model identifier %q", protocol.ErrInvalidRequest, modelID)
+		}
 	}
 	cands := expandProviderCandidates(providerID, modelID, "", upProto, p)
 	if len(cands) == 0 {
@@ -137,12 +145,17 @@ func expandSingleGroupMember(cfg *config.Config, member string, proto protocol.P
 		return nil
 	}
 	p := catalog.ApplyPresetDefaults(rawProv)
-	if !p.IsEnabled() {
+	if !p.IsEnabled() || catalog.ValidateEffectiveProvider(provID, rawProv) != nil {
 		return nil
 	}
 	upProto, err := selectUpstreamProtocol(proto, p.Endpoints, allowCross && !p.PassthroughOnly)
 	if err != nil {
 		return nil
+	}
+	if upProto == protocol.ProtoGemini {
+		if _, ok := protocol.EscapeModelPathSegments(modelID); !ok {
+			return nil
+		}
 	}
 	return expandProviderCandidates(provID, modelID, keyFilter, upProto, p)
 }
@@ -179,7 +192,7 @@ func selectUpstreamProtocol(clientProto protocol.Protocol, ep config.EndpointsCo
 
 func expandProviderCandidates(providerID, modelID, keyFilter string, upProto protocol.Protocol, p config.ProviderConfig) []Candidate {
 	keys := p.EffectiveKeys()
-	cost := estimateBlendedCost(modelID, p.Models[modelID])
+	cost := estimateBlendedCost(modelID, p)
 	var out []Candidate
 	for _, k := range keys {
 		if keyFilter != "" && k.ID != keyFilter {
@@ -201,30 +214,6 @@ func expandProviderCandidates(providerID, modelID, keyFilter string, upProto pro
 		})
 	}
 	return out
-}
-
-func estimateBlendedCost(modelID string, ov config.ModelOverride) float64 {
-	var inCost, outCost float64
-	hasPrice := false
-	if meta, ok := catalog.LookupMetadata(modelID); ok && meta.Pricing != nil {
-		inCost = meta.Pricing.Input
-		outCost = meta.Pricing.Output
-		hasPrice = true
-	}
-	if ov.Pricing != nil {
-		if ov.Pricing.Input != nil {
-			inCost = *ov.Pricing.Input
-			hasPrice = true
-		}
-		if ov.Pricing.Output != nil {
-			outCost = *ov.Pricing.Output
-			hasPrice = true
-		}
-	}
-	if !hasPrice {
-		return 1e9
-	}
-	return (inCost + 3*outCost) / 4
 }
 
 func (h *Handler) buildTargetSpec(
@@ -249,6 +238,9 @@ func (h *Handler) buildTargetSpec(
 	apiKey, err := config.ResolveKeyRef(cand.APIKeyRef, h.opts.Getenv, h.opts.VaultGet)
 	if err != nil {
 		return protocol.TargetSpec{}, err
+	}
+	if apiKey != "" && h.opts.Redactor != nil {
+		h.opts.Redactor.Add(apiKey)
 	}
 	authName, authVal := resolveAuthHeader(upProto, cand.Provider.AuthHeader, apiKey)
 	return protocol.TargetSpec{
@@ -330,7 +322,7 @@ func buildUpstreamURL(proto protocol.Protocol, ep config.EndpointsConfig, upstre
 	case protocol.ProtoGemini:
 		escaped, ok := protocol.EscapeModelPathSegments(upstreamModel)
 		if !ok {
-			return "", fmt.Errorf("invalid Gemini model identifier %q", upstreamModel)
+			return "", fmt.Errorf("%w: invalid Gemini model identifier %q", protocol.ErrInvalidRequest, upstreamModel)
 		}
 		target = base + "/models/" + escaped + suffix
 	default:

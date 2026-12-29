@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -51,16 +52,27 @@ type UsageRecord struct {
 // Hot-path usage writes go through a bounded async channel batched in a single
 // background goroutine so streaming requests never block on disk I/O.
 type Store struct {
-	db         *sql.DB
-	path       string
-	queue      chan UsageRecord
-	flushReq   chan chan error
-	stopCh     chan struct{}
-	doneCh     chan struct{}
-	closeOnce  sync.Once
-	closed     atomic.Bool
-	dropped    atomic.Int64
-	flushEvery time.Duration
+	db            *sql.DB
+	path          string
+	queue         chan UsageRecord
+	flushReq      chan chan error
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	dropped       atomic.Int64
+	closeFlushErr error
+	flushEvery    time.Duration
+}
+
+func sqliteDSN(dbPath string) string {
+	u := &url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(filepath.Clean(dbPath)),
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+	}
+	return u.String()
 }
 
 // Open enforces anti-symlink + 0700 parent dir, opens zero-CGO modernc.org/sqlite
@@ -75,12 +87,7 @@ func Open(dbPath string) (*Store, error) {
 	if err := paths.EnsurePrivateDir(filepath.Dir(dbPath)); err != nil {
 		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategoryConfig, err.Error()).WithCause(err)
 	}
-	u := &url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
-		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
-	}
-	db, err := sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, foundation.NewError(foundation.ExitInternal, foundation.CategoryInternal, fmt.Sprintf("open sqlite: %v", err)).WithCause(err)
 	}
@@ -186,7 +193,7 @@ func (s *Store) RecordUsageAsync(rec UsageRecord) bool {
 	}
 }
 
-// DroppedUsageCount reports how many usage records were dropped due to queue overflow.
+// DroppedUsageCount reports how many usage records were dropped due to queue overflow or write failure.
 func (s *Store) DroppedUsageCount() int64 {
 	if s == nil {
 		return 0
@@ -223,7 +230,7 @@ func (s *Store) Close() error {
 		s.closed.Store(true)
 		close(s.stopCh)
 		<-s.doneCh
-		closeErr = s.db.Close()
+		closeErr = errors.Join(s.closeFlushErr, s.db.Close())
 	})
 	return closeErr
 }
@@ -239,6 +246,9 @@ func (s *Store) writerLoop() {
 			return nil
 		}
 		err := s.writeBatch(batch)
+		if err != nil {
+			s.dropped.Add(int64(len(batch)))
+		}
 		batch = batch[:0]
 		return err
 	}
@@ -257,7 +267,7 @@ func (s *Store) writerLoop() {
 			reply <- flush()
 		case <-s.stopCh:
 			batch = drainQueue(s.queue, batch)
-			_ = flush()
+			s.closeFlushErr = flush()
 			return
 		}
 	}

@@ -92,9 +92,16 @@ func parseResponsesRoleMessage(m map[string]any, req *Request) {
 		return
 	}
 	parts := parseResponsesContentParts(m["content"])
-	if len(parts) > 0 {
-		req.Messages = append(req.Messages, Message{Role: role, Parts: parts})
+	if len(parts) == 0 {
+		return
 	}
+	if role == "assistant" {
+		for _, p := range parts {
+			appendAssistantPart(req, p)
+		}
+		return
+	}
+	req.Messages = append(req.Messages, Message{Role: role, Parts: parts})
 }
 
 func parseResponsesContentParts(raw any) []ContentPart {
@@ -348,11 +355,7 @@ func decodeResponsesUsage(raw any) Usage {
 	if od, ok := u["output_tokens_details"].(map[string]any); ok {
 		reasoning = int64(intFromAny(od["reasoning_tokens"]))
 	}
-	inDirect := inTotal - cached
-	if inDirect < 0 {
-		inDirect = 0
-	}
-	return Usage{InputTokens: inDirect, OutputTokens: out, CacheReadTokens: cached, ReasoningTokens: reasoning}
+	return Usage{InputTokens: max(inTotal-cached, 0), OutputTokens: out, CacheReadTokens: cached, ReasoningTokens: reasoning}
 }
 
 func encodeResponsesUsage(u Usage) map[string]any {

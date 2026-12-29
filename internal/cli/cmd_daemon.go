@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
@@ -67,6 +68,9 @@ func resolveDaemonStartConfig(listenOverride string, ioCfg IO) (string, string, 
 	if err != nil {
 		return "", "", nil, "", err
 	}
+	if err := catalog.ValidateEffectiveProviders(cfg); err != nil {
+		return "", "", nil, "", err
+	}
 	listenAddr := cfg.EffectiveListen()
 	if listenOverride != "" {
 		listenAddr = listenOverride
@@ -111,7 +115,7 @@ func prepareDaemonVaultBootstrap(ctx context.Context, home string, cfg *config.C
 		}
 		ioCfg.Redactor.Add(pass)
 	}
-	if _, err := openVaultForCLI(ctx, home, pass, ioCfg); err != nil {
+	if _, err := openVaultReadOnlyForCLI(ctx, home, pass, ioCfg); err != nil {
 		return "", "", err
 	}
 	return mode, pass, nil

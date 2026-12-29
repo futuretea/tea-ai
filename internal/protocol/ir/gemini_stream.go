@@ -57,6 +57,7 @@ func EncodeGeminiResponse(res *Response) ([]byte, error) {
 type geminiStreamDecoder struct {
 	started bool
 	toolIdx int
+	callSeq int
 	hasTool bool
 	model   string
 }
@@ -70,7 +71,7 @@ func (d *geminiStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 	if json.Unmarshal(trimmed, &chunk) != nil {
 		return nil
 	}
-	if hasTruthyError(chunk["error"]) {
+	if isInlineStreamError(chunk) {
 		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(chunk)}}
 	}
 	var out []StreamEvent
@@ -115,7 +116,7 @@ func (d *geminiStreamDecoder) decodeCandidate(c0 map[string]any) []StreamEvent {
 }
 
 func (d *geminiStreamDecoder) decodePart(pm map[string]any, idx int) []StreamEvent {
-	p, ok := parseGeminiPart(pm, idx, nil, nil)
+	p, ok := parseGeminiPart(pm, idx, nil, &d.callSeq)
 	if !ok {
 		return nil
 	}
@@ -157,6 +158,9 @@ func newGeminiStreamEncoder(model string) *geminiStreamEncoder {
 }
 
 func (e *geminiStreamEncoder) Encode(ev StreamEvent) [][]byte {
+	if e.done {
+		return nil
+	}
 	switch ev.Type {
 	case EventStart:
 		if ev.Model != "" {
@@ -169,15 +173,7 @@ func (e *geminiStreamEncoder) Encode(ev StreamEvent) [][]byte {
 		e.recordToolEvent(ev)
 		return nil
 	case EventUsage:
-		if ev.Usage != nil {
-			if e.usage == nil {
-				u := *ev.Usage
-				e.usage = &u
-			} else {
-				merged := mergeUsage(*e.usage, *ev.Usage)
-				e.usage = &merged
-			}
-		}
+		mergeUsagePtr(&e.usage, ev.Usage)
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -259,4 +255,56 @@ func (e *geminiStreamEncoder) finish() [][]byte {
 		payload["usageMetadata"] = encodeGeminiUsage(*e.usage)
 	}
 	return [][]byte{sseDataFrame(payload)}
+}
+
+func decodeGeminiUsage(raw any) Usage {
+	u, ok := raw.(map[string]any)
+	if !ok {
+		return Usage{}
+	}
+	prompt := int64(intFromAny(u["promptTokenCount"]))
+	out := int64(intFromAny(u["candidatesTokenCount"]))
+	cached := int64(intFromAny(u["cachedContentTokenCount"]))
+	thoughts := int64(intFromAny(u["thoughtsTokenCount"]))
+	inDirect := max(prompt-cached, 0)
+	return Usage{InputTokens: inDirect, OutputTokens: out + thoughts, CacheReadTokens: cached, ReasoningTokens: thoughts}
+}
+
+func encodeGeminiUsage(u Usage) map[string]any {
+	promptTotal := u.InputTokens + u.CacheReadTokens
+	candTokens := max(u.OutputTokens-u.ReasoningTokens, 0)
+	out := map[string]any{
+		"promptTokenCount":     promptTotal,
+		"candidatesTokenCount": candTokens,
+		"totalTokenCount":      promptTotal + u.OutputTokens,
+	}
+	if u.CacheReadTokens > 0 {
+		out["cachedContentTokenCount"] = u.CacheReadTokens
+	}
+	if u.ReasoningTokens > 0 {
+		out["thoughtsTokenCount"] = u.ReasoningTokens
+	}
+	return out
+}
+
+func normalizeGeminiStop(r string) string {
+	switch r {
+	case "MAX_TOKENS":
+		return "max_tokens"
+	case "SAFETY", "RECITATION":
+		return "content_filter"
+	default:
+		return "end_turn"
+	}
+}
+
+func geminiFinishReason(stop string) string {
+	switch stop {
+	case "max_tokens":
+		return "MAX_TOKENS"
+	case "content_filter":
+		return "SAFETY"
+	default:
+		return "STOP"
+	}
 }

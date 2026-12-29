@@ -99,7 +99,12 @@ async function requireAuth(ctx: ExtensionContextLike, rt: AICommandRuntime): Pro
 
 function formatUsage24hLine(u: TeaAIStatusPayload["usage_24h"]): string | null {
   if (!u) return null;
-  const tok = formatCompactTokens((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
+  const totalTok =
+    (u.input_tokens ?? 0) +
+    (u.output_tokens ?? 0) +
+    (u.cache_read_tokens ?? 0) +
+    (u.cache_write_tokens ?? 0);
+  const tok = formatCompactTokens(totalTok);
   return `24h usage: ${u.requests ?? 0} req · ${tok} tok · ${formatUSD(u.cost_usd)}`;
 }
 

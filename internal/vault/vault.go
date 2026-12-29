@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
@@ -46,12 +44,14 @@ type Options struct {
 	HomeDir       string
 	Mode          StoreMode
 	Passphrase    string
+	ReadOnly      bool
 	Getenv        func(string) string
 	KeychainStore MasterKeyStore
 }
 
 // Vault provides concurrency-safe encrypted storage for provider API keys
-// with an in-memory cache keyed on file stat so hot paths never re-run Argon2id.
+// with an in-memory cache keyed on file identity (os.SameFile + size + mtime)
+// so hot paths never re-run Argon2id.
 type Vault struct {
 	mu         sync.RWMutex
 	homeDir    string
@@ -60,75 +60,12 @@ type Vault struct {
 	lockPath   string
 	masterKey  []byte
 	passphrase string
+	readOnly   bool
 
 	cachedSecrets map[string]string
-	cachedModTime time.Time
-	cachedSize    int64
+	cachedInfo    os.FileInfo
+	cachedMissing bool
 	cacheLoaded   bool
-}
-
-// ResolveMode returns the requested credential store mode (defaults to keychain).
-func ResolveMode(getenv func(string) string) (StoreMode, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	raw := strings.ToLower(strings.TrimSpace(getenv("TEA_AI_CREDENTIAL_STORE")))
-	switch raw {
-	case "", string(ModeKeychain):
-		return ModeKeychain, nil
-	case string(ModeEncryptedFile):
-		return ModeEncryptedFile, nil
-	default:
-		return "", foundation.NewError(
-			foundation.ExitSecurity,
-			foundation.CategoryVault,
-			fmt.Sprintf("unsupported TEA_AI_CREDENTIAL_STORE %q (expected keychain or encrypted-file)", raw),
-		)
-	}
-}
-
-// ResolvePassphrase retrieves the passphrase for encrypted-file mode from an
-// explicit override, TEA_AI_VAULT_PASSPHRASE_FILE (0600), or TEA_AI_VAULT_PASSPHRASE.
-func ResolvePassphrase(explicit string, getenv func(string) string) (string, error) {
-	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
-		return trimmed, nil
-	}
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	if filePath := strings.TrimSpace(getenv("TEA_AI_VAULT_PASSPHRASE_FILE")); filePath != "" {
-		return readPassphraseFile(filePath)
-	}
-	if raw := strings.TrimSpace(getenv("TEA_AI_VAULT_PASSPHRASE")); raw != "" {
-		return raw, nil
-	}
-	return "", foundation.NewError(
-		foundation.ExitSecurity,
-		foundation.CategoryVault,
-		"encrypted-file vault requires a passphrase via TEA_AI_VAULT_PASSPHRASE_FILE or TEA_AI_VAULT_PASSPHRASE",
-	)
-}
-
-func readPassphraseFile(filePath string) (string, error) {
-	if err := paths.RefuseSymlink(filePath); err != nil {
-		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
-	}
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("stat passphrase file: %v", err)).WithCause(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "passphrase file must have 0600 permissions (no group/other access)")
-	}
-	raw, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("read passphrase file: %v", err)).WithCause(err)
-	}
-	pass := strings.TrimRight(string(raw), "\r\n")
-	if strings.TrimSpace(pass) == "" {
-		return "", foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "passphrase file is empty")
-	}
-	return pass, nil
 }
 
 // Open initializes a Vault handle, refusing backend conflicts and missing master keys.
@@ -141,7 +78,7 @@ func Open(ctx context.Context, opts Options) (*Vault, error) {
 			return nil, err
 		}
 	}
-	if err := checkBackendConflict(opts.HomeDir, mode); err != nil {
+	if err := CheckBackendConflict(opts.HomeDir, mode); err != nil {
 		return nil, err
 	}
 	switch mode {
@@ -152,22 +89,6 @@ func Open(ctx context.Context, opts Options) (*Vault, error) {
 	default:
 		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("unknown vault mode %q", mode))
 	}
-}
-
-func checkBackendConflict(homeDir string, mode StoreMode) error {
-	otherFile := encryptedFileVaultFile
-	if mode == ModeEncryptedFile {
-		otherFile = keychainVaultFile
-	}
-	otherPath := filepath.Join(homeDir, otherFile)
-	if _, err := os.Lstat(otherPath); err == nil {
-		return foundation.NewError(
-			foundation.ExitSecurity,
-			foundation.CategoryVault,
-			fmt.Sprintf("vault backend conflict: %s exists while opening %s mode", otherFile, mode),
-		).WithHint("Set TEA_AI_CREDENTIAL_STORE to match the existing vault backend.").WithCause(ErrBackendConflict)
-	}
-	return nil
 }
 
 func openKeychainVault(ctx context.Context, opts Options) (*Vault, error) {
@@ -182,29 +103,9 @@ func openKeychainVault(ctx context.Context, opts Options) (*Vault, error) {
 	_, statErr := os.Lstat(vaultPath)
 	vaultExists := statErr == nil
 
-	key, err := store.GetMasterKey(ctx)
+	key, vaultExists, err := resolveKeychainMasterKey(ctx, opts, vaultPath, vaultExists, store)
 	if err != nil {
-		if !errors.Is(err, ErrMasterKeyMissing) {
-			return nil, foundation.NewError(
-				foundation.ExitSecurity,
-				foundation.CategoryVault,
-				fmt.Sprintf("system keychain unavailable: %v", err),
-			).WithHint("Switch to TEA_AI_CREDENTIAL_STORE=encrypted-file with TEA_AI_VAULT_PASSPHRASE_FILE on headless machines.").WithCause(err)
-		}
-		if vaultExists {
-			return nil, foundation.NewError(
-				foundation.ExitSecurity,
-				foundation.CategoryVault,
-				"keychain-vault.enc exists but system keychain master key is missing",
-			).WithCause(ErrMasterKeyMissing)
-		}
-		key, err = generateMasterKey(ctx, store)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(key) != masterKeyBytes {
-		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "invalid master key length from keychain")
+		return nil, err
 	}
 	v := &Vault{
 		homeDir:   opts.HomeDir,
@@ -212,6 +113,7 @@ func openKeychainVault(ctx context.Context, opts Options) (*Vault, error) {
 		filePath:  vaultPath,
 		lockPath:  filepath.Join(opts.HomeDir, vaultLockFile),
 		masterKey: key,
+		readOnly:  opts.ReadOnly,
 	}
 	if vaultExists {
 		if err := v.warmCacheUnlocked(); err != nil {
@@ -219,6 +121,82 @@ func openKeychainVault(ctx context.Context, opts Options) (*Vault, error) {
 		}
 	}
 	return v, nil
+}
+
+func resolveKeychainMasterKey(ctx context.Context, opts Options, vaultPath string, vaultExists bool, store MasterKeyStore) ([]byte, bool, error) {
+	key, err := store.GetMasterKey(ctx)
+	if err != nil {
+		if !errors.Is(err, ErrMasterKeyMissing) {
+			return nil, false, keychainUnavailableError(err)
+		}
+		if vaultExists {
+			return nil, false, foundation.NewError(
+				foundation.ExitSecurity,
+				foundation.CategoryVault,
+				"keychain-vault.enc exists but system keychain master key is missing",
+			).WithCause(ErrMasterKeyMissing)
+		}
+		if opts.ReadOnly {
+			return nil, false, foundation.NewError(
+				foundation.ExitSecurity,
+				foundation.CategoryVault,
+				"system keychain master key is missing (read-only check)",
+			).WithCause(ErrMasterKeyMissing)
+		}
+		key, vaultExists, err = initKeychainMasterKeyLocked(ctx, opts.HomeDir, vaultPath, store)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if len(key) != masterKeyBytes {
+		return nil, false, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "invalid master key length from keychain")
+	}
+	return key, vaultExists, nil
+}
+
+func keychainUnavailableError(err error) error {
+	return foundation.NewError(
+		foundation.ExitSecurity,
+		foundation.CategoryVault,
+		fmt.Sprintf("system keychain unavailable: %v", err),
+	).WithHint("Switch to TEA_AI_CREDENTIAL_STORE=encrypted-file with TEA_AI_VAULT_PASSPHRASE_FILE on headless machines.").WithCause(err)
+}
+
+func initKeychainMasterKeyLocked(ctx context.Context, homeDir, vaultPath string, store MasterKeyStore) ([]byte, bool, error) {
+	if err := paths.EnsurePrivateDir(homeDir); err != nil {
+		return nil, false, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	lock, err := paths.AcquireFileLock(filepath.Join(homeDir, vaultLockFile), false)
+	if err != nil {
+		return nil, false, foundation.NewError(foundation.ExitDaemon, foundation.CategoryVault, fmt.Sprintf("lock vault: %v", err)).WithCause(err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	if err := CheckBackendConflict(homeDir, ModeKeychain); err != nil {
+		return nil, false, err
+	}
+	if err := paths.RefuseSymlink(vaultPath); err != nil {
+		return nil, false, foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	_, statErr := os.Lstat(vaultPath)
+	vaultExists := statErr == nil
+
+	key, err := store.GetMasterKey(ctx)
+	if err == nil {
+		return key, vaultExists, nil
+	}
+	if !errors.Is(err, ErrMasterKeyMissing) {
+		return nil, false, keychainUnavailableError(err)
+	}
+	if vaultExists {
+		return nil, false, foundation.NewError(
+			foundation.ExitSecurity,
+			foundation.CategoryVault,
+			"keychain-vault.enc exists but system keychain master key is missing",
+		).WithCause(ErrMasterKeyMissing)
+	}
+	key, err = generateMasterKey(ctx, store)
+	return key, false, err
 }
 
 func generateMasterKey(ctx context.Context, store MasterKeyStore) ([]byte, error) {
@@ -251,6 +229,7 @@ func openEncryptedFileVault(opts Options) (*Vault, error) {
 		filePath:   vaultPath,
 		lockPath:   filepath.Join(opts.HomeDir, vaultLockFile),
 		passphrase: pass,
+		readOnly:   opts.ReadOnly,
 	}
 	if _, err := os.Lstat(vaultPath); err == nil {
 		if err := v.warmCacheUnlocked(); err != nil {
@@ -332,32 +311,51 @@ func (v *Vault) isCacheFreshLocked() bool {
 	if !v.cacheLoaded {
 		return false
 	}
+	if err := paths.RefuseSymlink(v.filePath); err != nil {
+		return false
+	}
 	info, err := os.Lstat(v.filePath)
 	if err != nil {
-		return errors.Is(err, os.ErrNotExist) && v.cachedSize == -1
+		return errors.Is(err, os.ErrNotExist) && v.cachedMissing
 	}
-	return info.Size() == v.cachedSize && info.ModTime().Equal(v.cachedModTime)
+	if info.Mode()&os.ModeSymlink != 0 || v.cachedMissing || v.cachedInfo == nil {
+		return false
+	}
+	return os.SameFile(v.cachedInfo, info) &&
+		info.Size() == v.cachedInfo.Size() &&
+		info.ModTime().Equal(v.cachedInfo.ModTime())
 }
 
 func (v *Vault) warmCacheUnlocked() error {
+	if err := paths.RefuseSymlink(v.filePath); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
+	info, statErr := os.Lstat(v.filePath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, fmt.Sprintf("stat vault file: %v", statErr)).WithCause(statErr)
+	}
 	secrets, err := v.readSecretsUnlocked()
 	if err != nil {
 		return err
 	}
-	v.updateCacheUnlocked(secrets)
+	var cachedInfo os.FileInfo
+	if statErr == nil {
+		cachedInfo = info
+	}
+	v.setCacheUnlocked(secrets, cachedInfo)
 	return nil
 }
 
-func (v *Vault) updateCacheUnlocked(secrets map[string]string) {
+func (v *Vault) setCacheUnlocked(secrets map[string]string, info os.FileInfo) {
 	v.cachedSecrets = cloneSecretsMap(secrets)
 	v.cacheLoaded = true
-	if info, err := os.Lstat(v.filePath); err == nil {
-		v.cachedSize = info.Size()
-		v.cachedModTime = info.ModTime()
+	if info != nil && info.Mode()&os.ModeSymlink == 0 {
+		v.cachedInfo = info
+		v.cachedMissing = false
 		return
 	}
-	v.cachedSize = -1
-	v.cachedModTime = time.Time{}
+	v.cachedInfo = nil
+	v.cachedMissing = true
 }
 
 func cloneSecretsMap(in map[string]string) map[string]string {
@@ -369,6 +367,9 @@ func cloneSecretsMap(in map[string]string) map[string]string {
 }
 
 func (v *Vault) mutateLocked(fn func(map[string]string)) error {
+	if v.readOnly {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, "vault opened in read-only mode")
+	}
 	if err := paths.EnsurePrivateDir(v.homeDir); err != nil {
 		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
 	}
@@ -386,6 +387,7 @@ func (v *Vault) mutateLocked(fn func(map[string]string)) error {
 	if err := v.writeSecretsUnlocked(secrets); err != nil {
 		return err
 	}
-	v.updateCacheUnlocked(secrets)
+	info, _ := os.Lstat(v.filePath)
+	v.setCacheUnlocked(secrets, info)
 	return nil
 }

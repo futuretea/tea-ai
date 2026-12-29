@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 import {
   asksAdaptively,
@@ -15,6 +16,7 @@ import {
   MAX_HTTP_RESPONSE_BYTES,
   normalizeModelForGateway,
   normalizeRoot,
+  parseJsonc,
   perTokenToPerMillion,
   readDaemonMeta,
   registerTeaAIExtension,
@@ -23,6 +25,7 @@ import {
   resolveActiveTeaAIModel,
   selectNativeProtocol,
   syncTeaAIModelsJson,
+  TeaAIFooterController,
   toPiModel,
 } from "./tea-ai-ext.ts";
 
@@ -580,4 +583,338 @@ test("remote /ai reload and /ai cooldown reset refuse tea_sk_* without hitting /
   assert.equal(seen[1].auth, "Bearer mgmt-remote-secret-xyz");
   assert.match(notes2[0].msg, /reload ok/);
   assert.match(notes2[1].msg, /Cleared 2/);
+});
+
+test("Batch 3 extension: footer cross-session/shutdown clear, stale daemon.json auto-respawn, JSONC trailing commas, and 24h cache tokens", async (t) => {
+  // P1-24: beginSession forces setStatus(undefined) even when lastWritten was already undefined, and shutdown clears active status.
+  const calls1 = [];
+  const calls2 = [];
+  const ctx1 = { hasUI: true, model: { provider: "tea-ai", id: "openai/gpt-5" }, ui: { setStatus: (k, v) => calls1.push([k, v]) } };
+  const ctx2 = { hasUI: true, model: { provider: "openai", id: "gpt-5" }, ui: { setStatus: (k, v) => calls2.push([k, v]) } };
+  const fc = new TeaAIFooterController({
+    stdout: { columns: 120, on() {}, off() {} },
+    now: () => 1000,
+    getFooterMode: () => "compact",
+    resolveContextAuth: async () => null,
+  });
+  fc.beginSession(ctx1);
+  assert.deepEqual(calls1, [["tea-ai", undefined]], "beginSession must force-clear status on new session");
+  fc.beginSession(ctx2);
+  assert.deepEqual(calls2, [["tea-ai", undefined]], "second beginSession must also force-clear status even when lastWritten was undefined");
+  fc.shutdown();
+  assert.equal(calls2.length, 2, "shutdown must explicitly clear status on live ctx");
+  assert.deepEqual(calls2.at(-1), ["tea-ai", undefined]);
+
+  // P2-8: parseJsonc supports trailing commas while preserving strings containing ',}' or ',]' and rejecting malformed '[,]'/'{,}'.
+  const parsed = parseJsonc(`{
+    // comment
+    "a": [1, 2, ],
+    "s": "keep, } and , ] inside strings",
+  }`);
+  assert.deepEqual(parsed, { a: [1, 2], s: "keep, } and , ] inside strings" });
+  assert.throws(() => parseJsonc("[,]"), SyntaxError);
+  assert.throws(() => parseJsonc("{,}"), SyntaxError);
+
+  // P2-8: /ai status includes cache_read_tokens and cache_write_tokens in 24h token total.
+  const statusNotes = [];
+  const cmds = new Map();
+  registerTeaAIExtension(
+    { on() {}, registerCommand(n, o) { cmds.set(n, o); }, registerProvider() {} },
+    {
+      env: { TEA_AI_URL: "http://127.0.0.1:3435", TEA_AI_API_KEY: "tea_sk_test" },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            status: "ok",
+            version: "0.5.0",
+            mode: "local",
+            providers_count: 1,
+            groups_count: 0,
+            cooldowns: [],
+            in_flight: [],
+            usage_24h: { requests: 2, input_tokens: 1000, output_tokens: 500, cache_read_tokens: 3000, cache_write_tokens: 500, cost_usd: 0.05 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    },
+  );
+  await cmds.get("ai").handler("status", { ui: { notify: (msg) => statusNotes.push(msg) } });
+  assert.match(statusNotes[0] ?? "", /5\.0k tok/, "24h usage must include cache_read + cache_write tokens");
+
+  // P1-25: stale daemon.json pointing to dead port triggers automatic daemon start respawn.
+  if (process.platform === "win32") {
+    t.skip("POSIX mock binary skipped on win32");
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tea-ai-stale-meta-"));
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.writeFileSync(path.join(homeDir, "config.yaml"), "version: 1\n");
+  // Pick a closed ephemeral loopback port.
+  const deadSrv = http.createServer();
+  await new Promise((r) => deadSrv.listen(0, "127.0.0.1", r));
+  const deadPort = deadSrv.address().port;
+  await new Promise((r) => deadSrv.close(r));
+  fs.writeFileSync(
+    path.join(homeDir, "daemon.json"),
+    JSON.stringify({ pid: 999999, addr: `127.0.0.1:${deadPort}`, token: "dead-tok", version: "0.5.0" }),
+    { mode: 0o600 },
+  );
+  const mockBin = path.join(tmp, "mock-respawn.sh");
+  fs.writeFileSync(
+    mockBin,
+    `#!/bin/sh
+if [ "$1" = "daemon" ] && [ "$2" = "start" ]; then
+  printf '%s' '{"pid":555,"addr":"127.0.0.1:45555","token":"fresh-tok","version":"0.5.0"}' > "$TEA_AI_HOME/daemon.json"
+  exit 0
+fi
+exit 1
+`,
+    { mode: 0o755 },
+  );
+  try {
+    const meta = await ensureLocalDaemon(
+      {
+        homeDir,
+        env: {},
+        binPath: mockBin,
+        expectedVersion: "0.5.0",
+        autoRestartOnVersionMismatch: false,
+        upgradeAttempted: false,
+        upgradeInFlight: null,
+      },
+      true,
+    );
+    assert.equal(meta?.token, "fresh-tok", "stale dead daemon.json must trigger daemon start respawn");
+
+    // P1-1: failed daemon start must return null instead of handing back stale dead daemon.json.
+    fs.writeFileSync(
+      path.join(homeDir, "daemon.json"),
+      JSON.stringify({ pid: 999999, addr: `127.0.0.1:${deadPort}`, token: "dead-tok-2", version: "0.4.0" }),
+      { mode: 0o600 },
+    );
+    const failBin = path.join(tmp, "mock-fail.sh");
+    fs.writeFileSync(failBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const failedMeta = await ensureLocalDaemon(
+      {
+        homeDir,
+        env: {},
+        binPath: failBin,
+        expectedVersion: "0.5.0",
+        autoRestartOnVersionMismatch: true,
+        upgradeAttempted: false,
+        upgradeInFlight: null,
+      },
+      true,
+    );
+    assert.equal(failedMeta, null, "failed daemon start must return null rather than stale dead daemon.json");
+
+    // P1-2: concurrent ensureLocalDaemon awaits active upgradeInFlight instead of spawning competing daemon start.
+    let spawnCalled = false;
+    let finishUpgrade;
+    const upgradePromise = new Promise((r) => { finishUpgrade = r; });
+    const racingState = {
+      homeDir,
+      env: {},
+      binPath: failBin,
+      expectedVersion: "0.5.0",
+      autoRestartOnVersionMismatch: true,
+      fetchImpl: async () => { spawnCalled = true; throw new Error("should not probe during upgradeInFlight"); },
+      upgradeAttempted: true,
+      upgradeInFlight: upgradePromise,
+    };
+    const waiting = ensureLocalDaemon(racingState, true);
+    const upgradedMeta = { pid: 777, addr: "127.0.0.1:47777", token: "upgraded-tok", version: "0.5.0" };
+    finishUpgrade(upgradedMeta);
+    assert.deepEqual(await waiting, upgradedMeta, "concurrent ensureLocalDaemon must await upgradeInFlight");
+    assert.equal(spawnCalled, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, saveConfig tea_sk guard, safe_mode, cache tokens, and SSE reconnect", async () => {
+  const renderPath = path.resolve(import.meta.dirname, "../../internal/webui/assets/render.js");
+  const appPath = path.resolve(import.meta.dirname, "../../internal/webui/assets/app.js");
+  const renderCode = fs.readFileSync(renderPath, "utf8");
+  const code = fs.readFileSync(appPath, "utf8");
+
+  const makeEl = (id) => {
+    const classes = new Set();
+    const listeners = {};
+    const children = [];
+    return {
+      id,
+      value: id === "usage-range" ? "24h" : "",
+      textContent: "",
+      disabled: false,
+      className: "",
+      children,
+      classList: {
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        has: (c) => classes.has(c),
+      },
+      appendChild: (child) => children.push(child),
+      prepend: (child) => children.unshift(child),
+      removeChild: (child) => {
+        const i = children.indexOf(child);
+        if (i >= 0) children.splice(i, 1);
+      },
+      get lastChild() {
+        return children[children.length - 1];
+      },
+      addEventListener: (ev, fn) => { listeners[ev] = fn; },
+      _fire: (ev, arg) => listeners[ev]?.(arg ?? { preventDefault() {} }),
+    };
+  };
+
+  const dom = new Map();
+  for (const id of [
+    "banner", "badge-version", "badge-mode", "badge-safe", "stat-pg", "stat-req", "stat-tok", "stat-usd", "stat-live",
+    "cooldown-list", "usage-rows", "event-list", "sse-state", "usage-range", "config-etag", "config-editor",
+    "token-input", "auth-form", "btn-disconnect", "btn-reload", "btn-reset-cd", "btn-config-load", "btn-config-save",
+  ]) {
+    dom.set(id, makeEl(id));
+  }
+
+  const fetchCalls = [];
+  const timers = [];
+  let sseAttempt = 0;
+  let pendingUsageResolve = null;
+
+  const mockFetch = async (url, init = {}) => {
+    fetchCalls.push({ url: String(url), method: init.method ?? "GET", headers: init.headers ?? {}, signal: init.signal });
+    if (String(url) === "/v1/tea-ai/status" && init.headers?.Authorization === "Bearer mgmt-safe-secret") {
+      return new Response("", { status: 401 });
+    }
+    if (String(url) === "/_internal/health") {
+      return new Response(JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: true }), { status: 200 });
+    }
+    if (String(url) === "/_internal/config" && (init.method ?? "GET") === "PUT") {
+      return new Response(JSON.stringify({ reloaded: true }), { status: 200, headers: { ETag: '"etag-2"' } });
+    }
+    if (String(url) === "/_internal/config" && (init.method ?? "GET") === "GET") {
+      return new Response("version: 1\n", { status: 200, headers: { ETag: '"etag-1"' } });
+    }
+    if (String(url) === "/v1/tea-ai/status") {
+      return new Response(
+        JSON.stringify({
+          version: "0.9.0",
+          mode: "local",
+          safe_mode: false,
+          providers_count: 1,
+          groups_count: 1,
+          cooldowns: [{ provider: "oa", key_id: "k1", model: "gpt-5", reason: "rate_limited", until: new Date(Date.now() + 45_000).toISOString() }],
+          in_flight: [],
+          usage_24h: { requests: 3, input_tokens: 1000, output_tokens: 500, cache_read_tokens: 2000, cache_write_tokens: 500, cost_usd: 0.1234 },
+        }),
+        { status: 200 },
+      );
+    }
+    if (String(url).startsWith("/v1/tea-ai/usage")) {
+      return await new Promise((resolve) => {
+        pendingUsageResolve = () =>
+          resolve(new Response(JSON.stringify({ by_model: [{ provider: "oa", model: "gpt-5", requests: 3, total_tokens: 4000, cost_usd: 0.1234 }] }), { status: 200 }));
+      });
+    }
+    if (String(url) === "/v1/tea-ai/events") {
+      sseAttempt += 1;
+      const enc = new TextEncoder();
+      const body = new ReadableStream({
+        start(controller) {
+          if (sseAttempt === 1) {
+            // Deliberately split \r\n\r\n across two chunks to test cross-chunk CRLF boundary normalization.
+            controller.enqueue(enc.encode("id: 42\r\nevent: request_done\r\ndata: {\"provider\":\"oa\",\"model\":\"gpt-5\",\"status_code\":200}\r\n\r"));
+            controller.enqueue(enc.encode("\n"));
+          }
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const sandbox = {
+    document: { getElementById: (id) => dom.get(id), createElement: (tag) => makeEl(tag) },
+    fetch: mockFetch,
+    AbortController,
+    TextDecoder,
+    Date,
+    Number,
+    Math,
+    Boolean,
+    String,
+    Array,
+    Object,
+    JSON,
+    encodeURIComponent,
+    setTimeout: (fn, ms) => {
+      const entry = { fn, ms, cleared: false };
+      timers.push(entry);
+      return entry;
+    },
+    clearTimeout: (entry) => { if (entry) entry.cleared = true; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(renderCode, sandbox);
+  vm.runInContext(code, sandbox);
+
+  // 1. Connect local token: verifies cooldown until (>0s), 24h cache token sum (4.0k), CRLF SSE parsing, and reconnect with Last-Event-ID.
+  dom.get("token-input").value = "local-admin-tok";
+  dom.get("auth-form")._fire("submit");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(dom.get("cooldown-list").children[0]?.textContent ?? "", /\((?:4[0-9]|50)s\)/, "cooldown must render real seconds from item.until");
+  assert.equal(dom.get("stat-tok").textContent, "4.0k", "24h usage must include cache_read + cache_write tokens");
+
+  // Pending usage fetch must be ignored after disconnect() (connGen + AbortController).
+  const usageCall = fetchCalls.find((c) => c.url.startsWith("/v1/tea-ai/usage"));
+  assert.ok(usageCall?.signal, "apiFetch must bind session AbortSignal");
+  dom.get("btn-disconnect")._fire("click");
+  assert.equal(usageCall.signal.aborted, true, "disconnect() must abort in-flight session fetches");
+  pendingUsageResolve?.();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(dom.get("usage-rows").children.length, 0, "stale usage response mutated DOM after disconnect");
+
+  // 2. Reconnect local token and verify SSE CRLF frame parsed + backoff reconnect preserves Last-Event-ID.
+  pendingUsageResolve = null;
+  dom.get("token-input").value = "local-admin-tok";
+  dom.get("auth-form")._fire("submit");
+  await new Promise((r) => setTimeout(r, 10));
+  pendingUsageResolve?.();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dom.get("event-list").children.length, 1, "CRLF SSE event frame must be parsed");
+  const retryTimer = timers.find((tm) => !tm.cleared);
+  assert.ok(retryTimer, "closed SSE stream must schedule exponential backoff reconnect");
+  retryTimer.fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const reconnectCall = fetchCalls.filter((c) => c.url === "/v1/tea-ai/events").at(-1);
+  assert.equal(reconnectCall?.headers["Last-Event-ID"], "42", "SSE reconnect must send Last-Event-ID");
+
+  // 3. saveConfig() must refuse tea_sk_* without sending PUT /_internal/config.
+  const putCountBefore = fetchCalls.filter((c) => c.method === "PUT").length;
+  vm.runInContext(`authToken = "tea_sk_client_123"; currentETag = '"etag-1"'; saveConfig();`, sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchCalls.filter((c) => c.method === "PUT").length, putCountBefore, "saveConfig must never PUT /_internal/config with tea_sk_*");
+
+  // 3b. Successful PUT /_internal/config updates ETag, keeps banner, and calls refreshAll({ keepBanner: true }).
+  const statusCountBeforeSave = fetchCalls.filter((c) => c.url === "/v1/tea-ai/status").length;
+  vm.runInContext(`authToken = "local-admin-tok"; currentETag = '"etag-1"'; saveConfig();`, sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+  pendingUsageResolve?.();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dom.get("config-etag").textContent, 'etag: "etag-1"', "refreshAll reloads canonical config ETag");
+  assert.equal(dom.get("banner").textContent, "config.yaml saved and reloaded.", "refreshAll({ keepBanner: true }) must preserve save banner");
+  assert.ok(fetchCalls.filter((c) => c.url === "/v1/tea-ai/status").length > statusCountBeforeSave, "saveConfig must refresh status after PUT");
+
+  // 4. Management secret in safe_mode shows #badge-safe and disables mutations while keeping load enabled.
+  dom.get("token-input").value = "mgmt-safe-secret";
+  dom.get("auth-form")._fire("submit");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dom.get("badge-safe").classList.has("hidden"), false, "management safe_mode must show #badge-safe");
+  assert.equal(dom.get("btn-config-save").disabled, true, "safe_mode must disable save button");
+  assert.equal(dom.get("btn-reload").disabled, true, "safe_mode must disable reload button");
+  assert.equal(dom.get("btn-config-load").disabled, false, "safe_mode must keep read-only config load enabled");
 });

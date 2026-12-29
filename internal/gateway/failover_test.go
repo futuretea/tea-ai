@@ -508,3 +508,82 @@ func TestPassthroughOnlyGuardrailsRetryAfterPreservationAndChannelTrust(t *testi
 		t.Fatalf("/v1/tea-ai/events X-Accel-Buffering = %q, want no", evRec.Header().Get("X-Accel-Buffering"))
 	}
 }
+
+func TestMalformedGeminiModelDoesNotCoolSharedKeyAnd3xxFailsOver(t *testing.T) {
+	// P1-9: Malformed Gemini model IDs via cross-protocol /v1/chat/completions must return 400 and NOT cool the shared provider key.
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer gemSrv.Close()
+
+	// P1-8: Primary returning 302 must fail over cleanly to backup without committing 302.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://redirect.example/login")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}`)
+	}))
+	defer okSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["gem"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Gemini: gemSrv.URL},
+	}
+	cfg.Providers["p302"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: redirSrv.URL},
+	}
+	cfg.Providers["pok"] = config.ProviderConfig{
+		APIKey:    "none",
+		Endpoints: config.EndpointsConfig{Chat: okSrv.URL},
+	}
+	cfg.Groups["redir-test"] = config.RouteGroupConfig{
+		Strategy: "order",
+		Members:  []string{"p302/m1", "pok/m1"},
+	}
+	cfg.Groups["bad-gem-fallback"] = config.RouteGroupConfig{
+		Strategy: "order",
+		Members:  []string{"gem/./bad", "pok/m1"},
+	}
+
+	h := gateway.NewHandler(gateway.Options{
+		Snapshot:  config.NewSnapshot(cfg),
+		AuthToken: "tok",
+	})
+	defer func() { _ = h.Close() }()
+
+	// Bad Gemini model ID -> 400, zero cooldowns on shared key.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gem/..bad","messages":[{"role":"user","content":"hi"}]}`))
+	badReq.Header.Set("Authorization", "Bearer tok")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed Gemini model status = %d, want 400 (body=%s)", badRec.Code, badRec.Body.String())
+	}
+	if snaps := h.Cooldown().Snapshot(); len(snaps) != 0 {
+		t.Fatalf("malformed Gemini model poisoned shared key cooldown: %+v", snaps)
+	}
+
+	// 302 primary -> fails over to backup 200.
+	foReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/redir-test","messages":[{"role":"user","content":"hi"}]}`))
+	foReq.Header.Set("Authorization", "Bearer tok")
+	foRec := httptest.NewRecorder()
+	h.ServeHTTP(foRec, foReq)
+	if foRec.Code != http.StatusOK || !strings.Contains(foRec.Body.String(), "recovered") {
+		t.Fatalf("302 primary did not fail over to backup: code=%d body=%s", foRec.Code, foRec.Body.String())
+	}
+
+	// Group with invalid Gemini member skips invalid member cleanly and succeeds on healthy backup.
+	grpReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/bad-gem-fallback","messages":[{"role":"user","content":"hi"}]}`))
+	grpReq.Header.Set("Authorization", "Bearer tok")
+	grpRec := httptest.NewRecorder()
+	h.ServeHTTP(grpRec, grpReq)
+	if grpRec.Code != http.StatusOK || !strings.Contains(grpRec.Body.String(), "recovered") {
+		t.Fatalf("group with invalid Gemini member did not skip to healthy backup: code=%d body=%s", grpRec.Code, grpRec.Body.String())
+	}
+}

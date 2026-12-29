@@ -19,6 +19,7 @@ export const HOME_ENV = "TEA_AI_HOME" as const;
 export const DEFAULT_GATEWAY_ROOT = "http://127.0.0.1:3435" as const;
 
 export const HTTP_TIMEOUT_MS = 8_000;
+export const HEALTH_PROBE_TIMEOUT_MS = 1_500;
 export const SPAWN_TIMEOUT_MS = 12_000;
 export const UPGRADE_RESTART_TIMEOUT_MS = 25_000;
 export const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -48,11 +49,7 @@ export interface GatewayAuthContext {
   readonly authMode: ModelsJsonAuthMode;
 }
 
-export interface GatewayRequestOptions {
-  readonly signal?: AbortSignal;
-  readonly timeoutMs?: number;
-  readonly fetchImpl?: FetchImpl;
-}
+export type GatewayRequestOptions = { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly fetchImpl?: FetchImpl };
 
 export interface DaemonRuntimeState {
   readonly homeDir: string;
@@ -60,8 +57,19 @@ export interface DaemonRuntimeState {
   readonly binPath: string;
   readonly expectedVersion: string;
   readonly autoRestartOnVersionMismatch: boolean;
+  readonly fetchImpl?: FetchImpl;
   upgradeAttempted: boolean;
   upgradeInFlight: Promise<DaemonMeta | null> | null;
+  spawnInFlight?: Promise<DaemonMeta | null> | null;
+}
+
+export interface TeaAIUsageCounters {
+  readonly requests?: number;
+  readonly input_tokens?: number;
+  readonly output_tokens?: number;
+  readonly cache_read_tokens?: number;
+  readonly cache_write_tokens?: number;
+  readonly cost_usd?: number;
 }
 
 export interface TeaAIStatusPayload {
@@ -74,28 +82,13 @@ export interface TeaAIStatusPayload {
   readonly groups_count?: number;
   readonly cooldowns?: readonly unknown[];
   readonly in_flight?: readonly unknown[];
-  readonly usage_24h?: {
-    readonly requests?: number;
-    readonly input_tokens?: number;
-    readonly output_tokens?: number;
-    readonly cost_usd?: number;
-  };
+  readonly usage_24h?: TeaAIUsageCounters;
 }
 
 export interface TeaAIUsagePayload {
   readonly range?: string;
-  readonly summary?: {
-    readonly requests?: number;
-    readonly input_tokens?: number;
-    readonly output_tokens?: number;
-    readonly cost_usd?: number;
-  };
-  readonly by_model?: readonly {
-    readonly provider?: string;
-    readonly model?: string;
-    readonly requests?: number;
-    readonly cost_usd?: number;
-  }[];
+  readonly summary?: TeaAIUsageCounters;
+  readonly by_model?: readonly { readonly provider?: string; readonly model?: string; readonly requests?: number; readonly cost_usd?: number }[];
 }
 
 export interface TeaAIMePayload {
@@ -104,10 +97,7 @@ export interface TeaAIMePayload {
   readonly role?: string;
   readonly in_flight?: number;
   readonly limits?: { readonly day_tokens?: number; readonly day_usd?: number };
-  readonly used?: {
-    readonly day?: { readonly tokens?: number; readonly usd?: number };
-    readonly total?: { readonly tokens?: number; readonly usd?: number };
-  };
+  readonly used?: { readonly day?: { readonly tokens?: number; readonly usd?: number }; readonly total?: { readonly tokens?: number; readonly usd?: number } };
 }
 
 export function resolveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -152,9 +142,8 @@ export function isLoopbackRoot(root: string): boolean {
   }
 }
 
-function isValidDaemonRecord(v: unknown): v is Record<string, unknown> & { addr: string; token: string } {
-  return isPlainObject(v) && typeof v.addr === "string" && typeof v.token === "string";
-}
+const isValidDaemonRecord = (v: unknown): v is Record<string, unknown> & { addr: string; token: string } =>
+  isPlainObject(v) && typeof v.addr === "string" && typeof v.token === "string";
 
 function parseDaemonMetaJSON(raw: string): DaemonMeta | null {
   const parsed: unknown = JSON.parse(raw);
@@ -177,12 +166,7 @@ export function readDaemonMeta(homeDir: string): DaemonMeta | null {
   }
 }
 
-interface ParsedSemver {
-  readonly major: number;
-  readonly minor: number;
-  readonly patch: number;
-  readonly pre: readonly string[];
-}
+type ParsedSemver = { readonly major: number; readonly minor: number; readonly patch: number; readonly pre: readonly string[] };
 
 function parseReleaseSemver(raw?: string): ParsedSemver | null {
   const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw?.trim() ?? "");
@@ -224,16 +208,23 @@ function runDaemonCommand(state: DaemonRuntimeState, subArgs: readonly string[],
   const bin = state.env[BIN_ENV]?.trim() || state.binPath || "tea-ai";
   const childEnv = { ...state.env, [HOME_ENV]: state.homeDir };
   return new Promise((resolve) => {
-    execFile(bin, [...subArgs], { env: childEnv, timeout: timeoutMs, windowsHide: true }, () => {
-      resolve(readDaemonMeta(state.homeDir));
+    execFile(bin, [...subArgs], { env: childEnv, timeout: timeoutMs, windowsHide: true }, (err) => {
+      resolve(err ? null : readDaemonMeta(state.homeDir));
     });
   });
 }
 
+async function runSerializedSpawn(state: DaemonRuntimeState): Promise<DaemonMeta | null> {
+  if (state.spawnInFlight) return await state.spawnInFlight;
+  const p = runDaemonCommand(state, ["daemon", "start", "--json"], SPAWN_TIMEOUT_MS).finally(() => {
+    if (state.spawnInFlight === p) state.spawnInFlight = null;
+  });
+  state.spawnInFlight = p;
+  return await p;
+}
+
 async function maybeUpgradeDaemon(state: DaemonRuntimeState, meta: DaemonMeta): Promise<DaemonMeta> {
-  if (!state.autoRestartOnVersionMismatch || !isOlderDaemonVersion(meta.version, state.expectedVersion)) {
-    return meta;
-  }
+  if (!state.autoRestartOnVersionMismatch || !isOlderDaemonVersion(meta.version, state.expectedVersion)) return meta;
   if (state.upgradeInFlight) return (await state.upgradeInFlight) ?? meta;
   if (state.upgradeAttempted) return meta;
   state.upgradeAttempted = true;
@@ -245,11 +236,44 @@ async function maybeUpgradeDaemon(state: DaemonRuntimeState, meta: DaemonMeta): 
   }
 }
 
-export async function ensureLocalDaemon(state: DaemonRuntimeState, allowSpawn: boolean): Promise<DaemonMeta | null> {
-  let meta = readDaemonMeta(state.homeDir);
-  if (!meta && allowSpawn && isGatewayInitialized(state.homeDir)) {
-    meta = await runDaemonCommand(state, ["daemon", "start", "--json"], SPAWN_TIMEOUT_MS);
+async function probeDaemonHealth(meta: DaemonMeta, fetchImpl?: FetchImpl): Promise<boolean> {
+  const root = normalizeRoot(meta.addr);
+  if (!root || !isLoopbackRoot(root)) return false;
+  try {
+    const res = await (fetchImpl ?? fetch)(`${root}/_internal/health`, {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${meta.token}` },
+      signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
+      redirect: "error",
+    });
+    await res.body?.cancel().catch(() => {});
+    return res.ok;
+  } catch {
+    return false;
   }
+}
+
+async function resolveLiveOrSpawnMeta(state: DaemonRuntimeState, allowSpawn: boolean): Promise<DaemonMeta | null> {
+  let meta = readDaemonMeta(state.homeDir);
+  if (meta && allowSpawn && !(await probeDaemonHealth(meta, state.fetchImpl))) {
+    if (state.upgradeInFlight) {
+      const upgraded = await state.upgradeInFlight;
+      if (upgraded) return upgraded;
+    }
+    meta = null;
+  }
+  if (!meta && allowSpawn && isGatewayInitialized(state.homeDir)) {
+    meta = await runSerializedSpawn(state);
+  }
+  return meta;
+}
+
+export async function ensureLocalDaemon(state: DaemonRuntimeState, allowSpawn: boolean): Promise<DaemonMeta | null> {
+  if (allowSpawn && state.upgradeInFlight) {
+    const upgraded = await state.upgradeInFlight;
+    if (upgraded) return upgraded;
+  }
+  const meta = allowSpawn && state.spawnInFlight ? await state.spawnInFlight : await resolveLiveOrSpawnMeta(state, allowSpawn);
   if (!meta) return null;
   return allowSpawn ? maybeUpgradeDaemon(state, meta) : meta;
 }
@@ -312,9 +336,7 @@ function buildRequestInit(method: "GET" | "POST", token: string, body: unknown, 
   return { method, headers, body: payload, signal, redirect: "error" };
 }
 
-function errMsg(err: unknown, token: string): string {
-  return redactToken(err instanceof Error ? err.message : String(err), token);
-}
+const errMsg = (err: unknown, token: string): string => redactToken(err instanceof Error ? err.message : String(err), token);
 
 export async function requestGatewayJson<T>(
   method: "GET" | "POST",
@@ -350,27 +372,21 @@ export async function fetchCatalogEntries(root: string, token: string, opts?: Ga
   return list.filter((x): x is Record<string, unknown> => isPlainObject(x) && typeof x.id === "string");
 }
 
-export function fetchStatus(root: string, token: string, opts?: GatewayRequestOptions): Promise<TeaAIStatusPayload> {
-  return requestGatewayJson<TeaAIStatusPayload>("GET", `${root}/v1/tea-ai/status`, token, undefined, opts);
-}
+export const fetchStatus = (root: string, token: string, opts?: GatewayRequestOptions): Promise<TeaAIStatusPayload> =>
+  requestGatewayJson<TeaAIStatusPayload>("GET", `${root}/v1/tea-ai/status`, token, undefined, opts);
 
-export function fetchUsage(root: string, token: string, range: string, opts?: GatewayRequestOptions): Promise<TeaAIUsagePayload> {
-  return requestGatewayJson<TeaAIUsagePayload>("GET", `${root}/v1/tea-ai/usage?range=${encodeURIComponent(range || "24h")}`, token, undefined, opts);
-}
+export const fetchUsage = (root: string, token: string, range: string, opts?: GatewayRequestOptions): Promise<TeaAIUsagePayload> =>
+  requestGatewayJson<TeaAIUsagePayload>("GET", `${root}/v1/tea-ai/usage?range=${encodeURIComponent(range || "24h")}`, token, undefined, opts);
 
-export function fetchMe(root: string, token: string, opts?: GatewayRequestOptions): Promise<TeaAIMePayload> {
-  return requestGatewayJson<TeaAIMePayload>("GET", `${root}/v1/tea-ai/me`, token, undefined, opts);
-}
+export const fetchMe = (root: string, token: string, opts?: GatewayRequestOptions): Promise<TeaAIMePayload> =>
+  requestGatewayJson<TeaAIMePayload>("GET", `${root}/v1/tea-ai/me`, token, undefined, opts);
 
-export function triggerReload(root: string, token: string, opts?: GatewayRequestOptions): Promise<{ reloaded?: boolean }> {
-  return requestGatewayJson<{ reloaded?: boolean }>("POST", `${root}/_internal/reload`, token, {}, opts);
-}
+export const triggerReload = (root: string, token: string, opts?: GatewayRequestOptions): Promise<{ reloaded?: boolean }> =>
+  requestGatewayJson<{ reloaded?: boolean }>("POST", `${root}/_internal/reload`, token, {}, opts);
 
-export function resetCooldown(
+export const resetCooldown = (
   root: string,
   token: string,
   filter: { provider?: string; key_id?: string; model?: string },
   opts?: GatewayRequestOptions,
-): Promise<{ cleared?: number }> {
-  return requestGatewayJson<{ cleared?: number }>("POST", `${root}/_internal/cooldown/reset`, token, filter, opts);
-}
+): Promise<{ cleared?: number }> => requestGatewayJson<{ cleared?: number }>("POST", `${root}/_internal/cooldown/reset`, token, filter, opts);

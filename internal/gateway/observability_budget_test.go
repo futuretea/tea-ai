@@ -484,3 +484,109 @@ func TestGatewayRemoteTokenRestrictionIsolationAliasAndMidStreamAbortBudget(t *t
 		t.Fatalf("aborted stream bypassed budget: follow-up status = %d, want 429 (body=%s)", nextRec.Code, nextRec.Body.String())
 	}
 }
+
+func TestBudgetSettleOnCommittedInlineErrorAndPreCommitCancel(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	_, bobSecret, err := st.CreateClientKey(store.CreateKeyInput{
+		Name:   "bob",
+		Role:   "user",
+		Limits: store.KeyLimits{DayTokens: 500},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Committed HTTP 200 SSE stream emits usage=180 then mid-stream inline error.
+	inlineErrUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":80}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n")
+	}))
+	defer inlineErrUp.Close()
+
+	// 2. Held HTTP 200 JSON inline error on multi-candidate failover (terminal) carrying usage=70.
+	heldJSONErrUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"error":{"type":"server_error","message":"held boom"},"usage":{"prompt_tokens":50,"completion_tokens":20}}`)
+	}))
+	defer heldJSONErrUp.Close()
+
+	// 3. Slow upstream for pre-commit client cancellation before any response headers.
+	reqArrived := make(chan struct{}, 1)
+	releaseSlow := make(chan struct{})
+	slowUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqArrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseSlow:
+		}
+	}))
+	defer func() {
+		close(releaseSlow)
+		slowUp.CloseClientConnections()
+		slowUp.Close()
+	}()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers["oa"] = config.ProviderConfig{APIKey: "none", Endpoints: config.EndpointsConfig{Chat: inlineErrUp.URL}}
+	cfg.Providers["held1"] = config.ProviderConfig{APIKey: "none", Endpoints: config.EndpointsConfig{Chat: heldJSONErrUp.URL}}
+	cfg.Providers["held2"] = config.ProviderConfig{APIKey: "none", Endpoints: config.EndpointsConfig{Chat: heldJSONErrUp.URL}}
+	cfg.Providers["slow"] = config.ProviderConfig{APIKey: "none", Endpoints: config.EndpointsConfig{Chat: slowUp.URL}}
+	cfg.Groups["held-err"] = config.RouteGroupConfig{Strategy: "order", Members: []string{"held1/m", "held2/m"}}
+	h := gateway.NewHandler(gateway.Options{Snapshot: config.NewSnapshot(cfg), Store: st, AuthToken: "local"})
+	defer func() { _ = h.Close() }()
+
+	queryDayTokens := func() int64 {
+		meReq := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/me", nil)
+		meReq.Header.Set("Authorization", "Bearer "+bobSecret)
+		meRec := httptest.NewRecorder()
+		h.ServeHTTP(meRec, meReq)
+		var me struct {
+			Used store.WindowTotals `json:"used"`
+		}
+		if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+			t.Fatal(err)
+		}
+		return me.Used.Day.Tokens
+	}
+
+	// Case 1: Committed post-flush inline error settles 180 tokens.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"oa/gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+bobSecret)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got := queryDayTokens(); got != 180 {
+		t.Fatalf("committed inline error settled %d tokens, want 180", got)
+	}
+
+	// Case 2: Terminal held HTTP 200 inline JSON error settles 70 tokens (180 -> 250).
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"group/held-err","messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("Authorization", "Bearer "+bobSecret)
+	h.ServeHTTP(httptest.NewRecorder(), req2)
+	if got := queryDayTokens(); got != 250 {
+		t.Fatalf("terminal held 200 inline error settled to %d tokens, want 250", got)
+	}
+
+	// Case 3: Pre-commit client cancel before headers settles conservative estTokens (>= 25 tokens -> >= 275).
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"slow/m","messages":[{"role":"user","content":"`+strings.Repeat("x", 100)+`"}]}`)).WithContext(cancelCtx)
+	req3.Header.Set("Authorization", "Bearer "+bobSecret)
+	done3 := make(chan struct{})
+	go func() {
+		defer close(done3)
+		h.ServeHTTP(httptest.NewRecorder(), req3)
+	}()
+	<-reqArrived
+	cancel()
+	<-done3
+	if got := queryDayTokens(); got < 275 {
+		t.Fatalf("pre-commit client cancel settled to %d tokens, want >= 275", got)
+	}
+}

@@ -55,7 +55,7 @@ func IsLoopbackEndpoint(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	return addr.IsLoopback()
+	return addr.WithZone("").Unmap().IsLoopback()
 }
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP.
@@ -65,7 +65,7 @@ func IsLoopbackHost(host string) bool {
 		return true
 	}
 	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.IsLoopback()
+	return err == nil && addr.WithZone("").Unmap().IsLoopback()
 }
 
 func validateServerConfig(sc ServerConfig) error {

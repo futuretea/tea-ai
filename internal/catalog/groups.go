@@ -25,13 +25,15 @@ func buildGroupModelEntries(cfg *config.Config, byID map[string]ModelEntry) []Mo
 }
 
 type groupMetaAcc struct {
-	ctxLen    int
-	maxOut    int
-	reasoning bool
-	levels    []string
-	native    []string
-	hasNative bool
-	pricing   *OpenRouterPricing
+	ctxLen        int
+	maxOut        int
+	reasoning     bool
+	levels        []string
+	native        []string
+	hasNative     bool
+	modalities    []string
+	hasModalities bool
+	pricing       *OpenRouterPricing
 }
 
 func (a *groupMetaAcc) mergeEndpoints(ep []string) {
@@ -43,12 +45,30 @@ func (a *groupMetaAcc) mergeEndpoints(ep []string) {
 	a.native = intersectStrings(a.native, ep)
 }
 
+func (a *groupMetaAcc) mergeModalities(mods []string) {
+	effective := mods
+	if len(effective) == 0 {
+		effective = []string{"text"}
+	}
+	if !a.hasModalities {
+		a.modalities = append([]string(nil), effective...)
+		a.hasModalities = true
+		return
+	}
+	a.modalities = intersectStrings(a.modalities, effective)
+}
+
 func (a *groupMetaAcc) mergeEntry(m ModelEntry) {
 	a.ctxLen = minPositive(a.ctxLen, m.ContextLength)
 	a.maxOut = minPositive(a.maxOut, m.MaxOutputTokens)
 	a.reasoning = a.reasoning || m.Reasoning
 	if len(a.levels) == 0 && len(m.ReasoningLevels) > 0 {
 		a.levels = append([]string(nil), m.ReasoningLevels...)
+	}
+	if m.Modalities != nil {
+		a.mergeModalities(m.Modalities.Input)
+	} else {
+		a.mergeModalities(nil)
 	}
 	if a.pricing == nil && m.Pricing != nil {
 		a.pricing = m.Pricing
@@ -58,6 +78,7 @@ func (a *groupMetaAcc) mergeEntry(m ModelEntry) {
 func (a *groupMetaAcc) mergeStatic(modelID string) {
 	meta, ok := LookupMetadata(modelID)
 	if !ok {
+		a.mergeModalities(nil)
 		return
 	}
 	a.ctxLen = minPositive(a.ctxLen, meta.ContextLength)
@@ -66,26 +87,43 @@ func (a *groupMetaAcc) mergeStatic(modelID string) {
 	if len(a.levels) == 0 && len(meta.ReasoningLevels) > 0 {
 		a.levels = append([]string(nil), meta.ReasoningLevels...)
 	}
+	a.mergeModalities(meta.InputModalities)
 	if a.pricing == nil && meta.Pricing != nil {
 		a.pricing = buildOpenRouterPricing(nil, meta.Pricing, nil)
 	}
 }
 
+func providerHasActiveKey(p config.ProviderConfig, keyFilter string) bool {
+	keys := p.EffectiveKeys()
+	if len(keys) == 0 {
+		return false
+	}
+	if keyFilter == "" {
+		return true
+	}
+	for _, k := range keys {
+		if k.ID == keyFilter {
+			return true
+		}
+	}
+	return false
+}
+
 func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[string]config.ProviderConfig, byID map[string]ModelEntry) ModelEntry {
 	var acc groupMetaAcc
 	for _, member := range g.Members {
-		base, _, _ := strings.Cut(strings.TrimSpace(member), "#")
+		base, keyFilter, _ := strings.Cut(strings.TrimSpace(member), "#")
 		provID, modelID, _ := strings.Cut(base, "/")
-		p := ApplyPresetDefaults(providers[provID])
-		if !p.IsEnabled() {
+		rawProv := providers[provID]
+		if ValidateEffectiveProvider(provID, rawProv) != nil {
+			continue
+		}
+		p := ApplyPresetDefaults(rawProv)
+		if !p.IsEnabled() || !providerHasActiveKey(p, keyFilter) {
 			continue
 		}
 		if m, ok := byID[strings.ToLower(base)]; ok {
-			if len(m.NativeEndpoints) > 0 {
-				acc.mergeEndpoints(m.NativeEndpoints)
-			} else {
-				acc.mergeEndpoints(resolveModelNativeEndpoints(modelID, nil, NativeEndpointsFor(p.Endpoints)))
-			}
+			acc.mergeEndpoints(m.NativeEndpoints)
 			acc.mergeEntry(m)
 		} else {
 			acc.mergeEndpoints(resolveModelNativeEndpoints(modelID, nil, NativeEndpointsFor(p.Endpoints)))
@@ -95,6 +133,10 @@ func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[str
 
 	ctxLen := firstPositive(acc.ctxLen, defaultContextWindow)
 	maxOut := firstPositive(acc.maxOut, defaultMaxOutput)
+	inputMods := acc.modalities
+	if len(inputMods) == 0 {
+		inputMods = []string{"text"}
+	}
 	entry := ModelEntry{
 		ID:              "group/" + gid,
 		Object:          "model",
@@ -106,7 +148,7 @@ func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[str
 		MaxOutputTokens: maxOut,
 		Reasoning:       acc.reasoning,
 		ReasoningLevels: acc.levels,
-		Modalities:      &Modalities{Input: []string{"text"}, Output: []string{"text"}},
+		Modalities:      &Modalities{Input: inputMods, Output: []string{"text"}},
 		NativeEndpoints: acc.native,
 		Pricing:         acc.pricing,
 	}

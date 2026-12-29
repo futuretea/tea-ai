@@ -21,6 +21,9 @@ func (d *openAIResponsesStreamDecoder) DecodeData(payload []byte) []StreamEvent 
 	if json.Unmarshal(trimmed, &ev) != nil {
 		return nil
 	}
+	if isInlineStreamError(ev) {
+		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
+	}
 	return d.dispatchEvent(strVal(ev["type"]), ev)
 }
 
@@ -35,8 +38,6 @@ func (d *openAIResponsesStreamDecoder) dispatchEvent(evType string, ev map[strin
 		return d.decodeItemAdded(ev)
 	case "response.completed", "response.incomplete":
 		return d.decodeCompleted(ev)
-	case "response.failed", "error":
-		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(ev)}}
 	default:
 		return nil
 	}
@@ -109,16 +110,24 @@ func (d *openAIResponsesStreamDecoder) currentToolIndex() int {
 }
 
 type openAIResponsesStreamEncoder struct {
-	id         string
-	model      string
-	started    bool
-	done       bool
-	usage      *Usage
-	stopReason string
-	tools      map[int]*responsesToolAcc
+	id              string
+	model           string
+	started         bool
+	done            bool
+	usage           *Usage
+	stopReason      string
+	nextOutIdx      int
+	hasReasoning    bool
+	reasoningOutIdx int
+	reasoningBuf    bytes.Buffer
+	hasText         bool
+	textOutIdx      int
+	textBuf         bytes.Buffer
+	tools           map[int]*responsesToolAcc
 }
 
 type responsesToolAcc struct {
+	outIdx int
 	callID string
 	name   string
 	args   bytes.Buffer
@@ -126,13 +135,24 @@ type responsesToolAcc struct {
 
 func newOpenAIResponsesStreamEncoder(model string) *openAIResponsesStreamEncoder {
 	return &openAIResponsesStreamEncoder{
-		id:    defaultRespID("", "resp_"),
-		model: model,
-		tools: make(map[int]*responsesToolAcc),
+		id:              defaultRespID("", "resp_"),
+		model:           model,
+		reasoningOutIdx: -1,
+		textOutIdx:      -1,
+		tools:           make(map[int]*responsesToolAcc),
 	}
 }
 
+func (e *openAIResponsesStreamEncoder) allocOutputIndex() int {
+	idx := e.nextOutIdx
+	e.nextOutIdx++
+	return idx
+}
+
 func (e *openAIResponsesStreamEncoder) Encode(ev StreamEvent) [][]byte {
+	if e.done {
+		return nil
+	}
 	switch ev.Type {
 	case EventStart:
 		return e.encodeStart(ev)
@@ -141,15 +161,7 @@ func (e *openAIResponsesStreamEncoder) Encode(ev StreamEvent) [][]byte {
 	case EventToolStart, EventToolDelta:
 		return e.encodeTool(ev)
 	case EventUsage:
-		if ev.Usage != nil {
-			if e.usage == nil {
-				u := *ev.Usage
-				e.usage = &u
-			} else {
-				merged := mergeUsage(*e.usage, *ev.Usage)
-				e.usage = &merged
-			}
-		}
+		mergeUsagePtr(&e.usage, ev.Usage)
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -174,28 +186,52 @@ func (e *openAIResponsesStreamEncoder) encodeStart(ev StreamEvent) [][]byte {
 
 func (e *openAIResponsesStreamEncoder) encodeDelta(ev StreamEvent) [][]byte {
 	out := e.ensureCreated()
-	evName := "response.output_text.delta"
 	if ev.Type == EventThinkingDelta {
-		evName = "response.reasoning_summary_text.delta"
+		if !e.hasReasoning {
+			e.hasReasoning = true
+			e.reasoningOutIdx = e.allocOutputIndex()
+			out = append(out, sseNamedFrame("response.output_item.added", map[string]any{
+				"type": "response.output_item.added", "output_index": e.reasoningOutIdx,
+				"item": map[string]any{"type": "reasoning", "summary": []any{}},
+			}))
+		}
+		e.reasoningBuf.WriteString(ev.Text)
+		return append(out, sseNamedFrame("response.reasoning_summary_text.delta", map[string]any{
+			"type": "response.reasoning_summary_text.delta", "output_index": e.reasoningOutIdx, "delta": ev.Text,
+		}))
 	}
-	return append(out, sseNamedFrame(evName, map[string]any{"type": evName, "delta": ev.Text}))
+	if !e.hasText {
+		e.hasText = true
+		e.textOutIdx = e.allocOutputIndex()
+		out = append(out, sseNamedFrame("response.output_item.added", map[string]any{
+			"type": "response.output_item.added", "output_index": e.textOutIdx,
+			"item": map[string]any{"type": "message", "role": "assistant", "status": "in_progress", "content": []any{}},
+		}))
+	}
+	e.textBuf.WriteString(ev.Text)
+	return append(out, sseNamedFrame("response.output_text.delta", map[string]any{
+		"type": "response.output_text.delta", "output_index": e.textOutIdx, "delta": ev.Text,
+	}))
 }
 
 func (e *openAIResponsesStreamEncoder) encodeTool(ev StreamEvent) [][]byte {
 	if ev.Type == EventToolStart {
 		out := e.ensureCreated()
 		cid := EncodeToolID(ev.ToolID, maxOpenAIToolID)
-		e.tools[ev.Index] = &responsesToolAcc{callID: cid, name: ev.ToolName}
+		outIdx := e.allocOutputIndex()
+		e.tools[ev.Index] = &responsesToolAcc{outIdx: outIdx, callID: cid, name: ev.ToolName}
 		return append(out, sseNamedFrame("response.output_item.added", map[string]any{
-			"type": "response.output_item.added", "output_index": ev.Index,
+			"type": "response.output_item.added", "output_index": outIdx,
 			"item": map[string]any{"type": "function_call", "call_id": cid, "name": ev.ToolName, "arguments": ""},
 		}))
 	}
+	outIdx := ev.Index
 	if acc := e.tools[ev.Index]; acc != nil {
 		acc.args.WriteString(ev.ToolArgsDelta)
+		outIdx = acc.outIdx
 	}
 	return [][]byte{sseNamedFrame("response.function_call_arguments.delta", map[string]any{
-		"type": "response.function_call_arguments.delta", "output_index": ev.Index, "delta": ev.ToolArgsDelta,
+		"type": "response.function_call_arguments.delta", "output_index": outIdx, "delta": ev.ToolArgsDelta,
 	})}
 }
 
@@ -217,31 +253,86 @@ func (e *openAIResponsesStreamEncoder) ensureCreated() [][]byte {
 	})}
 }
 
+type indexedOutputItem struct {
+	outIdx int
+	item   map[string]any
+}
+
+func (e *openAIResponsesStreamEncoder) collectFinalOutputItems() ([][]byte, []any) {
+	var frames [][]byte
+	var indexed []indexedOutputItem
+	if e.hasReasoning {
+		item := map[string]any{
+			"type":    "reasoning",
+			"summary": []any{map[string]any{"type": "summary_text", "text": e.reasoningBuf.String()}},
+		}
+		frames = append(frames, sseNamedFrame("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": e.reasoningOutIdx, "item": item,
+		}))
+		indexed = append(indexed, indexedOutputItem{outIdx: e.reasoningOutIdx, item: item})
+	}
+	if e.hasText {
+		txt := e.textBuf.String()
+		item := map[string]any{
+			"type": "message", "role": "assistant", "status": "completed",
+			"content": []any{map[string]any{"type": "output_text", "text": txt}},
+		}
+		frames = append(frames, sseNamedFrame("response.output_text.done", map[string]any{
+			"type": "response.output_text.done", "output_index": e.textOutIdx, "text": txt,
+		}))
+		frames = append(frames, sseNamedFrame("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": e.textOutIdx, "item": item,
+		}))
+		indexed = append(indexed, indexedOutputItem{outIdx: e.textOutIdx, item: item})
+	}
+	toolFrames, toolItems := e.finalizeToolOutputs()
+	frames = append(frames, toolFrames...)
+	indexed = append(indexed, toolItems...)
+	sort.Slice(indexed, func(i, j int) bool { return indexed[i].outIdx < indexed[j].outIdx })
+	outputItems := make([]any, 0, len(indexed))
+	for _, entry := range indexed {
+		outputItems = append(outputItems, entry.item)
+	}
+	return frames, outputItems
+}
+
+func (e *openAIResponsesStreamEncoder) finalizeToolOutputs() ([][]byte, []indexedOutputItem) {
+	if len(e.tools) == 0 {
+		return nil, nil
+	}
+	keys := make([]int, 0, len(e.tools))
+	for k := range e.tools {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	var frames [][]byte
+	var items []indexedOutputItem
+	for _, k := range keys {
+		acc := e.tools[k]
+		args := defaultJSONArgs(acc.args.String())
+		item := map[string]any{
+			"type": "function_call", "call_id": acc.callID, "name": acc.name, "arguments": args,
+		}
+		frames = append(frames, sseNamedFrame("response.function_call_arguments.done", map[string]any{
+			"type": "response.function_call_arguments.done", "output_index": acc.outIdx, "arguments": args,
+		}))
+		frames = append(frames, sseNamedFrame("response.output_item.done", map[string]any{
+			"type": "response.output_item.done", "output_index": acc.outIdx, "item": item,
+		}))
+		items = append(items, indexedOutputItem{outIdx: acc.outIdx, item: item})
+	}
+	clear(e.tools)
+	return frames, items
+}
+
 func (e *openAIResponsesStreamEncoder) finish() [][]byte {
 	if e.done {
 		return nil
 	}
 	e.done = true
 	out := e.ensureCreated()
-	outputItems := make([]any, 0, len(e.tools))
-	if len(e.tools) > 0 {
-		keys := make([]int, 0, len(e.tools))
-		for k := range e.tools {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		for _, k := range keys {
-			acc := e.tools[k]
-			args := defaultJSONArgs(acc.args.String())
-			out = append(out, sseNamedFrame("response.function_call_arguments.done", map[string]any{
-				"type": "response.function_call_arguments.done", "output_index": k, "arguments": args,
-			}))
-			outputItems = append(outputItems, map[string]any{
-				"type": "function_call", "call_id": acc.callID, "name": acc.name, "arguments": args,
-			})
-		}
-		e.tools = nil
-	}
+	doneFrames, outputItems := e.collectFinalOutputItems()
+	out = append(out, doneFrames...)
 	status := "completed"
 	eventName := "response.completed"
 	if e.stopReason == "max_tokens" {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -16,8 +17,10 @@ import (
 )
 
 const (
-	probeTimeout    = 2 * time.Second
-	startWaitBudget = 4 * time.Second
+	probeTimeout            = 2 * time.Second
+	startWaitBudget         = 4 * time.Second
+	maxControlResponseBytes = 4 << 20
+	maxBootstrapFrameBytes  = 16 << 10
 )
 
 // Probe checks whether a live daemon is serving for homeDir using daemon.json
@@ -53,7 +56,7 @@ func fetchHealth(ctx context.Context, meta *Meta) (*HealthStatus, error) {
 		return nil, fmt.Errorf("health check HTTP %d", resp.StatusCode)
 	}
 	var status HealthStatus
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&status); err != nil {
 		return nil, err
 	}
 	return &status, nil
@@ -97,11 +100,19 @@ func requestShutdown(ctx context.Context, meta *Meta) error {
 func waitStopped(ctx context.Context, homeDir string, budget time.Duration) error {
 	deadline := time.Now().Add(budget)
 	metaPath := MetaPath(homeDir)
+	lockPath := LockPath(homeDir)
 	for time.Now().Before(deadline) {
 		_, _, probeErr := Probe(ctx, homeDir)
 		_, statErr := os.Lstat(metaPath)
 		if errors.Is(probeErr, ErrNotRunning) && errors.Is(statErr, os.ErrNotExist) {
-			return nil
+			lock, lockErr := paths.AcquireFileLock(lockPath, true)
+			if lockErr == nil {
+				_ = lock.Unlock()
+				return nil
+			}
+			if !errors.Is(lockErr, paths.ErrLockHeld) {
+				return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("check daemon lock release: %v", lockErr)).WithCause(lockErr)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -109,7 +120,7 @@ func waitStopped(ctx context.Context, homeDir string, budget time.Duration) erro
 		case <-time.After(40 * time.Millisecond):
 		}
 	}
-	return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, "timed out waiting for daemon to drain and remove daemon.json")
+	return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, "timed out waiting for daemon to drain and release daemon.lock")
 }
 
 // ReloadRunning triggers an authenticated live config.yaml reload on the running daemon.
@@ -136,7 +147,7 @@ func ReloadRunning(ctx context.Context, homeDir string) (bool, error) {
 		Reloaded bool   `json:"reloaded"`
 		Error    string `json:"error"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&out)
 	if resp.StatusCode != http.StatusOK {
 		msg := out.Error
 		if msg == "" {
@@ -177,7 +188,7 @@ func ResetCooldown(ctx context.Context, homeDir, provider, keyID, model string) 
 		Cleared int    `json:"cleared"`
 		Error   string `json:"error"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&out)
 	if resp.StatusCode != http.StatusOK {
 		return 0, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("cooldown reset rejected with HTTP %d", resp.StatusCode))
 	}
@@ -211,14 +222,47 @@ func EnsureDetached(ctx context.Context, opts SpawnOptions) (*HealthStatus, bool
 }
 
 func spawnDetachedProcess(opts SpawnOptions) error {
-	exe := opts.Executable
-	if exe == "" {
-		var err error
-		exe, err = os.Executable()
-		if err != nil {
-			return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("resolve executable: %v", err))
-		}
+	exe, err := resolveSpawnExecutable(opts.Executable)
+	if err != nil {
+		return err
 	}
+	frameBytes, err := marshalBootstrapFrame(opts.Bootstrap)
+	if err != nil {
+		return err
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("create daemon stdin pipe: %v", err)).WithCause(err)
+	}
+	cmd := exec.Command(exe, buildDaemonSpawnArgs(opts)...)
+	cmd.Env = paths.ScrubSensitiveEnv(os.Environ())
+	cmd.Stdin = pr
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	configureDetachedSysProcAttr(cmd)
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("spawn detached daemon: %v", err)).WithCause(err)
+	}
+	err = writeBootstrapPipe(pr, pw, frameBytes)
+	_ = cmd.Process.Release()
+	return err
+}
+
+func resolveSpawnExecutable(explicit string) (string, error) {
+	if explicit != "" {
+		return explicit, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("resolve executable: %v", err))
+	}
+	return exe, nil
+}
+
+func buildDaemonSpawnArgs(opts SpawnOptions) []string {
 	args := []string{"__daemon", "--home", opts.HomeDir}
 	if opts.ConfigPath != "" {
 		args = append(args, "--config", opts.ConfigPath)
@@ -229,24 +273,31 @@ func spawnDetachedProcess(opts SpawnOptions) error {
 	if opts.StoreMode != "" {
 		args = append(args, "--credential-store", opts.StoreMode)
 	}
+	return args
+}
 
-	frameBytes, err := json.Marshal(opts.Bootstrap)
+func marshalBootstrapFrame(frame BootstrapFrame) ([]byte, error) {
+	frameBytes, err := json.Marshal(frame)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	frameBytes = append(frameBytes, '\n')
-
-	cmd := exec.Command(exe, args...)
-	cmd.Env = paths.ScrubSensitiveEnv(os.Environ())
-	cmd.Stdin = bytes.NewReader(frameBytes)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	configureDetachedSysProcAttr(cmd)
-
-	if err := cmd.Start(); err != nil {
-		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("spawn detached daemon: %v", err)).WithCause(err)
+	if len(frameBytes) > maxBootstrapFrameBytes {
+		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryDaemon, "daemon bootstrap payload exceeds 16 KiB limit")
 	}
-	_ = cmd.Process.Release()
+	return frameBytes, nil
+}
+
+func writeBootstrapPipe(pr, pw *os.File, frameBytes []byte) error {
+	_ = pr.Close()
+	_, writeErr := pw.Write(frameBytes)
+	closeErr := pw.Close()
+	if writeErr != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("write daemon bootstrap frame: %v", writeErr)).WithCause(writeErr)
+	}
+	if closeErr != nil {
+		return foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, fmt.Sprintf("close daemon bootstrap pipe: %v", closeErr)).WithCause(closeErr)
+	}
 	return nil
 }
 

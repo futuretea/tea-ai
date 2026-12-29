@@ -159,6 +159,6 @@ make npm-stage VERSION=0.1.0
 make ci
 ```
 
-`make ci` 串联执行 `go vet`、`golangci-lint`（`bodyclose`/`exhaustive`/`staticcheck`/`errcheck`）、macOS/Linux/Windows 零 CGO 编译与测试编译、`go test -race -count=1 ./...`、Node.js 扩展与 5 平台 npm 打包测试、5 组 Fuzz 烟测、`tea-guard check --all` & `tea-guard test`（全部架构分层与安全原语门禁，零错误零警告）以及 `gitleaks` 密钥扫描。
+`make ci` 串联执行 `go vet`、`golangci-lint`（`bodyclose`/`exhaustive`/`staticcheck`/`errcheck`）、macOS/Linux/Windows 零 CGO 编译与测试编译、`go test -race -count=1 ./...`、Node.js 扩展与 5 平台 npm 打包测试、8 组 Fuzz 烟测、`tea-guard check --all` & `tea-guard test`（全部架构分层与安全原语门禁，零错误零警告）以及 `gitleaks` 密钥扫描。
 
 详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)。

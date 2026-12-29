@@ -230,7 +230,7 @@ func isRequestLoopback(r *http.Request, allowRemote bool) bool {
 		return true
 	}
 	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Unmap().IsLoopback()
+	return err == nil && addr.WithZone("").Unmap().IsLoopback()
 }
 
 func extractInboundTokens(r *http.Request) []string {
@@ -365,7 +365,11 @@ func (h *Handler) currentConfig() *config.Config {
 
 func (h *Handler) keyResolver() catalog.KeyResolver {
 	return func(_ string, p config.ProviderConfig) (string, error) {
-		return config.ResolveProviderKey(p, h.opts.Getenv, h.opts.VaultGet)
+		sec, err := config.ResolveProviderKey(p, h.opts.Getenv, h.opts.VaultGet)
+		if err == nil && sec != "" && h.opts.Redactor != nil {
+			h.opts.Redactor.Add(sec)
+		}
+		return sec, err
 	}
 }
 

@@ -66,6 +66,11 @@ func (hr *HeldResponse) WriteTo(w http.ResponseWriter) error {
 		return nil
 	}
 	copySanitizedResponseHeaders(w.Header(), hr.Headers, hr.IsSSE)
+	if hr.StatusCode == http.StatusNoContent || hr.StatusCode == http.StatusNotModified {
+		w.Header().Del("Content-Length")
+		w.WriteHeader(hr.StatusCode)
+		return nil
+	}
 	if hr.IsSSE {
 		WriteSSEHeaders(w, hr.StatusCode)
 	} else {
@@ -140,17 +145,24 @@ func forwardAttemptWithLimit(
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
+	if isNon2xxStatus(resp.StatusCode) {
 		out, nerr := handleNon2xxAttempt(resp, start, maxSSELine, state)
-		if nerr == nil && out.HeldResponse != nil && shouldRetryAnthropicTTL400(spec, resp.StatusCode, out.HeldResponse.ErrorBody) {
-			if downgraded, ok := ir.DowngradeAnthropicCacheTTL(outBody); ok {
-				_ = resp.Body.Close()
-				return retryAnthropicDowngradedTTL(attemptCtx, w, r, downgraded, spec, client, hold, start, maxSSELine, state, bootTimer)
-			}
+		if downgraded, ok := maybeDowngradeAnthropicTTL(spec, resp.StatusCode, out, nerr, outBody); ok {
+			_ = resp.Body.Close()
+			return retryAnthropicDowngradedTTL(attemptCtx, w, r, downgraded, spec, client, hold, start, maxSSELine, state, bootTimer)
 		}
 		return out, nerr
 	}
 	return handle2xxUpstreamResponse(w, resp, spec, start, maxSSELine, hold, state, bootTimer)
+}
+
+func isNon2xxStatus(code int) bool { return code < 200 || code >= 300 }
+
+func maybeDowngradeAnthropicTTL(spec TargetSpec, status int, out AttemptOutcome, nerr error, outBody []byte) ([]byte, bool) {
+	if nerr != nil || out.HeldResponse == nil || !shouldRetryAnthropicTTL400(spec, status, out.HeldResponse.ErrorBody) {
+		return nil, false
+	}
+	return ir.DowngradeAnthropicCacheTTL(outBody)
 }
 
 func retryAnthropicDowngradedTTL(
@@ -174,7 +186,7 @@ func retryAnthropicDowngradedTTL(
 		return AttemptOutcome{Result: Result{Duration: time.Since(start)}}, err
 	}
 	defer resp2.Body.Close()
-	if resp2.StatusCode >= 400 {
+	if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
 		return handleNon2xxAttempt(resp2, start, maxSSELine, state)
 	}
 	return handle2xxUpstreamResponse(w, resp2, spec, start, maxSSELine, hold, state, bootTimer)
@@ -347,11 +359,17 @@ func commitNativeBuffered2xx(
 		bootTimer.Stop()
 	}
 	copySanitizedResponseHeaders(w.Header(), resp.Header, changed)
-	if changed {
-		w.Header().Set("Content-Length", strconv.Itoa(len(patched)))
+	var writeErr error
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		w.Header().Del("Content-Length")
+		w.WriteHeader(resp.StatusCode)
+	} else {
+		if changed {
+			w.Header().Set("Content-Length", strconv.Itoa(len(patched)))
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, writeErr = w.Write(patched)
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, writeErr := w.Write(patched)
 	return AttemptOutcome{
 		Result: Result{
 			StatusCode: resp.StatusCode, HeadersWritten: true, InlineErrorSeen: inlineErr,

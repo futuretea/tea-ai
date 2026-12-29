@@ -35,6 +35,7 @@ type AffinityEntry struct {
 // with 8192->4096 LRU pruning and 60s debounced atomic 0600 disk persistence.
 type AffinityStore struct {
 	mu            sync.Mutex
+	flushMu       sync.Mutex
 	path          string
 	nowFn         func() time.Time
 	flushInterval time.Duration
@@ -145,6 +146,9 @@ func (s *AffinityStore) Flush() error {
 	if s.path == "" {
 		return nil
 	}
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	s.mu.Lock()
 	if !s.dirty {
 		s.mu.Unlock()
@@ -169,10 +173,16 @@ func (s *AffinityStore) Flush() error {
 		return list[i].SessionID < list[j].SessionID
 	})
 	raw, err := json.MarshalIndent(list, "", "  ")
+	if err == nil {
+		err = paths.AtomicWriteFile(s.path, append(raw, '\n'), 0o600)
+	}
 	if err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
 		return err
 	}
-	return paths.AtomicWriteFile(s.path, append(raw, '\n'), 0o600)
+	return nil
 }
 
 // Lookup resolves a bound target ID for (scope, sessionID) respecting mode.

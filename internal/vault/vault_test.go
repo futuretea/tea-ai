@@ -254,3 +254,188 @@ func TestVaultOpenFailsClosedOnWrongPassphraseAndCorruptFile(t *testing.T) {
 		t.Fatalf("expected ExitSecurity on corrupt file, got err=%v code=%d", err, foundation.ExitCode(err))
 	}
 }
+
+type countingKeyStore struct {
+	memKeyStore
+	setCalls int
+}
+
+func (c *countingKeyStore) SetMasterKey(ctx context.Context, key []byte) error {
+	c.mu.Lock()
+	c.setCalls++
+	c.mu.Unlock()
+	return c.memKeyStore.SetMasterKey(ctx, key)
+}
+
+func TestVaultKeychainConcurrentFirstOpenSingleMasterKey(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	ks := &countingKeyStore{memKeyStore: memKeyStore{delay: 15 * time.Millisecond}}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	vaults := make([]*vault.Vault, workers)
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			vaults[idx], errs[idx] = vault.Open(ctx, vault.Options{
+				HomeDir:       home,
+				Mode:          vault.ModeKeychain,
+				KeychainStore: ks,
+			})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d Open failed: %v", i, err)
+		}
+	}
+	ks.mu.Lock()
+	calls := ks.setCalls
+	ks.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("SetMasterKey called %d times on concurrent first open, want 1", calls)
+	}
+	if err := vaults[0].Set(ctx, "openai/default", "sk-shared-master"); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	for i := 1; i < workers; i++ {
+		if got, err := vaults[i].Get(ctx, "openai/default"); err != nil || got != "sk-shared-master" {
+			t.Fatalf("worker %d Get = (%q, %v), want sk-shared-master", i, got, err)
+		}
+	}
+}
+
+func TestVaultCacheDetectsSameSizeInodeSwapAndSymlink(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	ks := &memKeyStore{}
+
+	v1, err := vault.Open(ctx, vault.Options{HomeDir: home, Mode: vault.ModeKeychain, KeychainStore: ks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.Set(ctx, "openai/default", "sk-version-1111"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v1.Get(ctx, "openai/default"); err != nil || got != "sk-version-1111" {
+		t.Fatalf("initial Get = (%q, %v)", got, err)
+	}
+	vaultFile := filepath.Join(home, "keychain-vault.enc")
+	origInfo, err := os.Lstat(vaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Second handle writes a same-length secret and we reset mtime back to origInfo.ModTime()
+	// so only the inode (os.SameFile) differs.
+	v2, err := vault.Open(ctx, vault.Options{HomeDir: home, Mode: vault.ModeKeychain, KeychainStore: ks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.Set(ctx, "openai/default", "sk-version-2222"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(vaultFile, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v1.Get(ctx, "openai/default"); err != nil || got != "sk-version-2222" {
+		t.Fatalf("cached handle missed same-size/same-mtime inode swap: got (%q, %v), want sk-version-2222", got, err)
+	}
+
+	// Replacing vault file with a symlink must fail closed even if cache was warm.
+	if runtime.GOOS != "windows" {
+		other := filepath.Join(t.TempDir(), "other.enc")
+		raw, err := os.ReadFile(vaultFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(other, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(vaultFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, vaultFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v1.Get(ctx, "openai/default"); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+			t.Fatalf("expected ExitSecurity on symlink vault replacement, got %v", err)
+		}
+	}
+}
+
+func TestVaultReadOnlyNeverCreatesMasterKeyAndBlocksMutations(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	ks := &countingKeyStore{}
+
+	_, err := vault.Open(ctx, vault.Options{
+		HomeDir:       home,
+		Mode:          vault.ModeKeychain,
+		ReadOnly:      true,
+		KeychainStore: ks,
+	})
+	if !errors.Is(err, vault.ErrMasterKeyMissing) {
+		t.Fatalf("ReadOnly Open on empty keychain = %v, want ErrMasterKeyMissing", err)
+	}
+	if ks.setCalls != 0 {
+		t.Fatalf("ReadOnly Open called SetMasterKey %d times, want 0", ks.setCalls)
+	}
+
+	// Seed vault then verify ReadOnly handle can read but refuses Set.
+	rw, err := vault.Open(ctx, vault.Options{HomeDir: home, Mode: vault.ModeKeychain, KeychainStore: ks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Set(ctx, "openai/default", "sk-ro-test"); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := vault.Open(ctx, vault.Options{HomeDir: home, Mode: vault.ModeKeychain, ReadOnly: true, KeychainStore: ks})
+	if err != nil {
+		t.Fatalf("ReadOnly Open on existing vault failed: %v", err)
+	}
+	if got, err := ro.Get(ctx, "openai/default"); err != nil || got != "sk-ro-test" {
+		t.Fatalf("ReadOnly Get = (%q, %v)", got, err)
+	}
+	if err := ro.Set(ctx, "openai/default", "sk-mutated"); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("ReadOnly Set = %v, want ExitSecurity", err)
+	}
+	if err := ro.Delete(ctx, "openai/default"); err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+		t.Fatalf("ReadOnly Delete = %v, want ExitSecurity", err)
+	}
+}
+
+func TestResolvePassphrasePreservesSpacesAcrossSources(t *testing.T) {
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass.txt")
+	const want = " spaced secret "
+	if err := os.WriteFile(passFile, []byte(want+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotExplicit, err := vault.ResolvePassphrase(want+"\n", nil)
+	if err != nil || gotExplicit != want {
+		t.Fatalf("explicit ResolvePassphrase = %q (err=%v), want %q", gotExplicit, err, want)
+	}
+	gotFile, err := vault.ResolvePassphrase("", func(k string) string {
+		if k == "TEA_AI_VAULT_PASSPHRASE_FILE" {
+			return passFile
+		}
+		return ""
+	})
+	if err != nil || gotFile != want {
+		t.Fatalf("file ResolvePassphrase = %q (err=%v), want %q", gotFile, err, want)
+	}
+	gotEnv, err := vault.ResolvePassphrase("", func(k string) string {
+		if k == "TEA_AI_VAULT_PASSPHRASE" {
+			return want + "\n"
+		}
+		return ""
+	})
+	if err != nil || gotEnv != want {
+		t.Fatalf("env ResolvePassphrase = %q (err=%v), want %q", gotEnv, err, want)
+	}
+}

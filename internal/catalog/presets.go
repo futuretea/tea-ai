@@ -1,10 +1,13 @@
 package catalog
 
 import (
+	"fmt"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
 // Preset defines built-in defaults for a well-known API key provider or Coding Plan.
@@ -171,6 +174,56 @@ func ApplyPresetDefaults(p config.ProviderConfig) config.ProviderConfig {
 		out.Endpoints = preset.Endpoints
 	}
 	return out
+}
+
+// ValidateEffectiveProvider expands preset defaults and refuses api_key: none
+// against any non-loopback endpoint unless allow_unauthenticated_remote is true.
+func ValidateEffectiveProvider(id string, raw config.ProviderConfig) error {
+	if !providerHasNoneKey(raw) || raw.AllowUnauthenticatedRemote {
+		return nil
+	}
+	eff := ApplyPresetDefaults(raw)
+	for _, ep := range []string{eff.Endpoints.Chat, eff.Endpoints.Responses, eff.Endpoints.Anthropic, eff.Endpoints.Gemini} {
+		trimmed := strings.TrimSpace(ep)
+		if trimmed != "" && !config.IsLoopbackEndpoint(trimmed) {
+			return foundation.NewError(
+				foundation.ExitSecurity,
+				foundation.CategorySecurity,
+				fmt.Sprintf("provider %q uses api_key: none with non-loopback endpoint %q without allow_unauthenticated_remote: true", id, trimmed),
+			)
+		}
+	}
+	return nil
+}
+
+// ValidateEffectiveProviders validates every configured provider after expanding preset defaults.
+func ValidateEffectiveProviders(cfg *config.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(cfg.Providers))
+	for id := range cfg.Providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if err := ValidateEffectiveProvider(id, cfg.Providers[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func providerHasNoneKey(p config.ProviderConfig) bool {
+	if ref, err := config.ParseKeyRef(p.APIKey); err == nil && ref.Kind == config.KeyRefNone {
+		return true
+	}
+	for _, k := range p.Keys {
+		if ref, err := config.ParseKeyRef(k.APIKey); err == nil && ref.Kind == config.KeyRefNone {
+			return true
+		}
+	}
+	return false
 }
 
 func hasAnyEndpoint(ep config.EndpointsConfig) bool {

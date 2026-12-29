@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // DecodeOpenAIChatResponse decodes a non-streaming OpenAI Chat response into star IR.
@@ -99,11 +100,12 @@ func openAIFinishReason(stop string) string {
 }
 
 type openAIChatStreamDecoder struct {
-	started    bool
-	doneSent   bool
-	pendingSR  string
-	id         string
-	model      string
+	started      bool
+	doneSent     bool
+	pendingSR    string
+	id           string
+	model        string
+	startedTools map[int]bool
 }
 
 func (d *openAIChatStreamDecoder) DecodeData(payload []byte) []StreamEvent {
@@ -118,7 +120,7 @@ func (d *openAIChatStreamDecoder) DecodeData(payload []byte) []StreamEvent {
 	if json.Unmarshal(trimmed, &chunk) != nil {
 		return nil
 	}
-	if hasTruthyError(chunk["error"]) {
+	if isInlineStreamError(chunk) {
 		return []StreamEvent{{Type: EventError, ErrorType: "upstream_error", ErrorMessage: extractErrorMessage(chunk)}}
 	}
 	var events []StreamEvent
@@ -159,7 +161,7 @@ func (d *openAIChatStreamDecoder) decodeDelta(c0 map[string]any) []StreamEvent {
 		}
 		if tcs, ok := delta["tool_calls"].([]any); ok {
 			for _, item := range tcs {
-				events = append(events, decodeOpenAIChatToolDelta(item)...)
+				events = append(events, d.decodeToolDelta(item)...)
 			}
 		}
 	}
@@ -170,7 +172,7 @@ func (d *openAIChatStreamDecoder) decodeDelta(c0 map[string]any) []StreamEvent {
 	return events
 }
 
-func decodeOpenAIChatToolDelta(raw any) []StreamEvent {
+func (d *openAIChatStreamDecoder) decodeToolDelta(raw any) []StreamEvent {
 	tc, ok := raw.(map[string]any)
 	if !ok {
 		return nil
@@ -178,13 +180,19 @@ func decodeOpenAIChatToolDelta(raw any) []StreamEvent {
 	idx := intFromAny(tc["index"])
 	fn, _ := tc["function"].(map[string]any)
 	var out []StreamEvent
-	if id := strVal(tc["id"]); id != "" || strVal(fn["name"]) != "" {
-		out = append(out, StreamEvent{
-			Type:     EventToolStart,
-			Index:    idx,
-			ToolID:   DecodeToolID(id),
-			ToolName: strVal(fn["name"]),
-		})
+	if !d.startedTools[idx] {
+		if id := strVal(tc["id"]); id != "" || strVal(fn["name"]) != "" {
+			if d.startedTools == nil {
+				d.startedTools = make(map[int]bool)
+			}
+			d.startedTools[idx] = true
+			out = append(out, StreamEvent{
+				Type:     EventToolStart,
+				Index:    idx,
+				ToolID:   DecodeToolID(id),
+				ToolName: strVal(fn["name"]),
+			})
+		}
 	}
 	if args := strVal(fn["arguments"]); args != "" {
 		out = append(out, StreamEvent{
@@ -197,19 +205,28 @@ func decodeOpenAIChatToolDelta(raw any) []StreamEvent {
 }
 
 type openAIChatStreamEncoder struct {
-	id         string
-	model      string
-	sentRole   bool
-	sentDone   bool
-	usage      *Usage
-	stopReason string
+	id          string
+	model       string
+	sentRole    bool
+	sentDone    bool
+	usage       *Usage
+	stopReason  string
+	toolOrder   []int
+	toolHasArgs map[int]bool
 }
 
 func newOpenAIChatStreamEncoder(model string) *openAIChatStreamEncoder {
-	return &openAIChatStreamEncoder{id: defaultRespID("", "chatcmpl-"), model: model}
+	return &openAIChatStreamEncoder{
+		id:          defaultRespID("", "chatcmpl-"),
+		model:       model,
+		toolHasArgs: make(map[int]bool),
+	}
 }
 
 func (e *openAIChatStreamEncoder) Encode(ev StreamEvent) [][]byte {
+	if e.sentDone {
+		return nil
+	}
 	switch ev.Type {
 	case EventStart:
 		return e.encodeStart(ev)
@@ -220,15 +237,7 @@ func (e *openAIChatStreamEncoder) Encode(ev StreamEvent) [][]byte {
 	case EventToolStart, EventToolDelta:
 		return e.encodeToolEvent(ev)
 	case EventUsage:
-		if ev.Usage != nil {
-			if e.usage == nil {
-				u := *ev.Usage
-				e.usage = &u
-			} else {
-				merged := mergeUsage(*e.usage, *ev.Usage)
-				e.usage = &merged
-			}
-		}
+		mergeUsagePtr(&e.usage, ev.Usage)
 		return nil
 	case EventDone:
 		e.stopReason = ev.StopReason
@@ -253,11 +262,18 @@ func (e *openAIChatStreamEncoder) encodeStart(ev StreamEvent) [][]byte {
 
 func (e *openAIChatStreamEncoder) encodeToolEvent(ev StreamEvent) [][]byte {
 	if ev.Type == EventToolStart {
+		if _, seen := e.toolHasArgs[ev.Index]; !seen {
+			e.toolOrder = append(e.toolOrder, ev.Index)
+			e.toolHasArgs[ev.Index] = false
+		}
 		tc := map[string]any{
 			"index": ev.Index, "id": EncodeToolID(ev.ToolID, maxOpenAIToolID),
 			"type": "function", "function": map[string]any{"name": ev.ToolName, "arguments": ""},
 		}
 		return e.chunkWithDelta(map[string]any{"tool_calls": []any{tc}}, nil)
+	}
+	if strings.TrimSpace(ev.ToolArgsDelta) != "" {
+		e.toolHasArgs[ev.Index] = true
 	}
 	tc := map[string]any{"index": ev.Index, "function": map[string]any{"arguments": ev.ToolArgsDelta}}
 	return e.chunkWithDelta(map[string]any{"tool_calls": []any{tc}}, nil)
@@ -294,6 +310,12 @@ func (e *openAIChatStreamEncoder) finish() [][]byte {
 	}
 	e.sentDone = true
 	var out [][]byte
+	for _, idx := range e.toolOrder {
+		if !e.toolHasArgs[idx] {
+			tc := map[string]any{"index": idx, "function": map[string]any{"arguments": "{}"}}
+			out = append(out, e.chunkWithDelta(map[string]any{"tool_calls": []any{tc}}, nil)...)
+		}
+	}
 	out = append(out, e.makeChunk(map[string]any{}, openAIFinishReason(e.stopReason), nil))
 	if e.usage != nil {
 		out = append(out, sseDataFrame(map[string]any{

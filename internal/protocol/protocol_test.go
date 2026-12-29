@@ -492,3 +492,34 @@ func TestWriteSSEHeaders(t *testing.T) {
 	}
 }
 
+func TestBatch2HeaderStripNestedNullUsageAndGeminiDotPath(t *testing.T) {
+	// P2-17: X-Tea-Session-Id must be stripped before forwarding to upstream.
+	src := http.Header{
+		"X-Tea-Session-Id": []string{"sess-internal-123"},
+		"X-Custom-Ok":      []string{"keep"},
+	}
+	dst := http.Header{}
+	CopySanitizedRequestHeaders(dst, src)
+	if dst.Get("X-Tea-Session-Id") != "" {
+		t.Fatalf("X-Tea-Session-Id leaked upstream: %q", dst.Get("X-Tea-Session-Id"))
+	}
+	if dst.Get("X-Custom-Ok") != "keep" {
+		t.Fatalf("X-Custom-Ok dropped unexpectedly")
+	}
+
+	// P2-19: PatchRelayJSON zeroes null counters inside *_tokens_details while preserving null object fields.
+	raw := []byte(`{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":null},"completion_tokens_details":{"reasoning_tokens":null},"service_tier":null}}`)
+	patched, changed := PatchRelayJSON(ProtoOpenAIChat, raw)
+	if !changed {
+		t.Fatalf("expected PatchRelayJSON to patch nested *_tokens_details nulls")
+	}
+	if !strings.Contains(string(patched), `"cached_tokens":0`) || !strings.Contains(string(patched), `"reasoning_tokens":0`) || !strings.Contains(string(patched), `"service_tier":null`) {
+		t.Fatalf("unexpected patched JSON: %s", string(patched))
+	}
+
+	// P1-9: ParseGeminiCall rejects "." path segments.
+	if _, _, ok := ParseGeminiCall("gemini/./bad:generateContent"); ok {
+		t.Fatalf("ParseGeminiCall accepted dot segment")
+	}
+}
+

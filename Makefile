@@ -22,12 +22,14 @@ build: ## Build zero-CGO tea-ai binary in repository root
 build-check: ## Verify zero-CGO build without leaving workspace artifacts
 	@tmpbin=$$(mktemp) && trap 'rm -f "$$tmpbin"' EXIT && CGO_ENABLED=0 go build -o "$$tmpbin" ./cmd/tea-ai
 
-cross-check: ## Verify zero-CGO cross-compilation (including tests) for Linux and Windows
+cross-check: ## Verify zero-CGO cross-compilation (including tests) for macOS, Linux, and Windows
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go test -exec true -run=^$$ ./...
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -exec true -run=^$$ ./...
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -exec true -run=^$$ ./...
-	@tmp1=$$(mktemp) && tmp2=$$(mktemp) && trap 'rm -f "$$tmp1" "$$tmp2"' EXIT && \
-		CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$$tmp1" ./cmd/tea-ai && \
-		CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o "$$tmp2" ./cmd/tea-ai
+	@tmp1=$$(mktemp) && tmp2=$$(mktemp) && tmp3=$$(mktemp) && trap 'rm -f "$$tmp1" "$$tmp2" "$$tmp3"' EXIT && \
+		CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o "$$tmp1" ./cmd/tea-ai && \
+		CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$$tmp2" ./cmd/tea-ai && \
+		CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o "$$tmp3" ./cmd/tea-ai
 
 test-go: ## Run Go unit and integration tests with race detector
 	go test -race -count=1 ./...

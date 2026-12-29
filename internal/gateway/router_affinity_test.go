@@ -408,3 +408,49 @@ func TestClassifyHTTPFailureSemanticsAndRetryAfterCap(t *testing.T) {
 		t.Fatalf("X-Should-Retry = %q, want false", got)
 	}
 }
+
+func TestFastestColdStartNoStampedeGemini429AndAffinityFlushRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// P1-10: MarkProbed on unmeasured candidate suppresses repeated probe stampede until probeWindow elapses.
+	stats := NewRoutingStats(func() time.Time { return now })
+	r := NewRouter()
+	cands := []Candidate{{ID: "p1/m#k1"}, {ID: "p2/m#k1"}}
+
+	first := r.Order("g", "fastest", cands, nil, stats, "")
+	if first[0].ID != "p1/m#k1" {
+		t.Fatalf("first cold probe = %s, want p1/m#k1", first[0].ID)
+	}
+	stats.MarkProbed(first[0].ID)
+	second := r.Order("g", "fastest", cands, nil, stats, "")
+	if second[0].ID != "p2/m#k1" {
+		t.Fatalf("concurrent cold request stampeded already-probed p1 instead of probing p2: got %s", second[0].ID)
+	}
+
+	// P2-20: Real Google Gemini 429 RESOURCE_EXHAUSTED (including "please check your plan and billing details")
+	// must classify as ScopeModel / KindRateLimit (preserving Retry-After), whereas OpenAI insufficient_quota stays ScopeKey / KindAuthBilling.
+	gemHdr := http.Header{"Retry-After": []string{"15"}}
+	gemBody := []byte(`{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.","status":"RESOURCE_EXHAUSTED"}}`)
+	gemDec := ClassifyHTTPFailure(http.StatusTooManyRequests, gemHdr, gemBody, nil, now)
+	if gemDec.Scope != ScopeModel || gemDec.Kind != KindRateLimit || gemDec.RetryAfter != 15*time.Second {
+		t.Fatalf("Gemini 429 RPM misclassified: %+v", gemDec)
+	}
+	oaBilling := ClassifyHTTPFailure(http.StatusTooManyRequests, nil, []byte(`{"error":{"type":"insufficient_quota","message":"You exceeded your current quota, check billing."}}`), nil, now)
+	if oaBilling.Scope != ScopeKey || oaBilling.Kind != KindAuthBilling {
+		t.Fatalf("OpenAI insufficient_quota misclassified: %+v", oaBilling)
+	}
+
+	// P2-22: AffinityStore.Flush restores dirty=true when disk write fails (e.g. target path is a directory).
+	dirAsFile := t.TempDir()
+	aff := NewAffinityStore(dirAsFile, func() time.Time { return now }, time.Hour)
+	defer func() { _ = aff.Close() }()
+	aff.Record("g", "sess1", "p1/m#k1", config.AffinityConfig{Mode: "session"}, protocol.Usage{}, false, false)
+	if err := aff.Flush(); err == nil {
+		t.Fatalf("expected Flush error when target path is a directory")
+	}
+	aff.mu.Lock()
+	stillDirty := aff.dirty
+	aff.mu.Unlock()
+	if !stillDirty {
+		t.Fatalf("AffinityStore cleared dirty flag despite Flush write error")
+	}
+}

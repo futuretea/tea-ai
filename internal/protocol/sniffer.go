@@ -270,12 +270,27 @@ func zeroNestedUsage(obj map[string]any, parentKey string) bool {
 	return zeroMapField(parent, "usage")
 }
 
+var usageDetailSubfields = []string{
+	"prompt_tokens_details",
+	"completion_tokens_details",
+	"input_tokens_details",
+	"output_tokens_details",
+}
+
 func zeroMapField(obj map[string]any, field string) bool {
 	m, ok := obj[field].(map[string]any)
 	if !ok {
 		return false
 	}
-	return zeroNilValues(m)
+	changed := zeroNilValues(m)
+	for _, sub := range usageDetailSubfields {
+		if subMap, ok := m[sub].(map[string]any); ok {
+			if zeroNilValues(subMap) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 var numericUsageCounterFields = map[string]struct{}{

@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -8,6 +11,7 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/protocol"
 )
 
 type ErrorAction string
@@ -113,13 +117,23 @@ func classifyRetryableStatus(status int, lowerBody string, retryAfter time.Durat
 			RetryAfter: retryAfter, Reason: "model_unavailable",
 		}
 	}
-	if status == http.StatusRequestTimeout || status >= 500 || status == 0 {
+	if status >= 300 && status < 400 {
+		return FailureDecision{
+			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient,
+			RetryAfter: retryAfter, Reason: "upstream_redirect",
+		}
+	}
+	if isTransientUpstreamStatus(status) {
 		return FailureDecision{
 			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient,
 			RetryAfter: retryAfter, Reason: "upstream_transient",
 		}
 	}
 	return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "client_error"}
+}
+
+func isTransientUpstreamStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status >= 500 || status == 0
 }
 
 func matchCustomRules(status int, rawBody, lowerBody string, retryAfter time.Duration, rules []config.ErrorActionRule) (FailureDecision, bool) {
@@ -157,12 +171,8 @@ func customRuleMatches(rule config.ErrorActionRule, status int, rawBody, lowerBo
 }
 
 func classifyAuthOrBilling(status int, lowerBody string) (FailureDecision, bool) {
-	isBilling := containsAny(lowerBody,
-		"insufficient_quota", "credit balance", "quota exceeded",
-		"billing", "payment required", "account_deactivated",
-	)
-	isAuth := status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden ||
-		containsAny(lowerBody, "invalid_api_key", "authentication_error", "api key not valid")
+	isBilling := isBillingExhausted(status, lowerBody)
+	isAuth := isAuthStatusOrBody(status, lowerBody)
 	if !isBilling && !isAuth {
 		return FailureDecision{}, false
 	}
@@ -178,6 +188,27 @@ func classifyAuthOrBilling(status int, lowerBody string) (FailureDecision, bool)
 		IsQuotaOrAuth: true,
 		NoClientRetry: true,
 	}, true
+}
+
+func isBillingExhausted(status int, lowerBody string) bool {
+	if containsAny(lowerBody, "insufficient_quota", "credit balance", "payment required", "account_deactivated") {
+		return true
+	}
+	// Real Gemini 429 RESOURCE_EXHAUSTED bodies include "please check your plan and billing details".
+	// Rate-limit 429 / per-minute quota errors must stay model-scoped rate_limit instead of key-wide billing.
+	isRateQuota := (status == http.StatusTooManyRequests && isRateLimitBody(lowerBody)) ||
+		containsAny(lowerBody, "per minute", "requests per minute", "tokens per minute", "rate_limit_exceeded")
+	if isRateQuota {
+		return false
+	}
+	return containsAny(lowerBody, "quota exceeded", "billing")
+}
+
+func isAuthStatusOrBody(status int, lowerBody string) bool {
+	if status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden {
+		return true
+	}
+	return containsAny(lowerBody, "invalid_api_key", "authentication_error", "api key not valid")
 }
 
 func isContextOverflow(lower string) bool {
@@ -251,4 +282,50 @@ func CapRetryAfterHeader(h http.Header, now time.Time, maxSeconds int, noClientR
 	if noClientRetry || longWindow {
 		h.Set("X-Should-Retry", "false")
 	}
+}
+
+func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc config.RoutingConfig) FailureDecision {
+	if errors.Is(err, protocol.ErrInvalidRequest) {
+		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "invalid_request"}
+	}
+	if outcome.EmptyStream {
+		return ClassifyTransportError("empty_stream")
+	}
+	if outcome.TimedOut {
+		return ClassifyTransportError("bootstrap_timeout")
+	}
+	if outcome.HeldResponse != nil {
+		status := outcome.HeldResponse.StatusCode
+		if outcome.InlineError && status == http.StatusOK {
+			status = 0
+		}
+		errBody := outcome.HeldResponse.ErrorBody
+		if len(errBody) == 0 {
+			errBody = outcome.HeldResponse.Body
+		}
+		return ClassifyHTTPFailure(status, outcome.HeldResponse.Headers, errBody, rc.RequestScopedErrors, h.nowFn())
+	}
+	reason := "transport_error"
+	if isTimeoutError(err) {
+		reason = "upstream_timeout"
+	}
+	return ClassifyTransportError(reason)
+}
+
+func (h *Handler) applyFinalFailureHeaders(headers http.Header, status int, passthroughOnly bool, dec FailureDecision) {
+	if !passthroughOnly {
+		CapRetryAfterHeader(headers, h.nowFn(), maxClientRetryAfterSeconds, dec.NoClientRetry)
+		return
+	}
+	if dec.NoClientRetry || dec.IsQuotaOrAuth || status == http.StatusTooManyRequests || status == 529 {
+		headers.Set("X-Should-Retry", "false")
+	}
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, protocol.ErrBootstrapTimeout) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }

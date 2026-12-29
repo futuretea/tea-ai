@@ -125,8 +125,7 @@ export class TeaAIFooterController {
     this.generation += 1;
     this.ctx = ctx;
     this.cache = undefined;
-    this.lastWritten = undefined;
-    this.apply(ctx, undefined);
+    this.apply(ctx, undefined, true);
     this.deps.stdout.off?.("resize", this.onResize);
     this.deps.stdout.on?.("resize", this.onResize);
     return this.abortCtrl.signal;
@@ -136,6 +135,7 @@ export class TeaAIFooterController {
     this.generation += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = undefined;
+    if (this.ctx) this.apply(this.ctx, undefined, true);
     this.ctx = undefined;
     this.cache = undefined;
     this.lastWritten = undefined;
@@ -212,8 +212,8 @@ export class TeaAIFooterController {
     return cols >= 100 ? entry.wide : entry.compact;
   }
 
-  private apply(ctx: ExtensionContextLike, text: string | undefined): void {
-    if (text === this.lastWritten) return;
+  private apply(ctx: ExtensionContextLike, text: string | undefined, force = false): void {
+    if (!force && text === this.lastWritten) return;
     this.lastWritten = text;
     try {
       ctx.ui?.setStatus?.(STATUS_KEY, text);
