@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -16,8 +17,11 @@ import (
 )
 
 const (
-	CurrentVersion    = 1
-	DefaultListenAddr = "127.0.0.1:3435"
+	CurrentVersion            = 1
+	DefaultListenAddr         = "127.0.0.1:3435"
+	DefaultUsageRetentionDays = 90
+	MinUsageRetentionDays     = 35
+	MaxUsageRetentionDays     = 36500
 )
 
 type KeyRefKind string
@@ -42,11 +46,13 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen           string   `yaml:"listen,omitempty"`
-	AllowRemote      bool     `yaml:"allow_remote,omitempty"`
-	ManagementSecret string   `yaml:"management_secret,omitempty"`
-	SafeMode         bool     `yaml:"safe_mode,omitempty"`
-	TrustedProxies   []string `yaml:"trusted_proxies,omitempty"`
+	Listen             string   `yaml:"listen,omitempty"`
+	AllowRemote        bool     `yaml:"allow_remote,omitempty"`
+	ManagementSecret   string   `yaml:"management_secret,omitempty"`
+	SafeMode           bool     `yaml:"safe_mode,omitempty"`
+	TrustedProxies     []string `yaml:"trusted_proxies,omitempty"`
+	LogLevel           string   `yaml:"log_level,omitempty"`
+	UsageRetentionDays *int     `yaml:"usage_retention_days,omitempty"`
 }
 
 type RoutingConfig struct {
@@ -193,6 +199,27 @@ func (c *Config) EffectiveListen() string {
 		return strings.TrimSpace(c.Server.Listen)
 	}
 	return DefaultListenAddr
+}
+
+// EffectiveLogLevel returns the resolved slog.Level (defaults to info).
+func (c *Config) EffectiveLogLevel() slog.Level {
+	if c == nil {
+		return slog.LevelInfo
+	}
+	lvl, err := foundation.ParseLogLevel(c.Server.LogLevel)
+	if err != nil {
+		return slog.LevelInfo
+	}
+	return lvl
+}
+
+// EffectiveUsageRetentionDays returns the effective usage retention days
+// (nil -> 90 default, 0 -> disabled, >= 35 -> configured value).
+func (c *Config) EffectiveUsageRetentionDays() int {
+	if c == nil || c.Server.UsageRetentionDays == nil {
+		return DefaultUsageRetentionDays
+	}
+	return *c.Server.UsageRetentionDays
 }
 
 // LoadFile reads and strictly validates config.yaml without expanding env vars.

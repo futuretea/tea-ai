@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
-	"github.com/futuretea/tea-ai/internal/store"
 )
 
 type inboundRequest struct {
@@ -28,6 +28,7 @@ type attemptSession struct {
 	cfg              *config.Config
 	route            resolvedRoute
 	caller           *CallerIdentity
+	reqID            string
 	sessionID        string
 	resv             *BudgetReservation
 	estTokens        int64
@@ -47,14 +48,15 @@ func usageTokens(u protocol.Usage) int64    { return u.InputTokens + u.OutputTok
 
 func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboundRequest, cfg *config.Config, route resolvedRoute) {
 	caller := callerFromContext(r.Context())
-	resv, estTokens, estUSD, ok := h.reserveCallerBudget(w, caller, in.Body, route)
+	corrID := foundation.RequestIDFromContext(r.Context())
+	resv, estTokens, estUSD, ok := h.reserveCallerBudget(w, caller, corrID, in, route)
 	if !ok {
 		return
 	}
 	sessionID, withinTurn := sessionSignalFromSignals(in.Signals)
 	isAux := isTokenCountSuffix(in.Suffix)
 	sess := &attemptSession{
-		h: h, w: w, r: r, in: in, cfg: cfg, route: route, caller: caller,
+		h: h, w: w, r: r, in: in, cfg: cfg, route: route, caller: caller, reqID: corrID,
 		sessionID: sessionID, resv: resv, estTokens: estTokens, estUSD: estUSD, isTokenCount: isAux,
 	}
 	defer sess.settle()
@@ -70,6 +72,7 @@ func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboun
 		ordered = h.router.Order(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
 	}
 	if len(ordered) == 0 {
+		h.publishRejectedEvent(corrID, caller, route.Scope, string(in.Proto), http.StatusTooManyRequests, "no_available_candidates")
 		h.writeNoAvailableCandidates(w, route.Candidates)
 		return
 	}
@@ -77,15 +80,15 @@ func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboun
 	reqID := h.inFlight.Start(caller.ID(), ordered[0].ProviderID, route.Scope, string(in.Proto), h.nowFn())
 	defer h.inFlight.End(reqID)
 	h.events.Publish(TelemetryEvent{
-		Type: "request_start", Provider: ordered[0].ProviderID, Model: route.Scope,
+		Type: "request_start", RequestID: corrID, Provider: ordered[0].ProviderID, Model: route.Scope,
 		Protocol: string(in.Proto), ClientKeyID: caller.ID(),
 	})
 
 	sess.run(ordered)
 }
 
-func (h *Handler) reserveCallerBudget(w http.ResponseWriter, caller *CallerIdentity, body []byte, route resolvedRoute) (*BudgetReservation, int64, float64, bool) {
-	estTokens := max(int64(len(body)/4), 1)
+func (h *Handler) reserveCallerBudget(w http.ResponseWriter, caller *CallerIdentity, reqID string, in inboundRequest, route resolvedRoute) (*BudgetReservation, int64, float64, bool) {
+	estTokens := max(int64(len(in.Body)/4), 1)
 	estUSD := EstimateMaxRequestUSD(route.Candidates, estTokens)
 	if caller == nil || caller.IsLocalDaemon || caller.Key == nil {
 		return nil, estTokens, estUSD, true
@@ -95,9 +98,11 @@ func (h *Handler) reserveCallerBudget(w http.ResponseWriter, caller *CallerIdent
 		return resv, estTokens, estUSD, true
 	}
 	if errors.Is(err, ErrBudgetStoreDown) {
+		h.publishRejectedEvent(reqID, caller, route.Scope, string(in.Proto), http.StatusServiceUnavailable, "budget_store_unavailable")
 		writeJSONError(w, http.StatusServiceUnavailable, "budget_store_unavailable", err.Error())
 		return nil, 0, 0, false
 	}
+	h.publishRejectedEvent(reqID, caller, route.Scope, string(in.Proto), http.StatusTooManyRequests, "budget_exceeded")
 	writeJSONError(w, http.StatusTooManyRequests, "budget_exceeded", err.Error())
 	return nil, 0, 0, false
 }
@@ -211,7 +216,7 @@ func (s *attemptSession) tryCandidate(cand Candidate, hasNext bool, qResv *Quota
 	}
 	if ctxErr := s.r.Context().Err(); ctxErr != nil {
 		s.settleObservedOrEstimated(cand, outcome.Result.Usage)
-		s.h.recordFailedUsage(s.caller, cand, s.in.Proto, outcome, FailureDecision{Reason: "client_canceled"}, s.failoverCount, !s.isTokenCount)
+		s.h.recordFailedUsage(s.reqID, s.caller, cand, s.in.Proto, outcome, FailureDecision{Reason: "client_canceled"}, s.failoverCount, !s.isTokenCount)
 		qResv.Settle(true, max(usageTokens(outcome.Result.Usage), s.estTokens))
 		return true, FailureDecision{}, outcome, ctxErr
 	}
@@ -246,7 +251,7 @@ func (s *attemptSession) finishFinalFailure(cand Candidate, outcome protocol.Att
 	if obsTok := usageTokens(outcome.Result.Usage); obsTok > 0 {
 		s.actualTokens, s.actualUSD = obsTok, ComputeActualCostUSD(cand.ModelID, cand.Provider, outcome.Result.Usage)
 	}
-	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, outcome, dec, s.failoverCount, !s.isTokenCount)
+	s.h.recordFailedUsage(s.reqID, s.caller, cand, s.in.Proto, outcome, dec, s.failoverCount, !s.isTokenCount)
 	s.h.writeFinalFailure(s.w, cand, outcome, dec, err)
 }
 
@@ -267,7 +272,7 @@ func (s *attemptSession) finishCommitted(cand Candidate, seq uint64, res protoco
 		s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, res.Usage, s.hadFailover, s.failoverQuota)
 	}
 	s.actualTokens, s.actualUSD = totalTokens, costUSD
-	s.h.recordSuccessUsage(s.caller, cand, s.in.Proto, res, costUSD, s.failoverCount, !s.isTokenCount)
+	s.h.recordSuccessUsage(s.reqID, s.caller, cand, s.in.Proto, res, costUSD, s.failoverCount, !s.isTokenCount)
 	qResv.Settle(true, totalTokens)
 	if s.h.opts.OnResult != nil {
 		s.h.opts.OnResult(cand.ProviderID, cand.ModelID, res)
@@ -288,7 +293,7 @@ func (s *attemptSession) finishCommittedError(cand Candidate, seq uint64, res pr
 	if canceled {
 		reason = "client_canceled"
 	}
-	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount, !s.isTokenCount)
+	s.h.recordFailedUsage(s.reqID, s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount, !s.isTokenCount)
 	qResv.Settle(true, s.actualTokens)
 	if !canceled {
 		panic(http.ErrAbortHandler)
@@ -306,7 +311,7 @@ func (s *attemptSession) finishCommittedNonOK(cand Candidate, seq uint64, res pr
 			s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
 		}
 	}
-	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount, !s.isTokenCount)
+	s.h.recordFailedUsage(s.reqID, s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount, !s.isTokenCount)
 	qResv.Settle(true, totalTokens)
 }
 
@@ -327,46 +332,6 @@ func effectiveLatency(res protocol.Result) time.Duration {
 		return res.Duration
 	}
 	return 0
-}
-
-func (h *Handler) recordSuccessUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, res protocol.Result, costUSD float64, failovers int, persist bool) {
-	totalTokens := usageTokens(res.Usage)
-	if persist && h.opts.Store != nil {
-		h.opts.Store.RecordUsageAsync(store.UsageRecord{
-			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
-			Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Protocol: string(proto),
-			StatusCode: res.StatusCode, InputTokens: res.Usage.InputTokens, OutputTokens: res.Usage.OutputTokens,
-			CacheReadTokens: res.Usage.CacheReadTokens, CacheWriteTokens: res.Usage.CacheWriteTokens,
-			ReasoningTokens: res.Usage.ReasoningTokens, CostUSD: costUSD,
-			TTFTMs: res.TTFT.Milliseconds(), DurationMs: res.Duration.Milliseconds(),
-			Streamed: res.Streamed, FailoverCount: failovers,
-		})
-	}
-	h.events.Publish(TelemetryEvent{
-		Type: "request_done", Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID,
-		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: res.StatusCode,
-		Tokens: totalTokens, CostUSD: costUSD, DurationMs: res.Duration.Milliseconds(),
-	})
-}
-
-func (h *Handler) recordFailedUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, outcome protocol.AttemptOutcome, dec FailureDecision, failovers int, persist bool) {
-	u := outcome.Result.Usage
-	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, u)
-	if persist && h.opts.Store != nil {
-		h.opts.Store.RecordUsageAsync(store.UsageRecord{
-			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
-			Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Protocol: string(proto),
-			StatusCode: outcome.Result.StatusCode, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-			CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
-			ReasoningTokens: u.ReasoningTokens, CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(),
-			Streamed: outcome.Result.Streamed, FailoverCount: failovers, ErrorReason: dec.Reason,
-		})
-	}
-	h.events.Publish(TelemetryEvent{
-		Type: "request_done", Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID,
-		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: outcome.Result.StatusCode,
-		Tokens: usageTokens(u), CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(), Reason: dec.Reason,
-	})
 }
 
 func (h *Handler) writeFinalFailure(w http.ResponseWriter, cand Candidate, outcome protocol.AttemptOutcome, dec FailureDecision, err error) {

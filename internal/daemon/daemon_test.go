@@ -798,3 +798,164 @@ func TestControlEventsSSECleanShutdownNoGoroutineLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManagedDaemonRequestIDRedactedLogsAutoReloadErrorIPBanAndPrune(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	const apiSecret = "sk-live-secret-never-log-123456"
+	const mgmtSecret = "mgmt-secret-super-long-token-9999"
+
+	// Seed an old usage record (>120d) before StartManaged to verify startup retention pruning.
+	seedStore, err := store.Open(store.DBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, _, err := seedStore.CreateClientKey(store.CreateKeyInput{Name: "prune-user", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore.RecordUsageAsync(store.UsageRecord{
+		Timestamp:   time.Now().UTC().AddDate(0, 0, -120).Unix(),
+		ClientKeyID: ck.ID, Provider: "openai", Model: "gpt-5", StatusCode: 200, InputTokens: 777, CostUSD: 0.77,
+	})
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  management_secret: ${TEA_AI_TEST_MGMT}\n  log_level: info\n  usage_retention_days: 90\nproviders:\n  demo:\n    preset: openai\n    api_key: ${TEA_AI_TEST_API}\n"
+	if err := paths.AtomicWriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"TEA_AI_TEST_API":  apiSecret,
+		"TEA_AI_TEST_MGMT": mgmtSecret,
+	}
+	redactor := redact.NewRegistry()
+	redactor.Add(apiSecret)
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "0.1.0-test",
+		Getenv:     func(k string) string { return env[k] },
+		Redactor:   redactor,
+	})
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+	shutDown := false
+	defer func() {
+		if !shutDown {
+			_ = srv.Shutdown(context.Background())
+		}
+	}()
+
+	client := foundation.DefaultOutboundHTTPClient(5 * time.Second)
+
+	// 1. Every response must include server-generated X-Request-Id without breaking SSE/control plane.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+	req.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /_internal/health failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	reqID := resp.Header.Get("X-Request-Id")
+	if !strings.HasPrefix(reqID, "req_") {
+		t.Fatalf("X-Request-Id = %q, want req_* prefix", reqID)
+	}
+
+	// 2. Trigger IP Ban on public listener to verify warn log entry.
+	for range 5 {
+		badReq, _ := http.NewRequest(http.MethodGet, "http://"+srv.ListenAddr()+"/_internal/health", nil)
+		badReq.Header.Set("Authorization", "Bearer wrong-secret-for-ipban")
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+	}
+
+	// 3. Inject an invalid config containing a raw secret literal so auto-reload fails and logs redacted error.
+	badCfg := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  log_level: bogus-" + apiSecret + "\n"
+	if err := paths.AtomicWriteFile(cfgPath, []byte(badCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for auto-reload failure log and startup prune completion.
+	logPath := paths.LogPath(home)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(logPath)
+		txt := string(raw)
+		if strings.Contains(txt, "config auto-reload failed") && strings.Contains(txt, "usage retention prune completed") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 4. Write valid config updating log_level to debug and verify dynamic reload succeeds.
+	validCfg := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  management_secret: ${TEA_AI_TEST_MGMT}\n  log_level: debug\n  usage_retention_days: 60\nproviders:\n  demo:\n    preset: openai\n    api_key: ${TEA_AI_TEST_API}\n"
+	if err := paths.AtomicWriteFile(cfgPath, []byte(validCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(logPath)
+		if strings.Contains(string(raw), "config auto-reloaded") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	client.CloseIdleConnections()
+	shutDown = true
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify daemon.log permissions, redacted content, and lifetime budget conservation.
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(logPath)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("daemon.log perm = %v (err=%v), want 0600", info.Mode().Perm(), err)
+		}
+	}
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	for _, mustHave := range []string{
+		"daemon started",
+		"management auth IP banned",
+		"config auto-reload failed",
+		"[REDACTED]",
+		"config auto-reloaded",
+		"usage retention prune completed",
+		"daemon stopped",
+	} {
+		if !strings.Contains(logText, mustHave) {
+			t.Fatalf("daemon.log missing %q:\n%s", mustHave, logText)
+		}
+	}
+	for _, secret := range []string{apiSecret, mgmtSecret, srv.Meta().Token} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("daemon.log leaked secret %q:\n%s", secret, logText)
+		}
+	}
+
+	// Confirm startup prune preserved client key lifetime total while deleting old usage_events row.
+	verifyStore, err := store.Open(store.DBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = verifyStore.Close() }()
+	wt, err := verifyStore.KeyWindowTotals(ck.ID, time.Now().UTC())
+	if err != nil || wt.Total.Tokens != 777 {
+		t.Fatalf("lifetime total after daemon startup prune = (%+v, %v), want 777", wt, err)
+	}
+}

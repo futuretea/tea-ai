@@ -9,9 +9,11 @@ import (
 	"io"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/paths"
 )
 
 func runServe(ctx context.Context, args []string, ioCfg IO) error {
@@ -92,7 +94,15 @@ func resolveDetachedPaths(homeFlag, cfgFlag string, ioCfg IO) (string, string, e
 	return resHome, resCfg, nil
 }
 
-func runServerLoop(ctx context.Context, home, cfgPath, listenOverride, explicitPass string, ioCfg IO, announce bool) error {
+func runServerLoop(ctx context.Context, home, cfgPath, listenOverride, explicitPass string, ioCfg IO, announce bool) (retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := ioCfg.Redactor.Text(fmt.Sprintf("%v", r))
+			writeOneShotDaemonLog(home, "ERROR", "daemon panic recovered", msg)
+			retErr = foundation.NewError(foundation.ExitInternal, foundation.CategoryDaemon, "daemon panic: "+msg)
+		}
+	}()
+
 	srv, err := daemon.StartManaged(ctx, daemon.ManagedOptions{
 		HomeDir:            home,
 		ConfigPath:         cfgPath,
@@ -103,6 +113,9 @@ func runServerLoop(ctx context.Context, home, cfgPath, listenOverride, explicitP
 		Redactor:           ioCfg.Redactor,
 	})
 	if err != nil {
+		if !errors.Is(err, daemon.ErrAlreadyRunning) {
+			writeOneShotDaemonLog(home, "ERROR", "daemon startup failed", ioCfg.Redactor.Text(err.Error()))
+		}
 		return err
 	}
 	if announce {
@@ -117,4 +130,20 @@ func runServerLoop(ctx context.Context, home, cfgPath, listenOverride, explicitP
 	case <-srv.Done():
 		return srv.Shutdown(context.Background())
 	}
+}
+
+func writeOneShotDaemonLog(home, level, msg, detail string) {
+	if home == "" {
+		return
+	}
+	line, err := json.Marshal(map[string]string{
+		"time":  time.Now().UTC().Format(time.RFC3339Nano),
+		"level": level,
+		"msg":   msg,
+		"error": detail,
+	})
+	if err != nil {
+		return
+	}
+	_ = paths.AppendPrivateLogLine(paths.LogPath(home), line)
 }

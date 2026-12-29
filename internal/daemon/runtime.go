@@ -60,7 +60,9 @@ func StartManaged(ctx context.Context, opts ManagedOptions) (*Server, error) {
 
 	owned := false
 	srv, err := startWithHook(ctx, startOpts, func(s *Server) error {
-		mountManagedRuntime(s, prep, snap, catSvc, st)
+		if err := mountManagedRuntime(s, prep, snap, catSvc, st); err != nil {
+			return err
+		}
 		owned = true
 		return nil
 	})
@@ -149,8 +151,39 @@ func mountManagedRuntime(
 	snap *config.Snapshot,
 	catSvc *catalog.Service,
 	st *store.Store,
-) {
-	gw := gateway.NewHandler(gateway.Options{
+) error {
+	// Open the sole persistent RollingLogFile AFTER daemon.lock is held.
+	mlog, err := openManagedLogger(prep.homeDir, prep.cfg.EffectiveLogLevel(), prep.redactor)
+	if err != nil {
+		return err
+	}
+	s.logger = mlog.logger
+	pruner := startRetentionPruner(st, prep.cfg.EffectiveUsageRetentionDays(), mlog.logger)
+	gw := buildManagedGateway(s, prep, snap, catSvc, st, mlog)
+	reloader := &managedReloader{srv: s, gw: gw, prep: prep, snap: snap, mlog: mlog, pruner: pruner}
+	watcher := startManagedWatcher(prep.cfgPath, reloader, mlog)
+
+	wireManagedServerHooks(s, prep, gw, reloader, watcher, pruner, st, mlog)
+	mlog.logger.Info("daemon started",
+		"pid", s.meta.PID,
+		"listen", s.listenAddr,
+		"remote", s.isRemoteMode,
+		"safe_mode", s.EffectiveSafeMode(),
+		"version", prep.version,
+		"retention_days", prep.cfg.EffectiveUsageRetentionDays(),
+	)
+	return nil
+}
+
+func buildManagedGateway(
+	s *Server,
+	prep preparedRuntime,
+	snap *config.Snapshot,
+	catSvc *catalog.Service,
+	st *store.Store,
+	mlog *managedLogger,
+) *gateway.Handler {
+	return gateway.NewHandler(gateway.Options{
 		Snapshot:     snap,
 		Catalog:      catSvc,
 		Store:        st,
@@ -162,13 +195,33 @@ func mountManagedRuntime(
 		Redactor:     prep.redactor,
 		AffinityPath: filepath.Join(prep.homeDir, "affinity.json"),
 		CooldownPath: filepath.Join(prep.homeDir, "cooldowns.json"),
+		OnEvent:      mlog.LogGatewayEvent,
 	})
-	reloader := &managedReloader{srv: s, gw: gw, prep: prep, snap: snap}
-	watcher := StartConfigWatcher(WatcherOptions{
-		Path:  prep.cfgPath,
-		Apply: reloader.applyWatched,
-	})
+}
 
+func startManagedWatcher(cfgPath string, reloader *managedReloader, mlog *managedLogger) *ConfigWatcher {
+	return StartConfigWatcher(WatcherOptions{
+		Path:  cfgPath,
+		Apply: reloader.applyWatched,
+		OnReloadSuccess: func() {
+			mlog.logger.Info("config auto-reloaded", "path", cfgPath)
+		},
+		OnReloadError: func(reloadErr error) {
+			mlog.logger.Warn("config auto-reload failed (keeping previous snapshot)", "path", cfgPath, "error", reloadErr)
+		},
+	})
+}
+
+func wireManagedServerHooks(
+	s *Server,
+	prep preparedRuntime,
+	gw *gateway.Handler,
+	reloader *managedReloader,
+	watcher *ConfigWatcher,
+	pruner *retentionPruner,
+	st *store.Store,
+	mlog *managedLogger,
+) {
 	s.httpSrv.Handler = s.buildRootHandler(gw, webui.NewHandler())
 	s.onReload = func(context.Context) (bool, error) { return watcher.ReloadNow(true) }
 	s.onCooldownReset = gw.ResetCooldown
@@ -179,17 +232,28 @@ func mountManagedRuntime(
 	s.onControlStatus = gw.ServeControlStatus
 	s.onControlUsage = gw.ServeControlUsage
 	s.onControlEvents = gw.ServeControlEvents
-	s.onBeforeShutdown = gw.CloseEvents
+	s.onBeforeShutdown = func() {
+		gw.CloseEvents()
+		pruner.StopAsync()
+	}
 	s.onShutdown = func() error {
-		return errors.Join(watcher.Close(), gw.Close(), st.Close())
+		watchErr := watcher.Close()
+		pruner.Wait()
+		gwErr := gw.Close()
+		stErr := st.Close()
+		mlog.logger.Info("daemon stopped", "pid", s.meta.PID, "listen", s.listenAddr)
+		logErr := mlog.Close()
+		return errors.Join(watchErr, gwErr, stErr, logErr)
 	}
 }
 
 type managedReloader struct {
-	srv  *Server
-	gw   *gateway.Handler
-	prep preparedRuntime
-	snap *config.Snapshot
+	srv    *Server
+	gw     *gateway.Handler
+	prep   preparedRuntime
+	snap   *config.Snapshot
+	mlog   *managedLogger
+	pruner *retentionPruner
 }
 
 func (r *managedReloader) validate(ctx context.Context, candidate *config.Config) (string, error) {
@@ -206,6 +270,8 @@ func (r *managedReloader) apply(next *config.Config, nextMgmt string) error {
 	if _, err := r.srv.UpdateManagementConfig(nextMgmt, next.Server.SafeMode, next.Server.TrustedProxies); err != nil {
 		return err
 	}
+	r.mlog.SetLevel(next.EffectiveLogLevel())
+	r.pruner.SetRetentionDays(next.EffectiveUsageRetentionDays())
 	r.snap.Store(next)
 	r.gw.OnConfigReload()
 	return nil

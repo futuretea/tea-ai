@@ -134,10 +134,10 @@ Commands:
   provider    Manage API key providers & key pools (add, list, remove, test, key)
   group       Manage strategy route groups (add, list, show, remove)
   key         Manage shared client API keys & budgets (create, list, revoke, limit)
-  usage       Query local SQLite usage ledger & costs
+  usage       Query or prune local SQLite usage ledger (usage [--range], usage prune)
   cooldown    Manage runtime cooldown state (reset)
   serve       Run the gateway in the foreground
-  daemon      Manage background daemon (start, stop, restart, reload, status)
+  daemon      Manage background daemon (start, stop, restart, reload, status, logs)
   top         Live terminal dashboard for status, cooldowns, and telemetry events
   models      List or refresh unified /v1/models catalog
   doctor      Verify home directory, config, vault, and daemon health

@@ -197,10 +197,10 @@ func (s *Store) KeyWindowTotals(keyID string, now time.Time) (WindowTotals, erro
 		COALESCE(SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN ts >= ? THEN input_tokens + output_tokens + cache_read_tokens + cache_write_tokens ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END), 0),
-		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
-		COALESCE(SUM(cost_usd), 0)
+		COALESCE((SELECT archived_tokens FROM client_keys WHERE id = ?), 0) + COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
+		COALESCE((SELECT archived_usd FROM client_keys WHERE id = ?), 0) + COALESCE(SUM(cost_usd), 0)
 		FROM usage_events WHERE client_key_id = ?`,
-		dayStart, dayStart, weekStart, weekStart, monthStart, monthStart, keyID,
+		dayStart, dayStart, weekStart, weekStart, monthStart, monthStart, keyID, keyID, keyID,
 	).Scan(
 		&wt.Day.Tokens, &wt.Day.USD,
 		&wt.Week.Tokens, &wt.Week.USD,

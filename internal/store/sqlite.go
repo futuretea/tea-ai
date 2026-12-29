@@ -56,6 +56,7 @@ type Store struct {
 	path          string
 	queue         chan UsageRecord
 	flushReq      chan chan error
+	pruneReq      chan pruneCommand
 	stopCh        chan struct{}
 	doneCh        chan struct{}
 	closeOnce     sync.Once
@@ -70,7 +71,7 @@ func sqliteDSN(dbPath string) string {
 		Scheme:   "file",
 		OmitHost: true,
 		Path:     filepath.ToSlash(filepath.Clean(dbPath)),
-		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
 	}
 	return u.String()
 }
@@ -98,26 +99,20 @@ func Open(dbPath string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	if err := initSchema(db); err != nil {
+	if err := migrateSchema(db); err != nil {
 		_ = db.Close()
-		return nil, foundation.NewError(foundation.ExitInternal, foundation.CategoryInternal, fmt.Sprintf("init sqlite schema: %v", err)).WithCause(err)
+		return nil, wrapSchemaError(err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(dbPath, 0o600); err != nil {
-			_ = db.Close()
-			return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("chmod sqlite db: %v", err)).WithCause(err)
-		}
-		for _, aux := range []string{dbPath + "-wal", dbPath + "-shm"} {
-			if _, statErr := os.Lstat(aux); statErr == nil {
-				_ = os.Chmod(aux, 0o600)
-			}
-		}
+	if err := hardenSQLitePerms(dbPath); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	s := &Store{
 		db:         db,
 		path:       dbPath,
 		queue:      make(chan UsageRecord, defaultQueueCap),
 		flushReq:   make(chan chan error, 4),
+		pruneReq:   make(chan pruneCommand, 4),
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
 		flushEvery: defaultFlushEvery,
@@ -126,57 +121,24 @@ func Open(dbPath string) (*Store, error) {
 	return s, nil
 }
 
-func initSchema(db *sql.DB) error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS usage_events (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			ts INTEGER NOT NULL,
-			client_key_id TEXT NOT NULL DEFAULT '',
-			provider TEXT NOT NULL,
-			key_id TEXT NOT NULL DEFAULT '',
-			model TEXT NOT NULL,
-			protocol TEXT NOT NULL DEFAULT '',
-			status_code INTEGER NOT NULL,
-			input_tokens INTEGER NOT NULL DEFAULT 0,
-			output_tokens INTEGER NOT NULL DEFAULT 0,
-			cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-			cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-			reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-			cost_usd REAL NOT NULL DEFAULT 0,
-			ttft_ms INTEGER NOT NULL DEFAULT 0,
-			duration_ms INTEGER NOT NULL DEFAULT 0,
-			streamed INTEGER NOT NULL DEFAULT 0,
-			failover_count INTEGER NOT NULL DEFAULT 0,
-			error_reason TEXT NOT NULL DEFAULT ''
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage_events(client_key_id, ts DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_usage_upstream_ts ON usage_events(provider, key_id, ts DESC);`,
-		`CREATE TABLE IF NOT EXISTS client_keys (
-			id TEXT PRIMARY KEY,
-			name TEXT NOT NULL,
-			key_hash TEXT NOT NULL UNIQUE,
-			key_prefix TEXT NOT NULL,
-			role TEXT NOT NULL DEFAULT 'user',
-			enabled INTEGER NOT NULL DEFAULT 1,
-			allowed_models TEXT NOT NULL DEFAULT '[]',
-			model_aliases TEXT NOT NULL DEFAULT '{}',
-			max_concurrency INTEGER NOT NULL DEFAULT 0,
-			day_tokens INTEGER NOT NULL DEFAULT 0,
-			week_tokens INTEGER NOT NULL DEFAULT 0,
-			month_tokens INTEGER NOT NULL DEFAULT 0,
-			total_tokens INTEGER NOT NULL DEFAULT 0,
-			day_usd REAL NOT NULL DEFAULT 0,
-			week_usd REAL NOT NULL DEFAULT 0,
-			month_usd REAL NOT NULL DEFAULT 0,
-			total_usd REAL NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			revoked_at INTEGER NOT NULL DEFAULT 0
-		);`,
+func wrapSchemaError(err error) error {
+	var appErr *foundation.AppError
+	if errors.As(err, &appErr) {
+		return err
 	}
-	for _, stmt := range stmts {
-		if _, err := db.Exec(stmt); err != nil {
-			return err
+	return foundation.NewError(foundation.ExitInternal, foundation.CategoryInternal, fmt.Sprintf("init sqlite schema: %v", err)).WithCause(err)
+}
+
+func hardenSQLitePerms(dbPath string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if err := os.Chmod(dbPath, 0o600); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("chmod sqlite db: %v", err)).WithCause(err)
+	}
+	for _, aux := range []string{dbPath + "-wal", dbPath + "-shm"} {
+		if _, statErr := os.Lstat(aux); statErr == nil {
+			_ = os.Chmod(aux, 0o600)
 		}
 	}
 	return nil
@@ -271,12 +233,24 @@ func (s *Store) writerLoop() {
 		case reply := <-s.flushReq:
 			batch = drainQueue(s.queue, batch)
 			reply <- flush()
+		case cmd := <-s.pruneReq:
+			batch = drainQueue(s.queue, batch)
+			s.handlePruneCommand(cmd, flush)
 		case <-s.stopCh:
 			batch = drainQueue(s.queue, batch)
 			s.closeFlushErr = flush()
 			return
 		}
 	}
+}
+
+func (s *Store) handlePruneCommand(cmd pruneCommand, flush func() error) {
+	if err := flush(); err != nil {
+		cmd.reply <- pruneReply{err: err}
+		return
+	}
+	res, err := s.executePrune(cmd.opts)
+	cmd.reply <- pruneReply{res: res, err: err}
 }
 
 func drainQueue(q <-chan UsageRecord, batch []UsageRecord) []UsageRecord {

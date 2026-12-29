@@ -2,13 +2,16 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/protocol"
+	"github.com/futuretea/tea-ai/internal/store"
 )
 
 const (
@@ -285,4 +288,102 @@ func pruneLRU(m map[string]*AffinityEntry, target int) {
 	for i := 0; i < remove && i < len(items); i++ {
 		delete(m, items[i].key)
 	}
+}
+
+// InFlightRequest summarizes an active request for GET /v1/tea-ai/status.
+type InFlightRequest struct {
+	ID            string    `json:"id"`
+	ClientKeyID   string    `json:"client_key_id"`
+	Provider      string    `json:"provider,omitempty"`
+	Model         string    `json:"model"`
+	Protocol      string    `json:"protocol"`
+	StartedAt     int64     `json:"started_at"`
+	ElapsedMs     int64     `json:"elapsed_ms"`
+	startedAtTime time.Time
+}
+
+type InFlightTracker struct {
+	mu    sync.Mutex
+	seq   atomic.Uint64
+	items map[string]InFlightRequest
+}
+
+func NewInFlightTracker() *InFlightTracker {
+	return &InFlightTracker{items: make(map[string]InFlightRequest)}
+}
+
+func (t *InFlightTracker) Start(clientKeyID, provider, model, proto string, now time.Time) string {
+	id := fmt.Sprintf("req_%d", t.seq.Add(1))
+	t.mu.Lock()
+	t.items[id] = InFlightRequest{
+		ID: id, ClientKeyID: clientKeyID, Provider: provider, Model: model, Protocol: proto,
+		StartedAt: now.UTC().Unix(), startedAtTime: now,
+	}
+	t.mu.Unlock()
+	return id
+}
+
+func (t *InFlightTracker) End(id string) {
+	t.mu.Lock()
+	delete(t.items, id)
+	t.mu.Unlock()
+}
+
+func (t *InFlightTracker) Snapshot(now time.Time) []InFlightRequest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]InFlightRequest, 0, len(t.items))
+	for _, it := range t.items {
+		it.ElapsedMs = max(now.Sub(it.startedAtTime).Milliseconds(), 0)
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (h *Handler) publishRejectedEvent(reqID string, caller *CallerIdentity, model, proto string, status int, reason string) {
+	h.events.Publish(TelemetryEvent{
+		Type: "request_done", RequestID: reqID, Model: model, Protocol: proto,
+		ClientKeyID: caller.ID(), StatusCode: status, Reason: reason,
+	})
+}
+
+func (h *Handler) recordSuccessUsage(reqID string, caller *CallerIdentity, cand Candidate, proto protocol.Protocol, res protocol.Result, costUSD float64, failovers int, persist bool) {
+	totalTokens := usageTokens(res.Usage)
+	if persist && h.opts.Store != nil {
+		h.opts.Store.RecordUsageAsync(store.UsageRecord{
+			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
+			Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Protocol: string(proto),
+			StatusCode: res.StatusCode, InputTokens: res.Usage.InputTokens, OutputTokens: res.Usage.OutputTokens,
+			CacheReadTokens: res.Usage.CacheReadTokens, CacheWriteTokens: res.Usage.CacheWriteTokens,
+			ReasoningTokens: res.Usage.ReasoningTokens, CostUSD: costUSD,
+			TTFTMs: res.TTFT.Milliseconds(), DurationMs: res.Duration.Milliseconds(),
+			Streamed: res.Streamed, FailoverCount: failovers,
+		})
+	}
+	h.events.Publish(TelemetryEvent{
+		Type: "request_done", RequestID: reqID, Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID,
+		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: res.StatusCode,
+		Tokens: totalTokens, CostUSD: costUSD, DurationMs: res.Duration.Milliseconds(),
+	})
+}
+
+func (h *Handler) recordFailedUsage(reqID string, caller *CallerIdentity, cand Candidate, proto protocol.Protocol, outcome protocol.AttemptOutcome, dec FailureDecision, failovers int, persist bool) {
+	u := outcome.Result.Usage
+	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, u)
+	if persist && h.opts.Store != nil {
+		h.opts.Store.RecordUsageAsync(store.UsageRecord{
+			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
+			Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Protocol: string(proto),
+			StatusCode: outcome.Result.StatusCode, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+			CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
+			ReasoningTokens: u.ReasoningTokens, CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(),
+			Streamed: outcome.Result.Streamed, FailoverCount: failovers, ErrorReason: dec.Reason,
+		})
+	}
+	h.events.Publish(TelemetryEvent{
+		Type: "request_done", RequestID: reqID, Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID,
+		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: outcome.Result.StatusCode,
+		Tokens: usageTokens(u), CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(), Reason: dec.Reason,
+	})
 }

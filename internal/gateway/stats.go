@@ -212,16 +212,16 @@ func candidateQuotaTarget(c Candidate) quota.Target {
 	}
 }
 
-func (h *Handler) writeQuotaGuardError(w http.ResponseWriter, caller *CallerIdentity, cand Candidate, proto protocol.Protocol, failovers int, wait time.Duration, reason string, err error) {
+func (h *Handler) writeQuotaGuardError(w http.ResponseWriter, reqID string, caller *CallerIdentity, cand Candidate, proto protocol.Protocol, failovers int, wait time.Duration, reason string, err error) {
 	w.Header().Set("X-Should-Retry", "false")
 	if errors.Is(err, ErrUpstreamQuotaStoreDown) {
-		h.recordFailedUsage(caller, cand, proto, protocol.AttemptOutcome{Result: protocol.Result{StatusCode: http.StatusServiceUnavailable}}, FailureDecision{Reason: "quota_store_unavailable"}, failovers, true)
+		h.recordFailedUsage(reqID, caller, cand, proto, protocol.AttemptOutcome{Result: protocol.Result{StatusCode: http.StatusServiceUnavailable}}, FailureDecision{Reason: "quota_store_unavailable"}, failovers, true)
 		writeJSONError(w, http.StatusServiceUnavailable, "quota_store_unavailable", err.Error())
 		return
 	}
 	secs := max(int(math.Ceil(wait.Seconds())), 1)
 	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	h.recordFailedUsage(caller, cand, proto, protocol.AttemptOutcome{Result: protocol.Result{StatusCode: http.StatusTooManyRequests}}, FailureDecision{Reason: "upstream_quota_guard"}, failovers, true)
+	h.recordFailedUsage(reqID, caller, cand, proto, protocol.AttemptOutcome{Result: protocol.Result{StatusCode: http.StatusTooManyRequests}}, FailureDecision{Reason: "upstream_quota_guard"}, failovers, true)
 	writeJSONError(w, http.StatusTooManyRequests, "upstream_quota_guard",
 		fmt.Sprintf("all upstream accounts reached local soft quota guard (%s); retry after %ds", reason, secs))
 }
@@ -253,7 +253,7 @@ func hasOtherCandidate(remaining []Candidate, excludeID string) bool {
 func (s *attemptSession) acquireNextCandidate(remaining []Candidate, attempted map[string]struct{}, queueTimeout time.Duration) (Candidate, *CapacityLease, *QuotaReservation, bool, bool) {
 	eligible, qWait, qReason, qErr := s.h.quota.FilterEligible(remaining, s.estTokens)
 	if qErr != nil {
-		s.h.writeQuotaGuardError(s.w, s.caller, remaining[0], s.in.Proto, s.failoverCount, qWait, qReason, qErr)
+		s.h.writeQuotaGuardError(s.w, s.reqID, s.caller, remaining[0], s.in.Proto, s.failoverCount, qWait, qReason, qErr)
 		return Candidate{}, nil, nil, false, true
 	}
 	cand, lease, retryAfter, capErr := s.h.limiter.Acquire(s.r.Context(), eligible, queueTimeout)
@@ -270,7 +270,7 @@ func (s *attemptSession) acquireNextCandidate(remaining []Candidate, attempted m
 				return Candidate{}, nil, nil, false, false
 			}
 		}
-		s.h.writeQuotaGuardError(s.w, s.caller, cand, s.in.Proto, s.failoverCount, qWait, qReason, qErr)
+		s.h.writeQuotaGuardError(s.w, s.reqID, s.caller, cand, s.in.Proto, s.failoverCount, qWait, qReason, qErr)
 		return Candidate{}, nil, nil, false, true
 	}
 	return cand, lease, qResv, len(eligible) > 1, false
@@ -309,14 +309,14 @@ func (h *Handler) acquireWSCandidate(ctx context.Context, remaining []Candidate,
 func (s *attemptSession) handleCapacityError(fallbackCand Candidate, retryAfter time.Duration, err error) {
 	if errors.Is(err, ErrUpstreamCapacity) {
 		s.w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(retryAfter.Seconds())), 1)))
-		s.h.recordFailedUsage(s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{
+		s.h.recordFailedUsage(s.reqID, s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{
 			Result: protocol.Result{StatusCode: http.StatusTooManyRequests},
 		}, FailureDecision{Reason: "upstream_capacity_limit"}, s.failoverCount, true)
 		writeJSONError(s.w, http.StatusTooManyRequests, "upstream_capacity_limit", ErrUpstreamCapacity.Error())
 		return
 	}
 	s.settleObservedOrEstimated(fallbackCand, protocol.Usage{})
-	s.h.recordFailedUsage(s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{}, FailureDecision{Reason: "client_canceled"}, s.failoverCount, true)
+	s.h.recordFailedUsage(s.reqID, s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{}, FailureDecision{Reason: "client_canceled"}, s.failoverCount, true)
 }
 
 func (h *Handler) shouldContinueWSDial(ctx context.Context, clientConn *websocket.Conn, ordered []Candidate, attempted, skipped map[string]struct{}, estTokens int64, cand Candidate, dec FailureDecision, err error) bool {

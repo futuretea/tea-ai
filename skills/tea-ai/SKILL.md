@@ -10,7 +10,7 @@ Guide AI coding agents to set up, configure, monitor, and troubleshoot `tea-ai` 
 ## Core Rules
 
 1. **Zero plaintext secrets anywhere**: Never write raw API keys, client secrets (`tea_sk_*`), or bearer tokens into `config.yaml`, `models.json`, logs, stdout, stderr, or CLI flags (`argv`). Always store credentials via `tea-ai provider add <id> --api-key-stdin`, `vault:<id>`, or `${ENV_VAR}` references.
-2. **Diagnose read-only before mutating**: Run `tea-ai doctor --json` and `tea-ai daemon status --json` (both strictly read-only and never acquire `daemon.lock`) before modifying `config.yaml`, resetting cooldowns, or restarting the daemon.
+2. **Diagnose read-only before mutating**: Run `tea-ai doctor --json`, `tea-ai daemon status --json`, and `tea-ai daemon logs --lines 50 --json` (all strictly read-only and never acquire `daemon.lock`) before modifying `config.yaml`, resetting cooldowns, or restarting the daemon.
 3. **Preserve loopback-by-default and two-plane security**: Keep `server.listen` on `127.0.0.1` / `[::1]` unless the user explicitly opts into remote sharing (`server.allow_remote: true`). For remote mode, always configure `server.management_secret` (`>= 16` non-whitespace characters, MUST NOT start with `tea_sk_`) via a dedicated server env var such as `${TEA_AI_SERVER_MANAGEMENT_SECRET}` or `vault:<id>` — **never** reference the client-side `${TEA_AI_MANAGEMENT_SECRET}` in `config.yaml` because `tea-ai daemon start` scrubs it when spawning detached daemons. Enforce strict two-plane separation: `management_secret` is for `/_internal/*` only (never `/v1/*`), while `tea_sk_*` client keys (including `--role admin`) grant `/v1/*` observability + inference ONLY and **never** `/_internal/*` management/config access. Prefer revocable `--role readonly` keys for routine monitoring dashboards, and keep `server.safe_mode: true` unless remote management writes are explicitly required.
 4. **Stay within standard API boundaries**: `tea-ai` serves standard API keys, Coding Plans, compatible relays, and local endpoints (such as Ollama). Do not suggest OAuth/CLI subscription reverse-engineering workarounds or external plugin runtimes.
 
@@ -60,6 +60,7 @@ tea-ai key create teammate --role user \
 tea-ai key list --json
 tea-ai key limit <key_id> --day-usd 10.0 --json
 tea-ai usage --range 24h --json
+tea-ai usage prune --older-than 90d --dry-run --json
 tea-ai key revoke <key_id> --json
 ```
 

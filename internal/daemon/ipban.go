@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
 const (
@@ -314,7 +315,7 @@ func (s *Server) authorizeManagementWithCaps(w http.ResponseWriter, r *http.Requ
 	}
 	tok := extractBearerToken(r)
 	if tok == "" {
-		s.rejectMgmtAuth(w, tracker, banKey)
+		s.rejectMgmtAuth(w, r, tracker, banKey)
 		return false, false
 	}
 	sum := sha256.Sum256([]byte(tok))
@@ -330,13 +331,21 @@ func (s *Server) authorizeManagementWithCaps(w http.ResponseWriter, r *http.Requ
 		}
 		return true, !effectiveSafe
 	}
-	s.rejectMgmtAuth(w, tracker, banKey)
+	s.rejectMgmtAuth(w, r, tracker, banKey)
 	return false, false
 }
 
-func (s *Server) rejectMgmtAuth(w http.ResponseWriter, tracker *IPBanTracker, ip string) {
+func (s *Server) rejectMgmtAuth(w http.ResponseWriter, r *http.Request, tracker *IPBanTracker, ip string) {
 	if banned, rem := tracker.RecordFailure(ip); banned {
-		w.Header().Set("Retry-After", strconv.Itoa(max(int(rem.Seconds()), 1)))
+		retrySecs := max(int(rem.Seconds()), 1)
+		if s.logger != nil {
+			s.logger.Warn("management auth IP banned",
+				"ip", ip,
+				"retry_after_seconds", retrySecs,
+				"request_id", foundation.RequestIDFromContext(r.Context()),
+			)
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
 		writeStatusJSON(w, http.StatusTooManyRequests, map[string]string{"error": "management auth temporarily banned due to repeated failures"})
 		return
 	}

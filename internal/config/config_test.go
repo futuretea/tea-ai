@@ -984,3 +984,68 @@ providers:
 		}
 	}
 }
+
+func TestServerLogLevelAndTriStateUsageRetentionConfig(t *testing.T) {
+	// Omitted usage_retention_days defaults to 90; log_level defaults to info.
+	omitted, err := config.DecodeBytes([]byte("version: 1\nserver:\n  listen: 127.0.0.1:3435\n"))
+	if err != nil {
+		t.Fatalf("DecodeBytes omitted: %v", err)
+	}
+	if omitted.EffectiveUsageRetentionDays() != 90 {
+		t.Fatalf("omitted retention = %d, want 90", omitted.EffectiveUsageRetentionDays())
+	}
+	if omitted.EffectiveLogLevel().String() != "INFO" {
+		t.Fatalf("omitted log level = %v, want INFO", omitted.EffectiveLogLevel())
+	}
+
+	// Explicit 0 disables retention; debug/warn/error log levels parse properly.
+	disabled, err := config.DecodeBytes([]byte("version: 1\nserver:\n  log_level: debug\n  usage_retention_days: 0\n"))
+	if err != nil {
+		t.Fatalf("DecodeBytes disabled: %v", err)
+	}
+	if disabled.EffectiveUsageRetentionDays() != 0 {
+		t.Fatalf("explicit 0 retention = %d, want 0", disabled.EffectiveUsageRetentionDays())
+	}
+	if disabled.EffectiveLogLevel().String() != "DEBUG" {
+		t.Fatalf("log_level=debug -> %v, want DEBUG", disabled.EffectiveLogLevel())
+	}
+
+	// Valid custom retention >= 35 preserves YAML comments on SaveFile round-trip.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	raw := "# top comment\nversion: 1\nserver:\n  # retention comment\n  log_level: warn\n  usage_retention_days: 120\n"
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	custom, err := config.LoadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFile custom: %v", err)
+	}
+	if custom.EffectiveUsageRetentionDays() != 120 || custom.EffectiveLogLevel().String() != "WARN" {
+		t.Fatalf("custom server opts mismatch: retention=%d level=%v", custom.EffectiveUsageRetentionDays(), custom.EffectiveLogLevel())
+	}
+	if err := config.SaveFile(cfgPath, custom); err != nil {
+		t.Fatalf("SaveFile custom: %v", err)
+	}
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(after), "# retention comment") {
+		t.Fatalf("SaveFile lost YAML comment:\n%s", string(after))
+	}
+
+	// Invalid values must be rejected with ExitUsage.
+	for _, bad := range []string{
+		"version: 1\nserver:\n  usage_retention_days: -1\n",
+		"version: 1\nserver:\n  usage_retention_days: 1\n",
+		"version: 1\nserver:\n  usage_retention_days: 34\n",
+		"version: 1\nserver:\n  usage_retention_days: 999999\n",
+		"version: 1\nserver:\n  log_level: verbose\n",
+	} {
+		_, err := config.DecodeBytes([]byte(bad))
+		if err == nil || foundation.ExitCode(err) != foundation.ExitUsage {
+			t.Fatalf("expected ExitUsage for:\n%s\ngot err=%v code=%d", bad, err, foundation.ExitCode(err))
+		}
+	}
+}

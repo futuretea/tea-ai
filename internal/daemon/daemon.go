@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -35,6 +36,7 @@ type StartOptions struct {
 	SafeMode         bool
 	TrustedProxies   []string
 	Redactor         *redact.Registry
+	Logger           *slog.Logger
 	Now              func() time.Time
 	BuildHandler     func(token string) http.Handler
 	WebUIHandler     http.Handler
@@ -67,6 +69,7 @@ type Server struct {
 	ipBan            *IPBanTracker
 	ctrlIPBan        *IPBanTracker
 	redactor         *redact.Registry
+	logger           *slog.Logger
 	lock             *paths.FileLock
 	listener         net.Listener
 	ctrlListener     net.Listener
@@ -191,6 +194,7 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		ipBan:            NewIPBanTracker(opts.Now),
 		ctrlIPBan:        NewIPBanTracker(opts.Now),
 		redactor:         opts.Redactor,
+		logger:           opts.Logger,
 		lock:             lock,
 		listener:         ln,
 		ctrlListener:     ctrlLn,
@@ -345,7 +349,7 @@ func (s *Server) buildRootHandler(gw, ui http.Handler) http.Handler {
 	if gw != nil {
 		mux.Handle("/", s.wrapGatewayChannel(gw))
 	}
-	return mux
+	return requestIDMiddleware(mux)
 }
 
 func (s *Server) wrapGatewayChannel(gw http.Handler) http.Handler {

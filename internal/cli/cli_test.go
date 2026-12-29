@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
+	"github.com/futuretea/tea-ai/internal/paths"
+	"github.com/futuretea/tea-ai/internal/store"
 )
 
 func TestCLIProviderAddEncryptedFileVaultAndDoctorJSON(t *testing.T) {
@@ -1058,5 +1061,214 @@ func TestCLIProviderOutOfBoxAntiBanGuardrailsAndKeyLimitFlags(t *testing.T) {
 	if len(subKeys) != 2 || subKeys[0].Max5hRequests != 80 || subKeys[0].TLSFingerprint != "chrome" ||
 		subKeys[1].Max5hRequests != 40 || subKeys[1].MaxRPD != 0 || subKeys[1].MaxDayTokens != 100000 || subKeys[1].TLSFingerprint != "firefox" {
 		t.Fatalf("subguard persisted keys mismatch: %+v", subKeys)
+	}
+}
+
+func TestCLIDaemonLogsReadOnlyFollowRotationAndSanitization(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+
+	// 1. Missing log returns exists=false in JSON mode without error.
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{"daemon", "logs", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("daemon logs missing exited %d stderr=%q", code, errBuf.String())
+	}
+	var emptyResp struct {
+		Path   string   `json:"path"`
+		Exists bool     `json:"exists"`
+		Lines  []string `json:"lines"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &emptyResp); err != nil || emptyResp.Exists || len(emptyResp.Lines) != 0 {
+		t.Fatalf("unexpected missing log JSON: %s (err=%v)", out.String(), err)
+	}
+
+	// 2. Combining --follow and --json must fail with ExitUsage.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"daemon", "logs", "--follow", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitUsage {
+		t.Fatalf("daemon logs --follow --json = %d, want ExitUsage (%d)", code, foundation.ExitUsage)
+	}
+
+	// 3. Hold daemon.lock to prove `daemon logs` is strictly read-only and never acquires lock.
+	lock, err := paths.AcquireFileLock(filepath.Join(home, "daemon.lock"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	logPath := paths.LogPath(home)
+	if err := paths.AppendPrivateLogLine(logPath, []byte("line-1 \x1b[31mred\x1b[0m")); err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.AppendPrivateLogLine(logPath, []byte("line-2 clean")); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"daemon", "logs", "--lines", "1"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("daemon logs --lines 1 exited %d stderr=%q", code, errBuf.String())
+	}
+	if strings.TrimSpace(out.String()) != "line-2 clean" {
+		t.Fatalf("daemon logs --lines 1 = %q, want 'line-2 clean'", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"daemon", "logs", "--lines", "5"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("daemon logs --lines 5 exited %d stderr=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "\x1b") {
+		t.Fatalf("daemon logs text mode failed to strip ANSI control char: %q", out.String())
+	}
+
+	// 4. --follow must detect rotation (inode change) and keep tailing the new file.
+	followCtx, cancel := context.WithCancel(context.Background())
+	var followOut syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(followCtx, []string{"daemon", "logs", "--lines", "1", "--follow"}, cli.IO{Stdout: &followOut, Stderr: &errBuf, Getenv: getenv})
+	}()
+
+	time.Sleep(180 * time.Millisecond)
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.AppendPrivateLogLine(logPath, []byte("after-rotation-entry")); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(followOut.String(), "after-rotation-entry") {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	cancel()
+	if gotCode := <-done; gotCode != foundation.ExitOK {
+		t.Fatalf("daemon logs --follow exited %d", gotCode)
+	}
+	if !strings.Contains(followOut.String(), "after-rotation-entry") {
+		t.Fatalf("daemon logs --follow missed post-rotation line: %q", followOut.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestCLIUsagePruneDryRunDisabledAndLegacyQueryCompat(t *testing.T) {
+	home := t.TempDir()
+	getenv := func(k string) string {
+		if k == "TEA_AI_HOME" {
+			return home
+		}
+		return ""
+	}
+	cfgPath := filepath.Join(home, "config.yaml")
+	if err := paths.AtomicWriteFile(cfgPath, []byte("version: 1\nserver:\n  usage_retention_days: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(store.DBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ck, _, err := st.CreateClientKey(store.CreateKeyInput{Name: "cli-prune", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	st.RecordUsageAsync(store.UsageRecord{Timestamp: now.AddDate(0, 0, -100).Unix(), ClientKeyID: ck.ID, Provider: "openai", Model: "gpt-5", StatusCode: 200, InputTokens: 600, CostUSD: 0.60})
+	st.RecordUsageAsync(store.UsageRecord{Timestamp: now.Add(-1 * time.Hour).Unix(), ClientKeyID: ck.ID, Provider: "openai", Model: "gpt-5", StatusCode: 200, InputTokens: 100, CostUSD: 0.10})
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runJSON := func(args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), args, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+		if code != foundation.ExitOK {
+			t.Fatalf("tea-ai %v exited %d stderr=%q", args, code, errBuf.String())
+		}
+		return out.String()
+	}
+
+	// 1. Retention=0 with no --older-than skips cleanly.
+	skipOut := runJSON("usage", "prune", "--json")
+	if !strings.Contains(skipOut, `"skipped": true`) || !strings.Contains(skipOut, `"retention_disabled"`) {
+		t.Fatalf("expected skipped JSON when retention=0, got: %s", skipOut)
+	}
+
+	// 2. --older-than < 35d rejected with ExitUsage.
+	var badOut, badErr bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"usage", "prune", "--older-than", "10d"}, cli.IO{Stdout: &badOut, Stderr: &badErr, Getenv: getenv}); code != foundation.ExitUsage {
+		t.Fatalf("usage prune --older-than 10d = %d, want ExitUsage", code)
+	}
+
+	// 3. Dry-run reports 1 row without deleting.
+	dryOut := runJSON("usage", "prune", "--older-than", "90d", "--dry-run", "--json")
+	if !strings.Contains(dryOut, `"dry_run": true`) || !strings.Contains(dryOut, `"deleted_rows": 1`) {
+		t.Fatalf("unexpected dry-run JSON: %s", dryOut)
+	}
+
+	// 4. Actual prune deletes 100d row and archives lifetime tokens; plain numeric days also accepted.
+	pruneOut := runJSON("usage", "prune", "--older-than", "90", "--json")
+	if !strings.Contains(pruneOut, `"deleted_rows": 1`) || !strings.Contains(pruneOut, `"archived_tokens": 600`) {
+		t.Fatalf("unexpected prune JSON: %s", pruneOut)
+	}
+
+	// 5. Legacy `tea-ai usage --range 24h --json` stays fully compatible.
+	queryOut := runJSON("usage", "--range", "24h", "--json")
+	if !strings.Contains(queryOut, `"range": "24h"`) || !strings.Contains(queryOut, `"input_tokens": 100`) {
+		t.Fatalf("legacy usage query broken: %s", queryOut)
+	}
+
+	// 6. Pre-lock startup failure writes one-shot redacted ERROR line to daemon.log.
+	badHome := t.TempDir()
+	const leaked = "sk-ant-prelock-secret-987654321"
+	if err := paths.AtomicWriteFile(filepath.Join(badHome, "config.yaml"), []byte("version: 1\nserver:\n  log_level: bad-"+leaked+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sOut, sErr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"serve"}, cli.IO{
+		Stdout: &sOut, Stderr: &sErr,
+		Getenv: func(k string) string {
+			if k == "TEA_AI_HOME" {
+				return badHome
+			}
+			return ""
+		},
+	})
+	if code == foundation.ExitOK {
+		t.Fatalf("expected serve with invalid config to fail")
+	}
+	rawLog, err := os.ReadFile(paths.LogPath(badHome))
+	if err != nil {
+		t.Fatalf("expected pre-lock startup error to write daemon.log: %v", err)
+	}
+	if !strings.Contains(string(rawLog), "daemon startup failed") || !strings.Contains(string(rawLog), "[REDACTED]") || strings.Contains(string(rawLog), leaked) {
+		t.Fatalf("pre-lock startup log missing redaction or entry: %s", string(rawLog))
 	}
 }

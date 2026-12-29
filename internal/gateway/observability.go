@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/protocol"
@@ -28,6 +26,7 @@ type TelemetryEvent struct {
 	ID          uint64  `json:"id"`
 	Type        string  `json:"type"` // snapshot | request_start | request_done | cooldown_change | config_reloaded
 	Timestamp   int64   `json:"ts"`
+	RequestID   string  `json:"request_id,omitempty"`
 	Provider    string  `json:"provider,omitempty"`
 	KeyID       string  `json:"key_id,omitempty"`
 	Model       string  `json:"model,omitempty"`
@@ -48,6 +47,7 @@ type EventHub struct {
 	ring    []TelemetryEvent
 	subs    map[uint64]chan TelemetryEvent
 	subSeq  uint64
+	onEvent func(TelemetryEvent)
 	closed  bool
 	closeCh chan struct{}
 }
@@ -60,13 +60,23 @@ func NewEventHub() *EventHub {
 	}
 }
 
+// SetSink registers an optional event callback invoked outside EventHub.mu.
+func (h *EventHub) SetSink(fn func(TelemetryEvent)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onEvent = fn
+	h.mu.Unlock()
+}
+
 func (h *EventHub) Publish(ev TelemetryEvent) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
 	h.nextID++
@@ -85,6 +95,11 @@ func (h *EventHub) Publish(ev TelemetryEvent) {
 		case ch <- ev:
 		default:
 		}
+	}
+	sink := h.onEvent
+	h.mu.Unlock()
+	if sink != nil {
+		sink(ev)
 	}
 }
 
@@ -134,57 +149,6 @@ func (h *EventHub) Close() {
 		delete(h.subs, id)
 		close(ch)
 	}
-}
-
-// InFlightRequest summarizes an active request for GET /v1/tea-ai/status.
-type InFlightRequest struct {
-	ID            string    `json:"id"`
-	ClientKeyID   string    `json:"client_key_id"`
-	Provider      string    `json:"provider,omitempty"`
-	Model         string    `json:"model"`
-	Protocol      string    `json:"protocol"`
-	StartedAt     int64     `json:"started_at"`
-	ElapsedMs     int64     `json:"elapsed_ms"`
-	startedAtTime time.Time
-}
-
-type InFlightTracker struct {
-	mu    sync.Mutex
-	seq   atomic.Uint64
-	items map[string]InFlightRequest
-}
-
-func NewInFlightTracker() *InFlightTracker {
-	return &InFlightTracker{items: make(map[string]InFlightRequest)}
-}
-
-func (t *InFlightTracker) Start(clientKeyID, provider, model, proto string, now time.Time) string {
-	id := fmt.Sprintf("req_%d", t.seq.Add(1))
-	t.mu.Lock()
-	t.items[id] = InFlightRequest{
-		ID: id, ClientKeyID: clientKeyID, Provider: provider, Model: model, Protocol: proto,
-		StartedAt: now.UTC().Unix(), startedAtTime: now,
-	}
-	t.mu.Unlock()
-	return id
-}
-
-func (t *InFlightTracker) End(id string) {
-	t.mu.Lock()
-	delete(t.items, id)
-	t.mu.Unlock()
-}
-
-func (t *InFlightTracker) Snapshot(now time.Time) []InFlightRequest {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	out := make([]InFlightRequest, 0, len(t.items))
-	for _, it := range t.items {
-		it.ElapsedMs = max(now.Sub(it.startedAtTime).Milliseconds(), 0)
-		out = append(out, it)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
 }
 
 // StatusCooldown extends CooldownStatus with the computed remaining seconds

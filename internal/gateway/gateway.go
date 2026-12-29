@@ -57,6 +57,7 @@ type Options struct {
 	Now           func() time.Time
 	FlushInterval time.Duration
 	OnResult      func(providerID, modelID string, res protocol.Result)
+	OnEvent       func(TelemetryEvent)
 }
 
 type Handler struct {
@@ -100,6 +101,7 @@ func NewHandler(opts Options) *Handler {
 		budgets:  NewBudgetManager(opts.Store, nowFn), events: NewEventHub(), inFlight: NewInFlightTracker(),
 		wsCtx: wsCtx, wsCancel: wsCancel, mux: http.NewServeMux(),
 	}
+	h.events.SetSink(opts.OnEvent)
 	h.proxyPool = newGatewayProxyPool(opts.HTTPClient, func() time.Duration {
 		return resolveResponseHeaderTimeout(h.currentConfig())
 	})

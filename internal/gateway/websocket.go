@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 )
 
@@ -86,12 +87,13 @@ func (h *Handler) serveResponsesWebSocket(ctx context.Context, r *http.Request, 
 	defer func() { _ = dialed.conn.CloseNow() }()
 	reqID := h.inFlight.Start(caller.ID(), dialed.cand.ProviderID, route.Scope, string(protocol.ProtoOpenAIResponses), h.nowFn())
 	defer h.inFlight.End(reqID)
+	corrID := foundation.RequestIDFromContext(r.Context())
 	h.events.Publish(TelemetryEvent{
-		Type: "request_start", Provider: dialed.cand.ProviderID, Model: route.Scope,
+		Type: "request_start", RequestID: corrID, Provider: dialed.cand.ProviderID, Model: route.Scope,
 		Protocol: string(protocol.ProtoOpenAIResponses), ClientKeyID: caller.ID(),
 	})
 	sess := &wsTurnSession{
-		h: h, cfg: cfg, caller: caller, route: route, sessionID: sessionID, dialed: dialed,
+		h: h, cfg: cfg, caller: caller, route: route, sessionID: sessionID, reqID: corrID, dialed: dialed,
 		initResv: initResv, initQuotaResv: dialed.quotaResv, initEstTok: initEstTok, initEstUSD: initEstUSD,
 	}
 	initHandedOff = true
@@ -189,7 +191,7 @@ type wsTurnSession struct {
 	cfg                      *config.Config
 	caller                   *CallerIdentity
 	route                    resolvedRoute
-	sessionID                string
+	sessionID, reqID         string
 	dialed                   dialedWSUpstream
 	initResv, resv           *BudgetReservation
 	initQuotaResv, quotaResv *QuotaReservation
@@ -360,14 +362,14 @@ func (s *wsTurnSession) settleCompletedTurn(snap wsTurnSnapshot, succeeded bool,
 	if !succeeded {
 		dec := s.h.classifyInlineStreamFailure(snap.errBody, failReason, s.cfg.Routing)
 		s.h.recordCandidateCooldown(cand, snap.seq, dec, s.cfg.Routing)
-		s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, dec, s.dialed.failoverCount, true)
+		s.h.recordFailedUsage(s.reqID, s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, dec, s.dialed.failoverCount, true)
 		snap.quotaResv.Settle(true, totalTokens)
 		return
 	}
 	s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, snap.seq)
 	s.h.stats.RecordObservation(cand.ID, totalTokens, snap.duration)
 	s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, snap.usage, s.dialed.hadFailover, s.dialed.failoverQuota)
-	s.h.recordSuccessUsage(s.caller, cand, protocol.ProtoOpenAIResponses, res, costUSD, s.dialed.failoverCount, true)
+	s.h.recordSuccessUsage(s.reqID, s.caller, cand, protocol.ProtoOpenAIResponses, res, costUSD, s.dialed.failoverCount, true)
 	snap.quotaResv.Settle(true, totalTokens)
 	if s.h.opts.OnResult != nil {
 		s.h.opts.OnResult(cand.ProviderID, cand.ModelID, res)
@@ -391,7 +393,7 @@ func (s *wsTurnSession) settleAbandoned() {
 	s.h.budgets.Settle(snap.resv, actualTok, maxFloat(ComputeActualCostUSD(snap.modelID, s.dialed.cand.Provider, snap.usage), snap.estUSD))
 	cand := s.dialed.cand
 	cand.ModelID = snap.modelID
-	s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{
+	s.h.recordFailedUsage(s.reqID, s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{
 		Result: protocol.Result{StatusCode: http.StatusSwitchingProtocols, Streamed: true, Usage: snap.usage, Duration: snap.duration},
 	}, FailureDecision{Reason: "ws_abandoned"}, s.dialed.failoverCount, true)
 	snap.quotaResv.Settle(true, actualTok)

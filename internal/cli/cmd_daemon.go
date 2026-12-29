@@ -16,7 +16,7 @@ import (
 
 func runDaemon(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if len(args) == 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai daemon <start|stop|restart|reload|status>")
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai daemon <start|stop|restart|reload|status|logs>")
 	}
 	switch args[0] {
 	case "start":
@@ -29,6 +29,8 @@ func runDaemon(ctx context.Context, args []string, jsonMode bool, ioCfg IO) erro
 		return runDaemonReload(ctx, jsonMode, ioCfg)
 	case "status":
 		return runDaemonStatus(ctx, jsonMode, ioCfg)
+	case "logs":
+		return runDaemonLogs(ctx, args[1:], jsonMode, ioCfg)
 	default:
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown daemon subcommand %q", args[0]))
 	}

@@ -193,6 +193,15 @@ primitives:
     why: "All state/config writes must use paths.AtomicWriteFile to enforce anti-symlink, fsync, and atomic replacement (CONTRACT.md)."
     hint: "Use paths.AtomicWriteFile from internal/paths."
 
+  - name: private-rolling-log
+    entry: "internal/paths/**"
+    scope: ["internal/**/*.go", "cmd/**/*.go"]
+    exclude: ["**/*_test.go"]
+    forbid_pattern: "\\bos\\.(?:OpenFile|Create)\\s*\\("
+    message: "Direct os.OpenFile/os.Create bypasses internal/paths private file primitives"
+    why: "All private append/rotating log and lock file opens must route through internal/paths to enforce anti-symlink preflight, 0600 permissions, and cross-platform rotation (CONTRACT.md)."
+    hint: "Use paths.OpenRollingLogFile, paths.AppendPrivateLogLine, paths.AcquireFileLock, or paths.AtomicWriteFile from internal/paths."
+
   - name: file-lock
     entry: "internal/paths/**"
     scope: ["internal/**/*.go", "cmd/**/*.go"]

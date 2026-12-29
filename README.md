@@ -8,8 +8,8 @@
 - **四协议原生直通 + 中心 Star-IR 互转**：原生支持 OpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`POST /v1/responses` 与 `GET /v1/responses` 原生 WebSocket 透传，兼容 Codex CLI `zstd` 压缩与 `responses_websockets`)、Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) 与 Gemini (`/v1beta/models/...`)；同协议零开销字节级直通（保未知字段与 `cache_control`），跨协议经零依赖中心 Star-IR (`internal/protocol/ir`) 双向流式/非流式互转（含思考链规范化、`model(high)` 后缀、可逆 Tool ID 编码与历史对齐、Anthropic `cache_control` 规则与 `1h→5m` 自动降级重试、轻量 `payload` 规则）。
 - **多 Key 池、开箱防封限流、上游 5h/24h 软上限与可选 uTLS 指纹**：Provider 支持多 Key 池化、按 Key 独立 TCP/TLS 连接池与 `proxy_url`、可选纯 Go `tls_fingerprint`（`chrome`/`firefox`/`safari`/`ios`/`edge`/`random`，支持 HTTP/2+gzip、HTTP/1.1、WebSocket 升级与 HTTP/SOCKS5 代理隧道）、按 Key `max_concurrency`/`max_rpm`/`min_interval_ms`（带随机微抖动防突刺）、同出口 `accounts_at_once` FIFO 排队限流，以及按 Key 可选 `max_5h_requests`/`max_rpd`/`max_day_tokens` 软上限（默认 0 关闭，跨重启从 SQLite `usage.db` 恢复计数，单号达限自动切兄弟号、全满回 429 + `X-Should-Retry: false` + 精确 `Retry-After`）；订阅型 Coding Plan 预设（`kimi-code`/`zhipu-coding`/`ark-coding`）开箱自带 `max_concurrency: 2`、`accounts_at_once: 1`、`min_interval_ms: 300`，且 `tea-ai provider add` 对本地聚合代理（CPA/magpie）自动启用 `passthrough_only: true`；路由组支持 `order` / `rotate` / `weight` / `usage` / `cheapest` / `fastest` / `drain` 七种策略、两段式不中断 `HoldWriter`（响应头默认 5 分钟超时可配，SSE 首帧暂扣超时仅刷出不中断健康慢思考连接）、`ExecutionSeq` 双层冷却与 `cooldowns.json` 跨重启持久化（对封禁/风控/WAF/认证账单与显式长窗限流禁止兜底穿透探测，全拦截时回传 `X-Should-Retry: false` + 精确 `Retry-After`；WS 错误帧与已提交 SSE 流内错误均闭环冷却，`/v1/models` 跳过硬隔离账号）以及 Prompt Cache 会话亲和。
 - **声明式 YAML + 零明文密钥落盘**：默认 `~/.tea-ai/config.yaml`（或 `$TEA_AI_HOME/config.yaml`），`KeyRef` 强白名单仅允许 `vault:<id>`、`${ENV_VAR}` 或显式 `none`；默认使用 OS Keychain 存 256-bit 主密钥 + `0600` XChaCha20-Poly1305 密文库，无头环境支持显式 `encrypted-file`（Argon2id + XChaCha20-Poly1305），绝不静默回退明文；修改 `config.yaml` 自动无停机热重载并保注释写入。
-- **零 CGO SQLite WAL 账本与多租户预算**：采用纯 Go `modernc.org/sqlite` WAL 异步批量落盘，热路径零阻塞；支持签发仅存 SHA-256 哈希的 `tea_sk_*` 客户端密钥，按日/周/月/总 Token & USD 上限与最大并发执行 Fail-Closed 原子预占扣费。
-- **远端共享安全与可观测性**：默认仅监听本机 loopback；远端共享需显式 `server.allow_remote: true`，支持 `management_secret`、Safe Mode、5 次失败/30 分钟 IP Ban、`/v1/tea-ai/{status,events,usage,me}`、带 `ETag`/`If-Match` CAS 的 `/_internal/config`、内嵌零外部 CDN 单页 Web UI (`/ui/`) 以及实时终端看板 `tea-ai top`。
+- **零 CGO SQLite WAL 账本、版本迁移与多租户预算**：采用纯 Go `modernc.org/sqlite` WAL 异步批量落盘，热路径零阻塞；支持签发仅存 SHA-256 哈希的 `tea_sk_*` 客户端密钥，按日/周/月/总 Token & USD 上限与最大并发执行 Fail-Closed 原子预占扣费；内置 `PRAGMA user_version` 版本化 Schema 迁移（高版本 Fail-Closed）与默认 90 天老化清理（`server.usage_retention_days: 0` 可关闭，`>= 35` 天硬保护活跃窗口；删旧明细前同事务归档至 `client_keys`，保证客户端终身预算精确守恒）。
+- **脱敏滚动诊断日志与远端共享安全**：默认仅监听本机 loopback；守护进程自动输出 `0600` 滚动 JSONL 日志（`$TEA_AI_HOME/daemon.log`，全值类型 Secret 脱敏、默认 `10 MiB × 3` 备份封顶，记录生命周期、热重载成败、IP Ban 与白名单遥测）并在响应头附带服务端生成 `X-Request-Id`，支持只读 `tea-ai daemon logs [--lines N] [--follow]`；远端共享需显式 `server.allow_remote: true`，支持 `management_secret`、Safe Mode、5 次失败/30 分钟 IP Ban、`/v1/tea-ai/{status,events,usage,me}`、带 `ETag`/`If-Match` CAS 的 `/_internal/config`、内嵌零外部 CDN 单页 Web UI (`/ui/`) 以及实时终端看板 `tea-ai top`。
 - **与 `@futuretea/tea` 原生集成**：仓库内置零 npm 运行时依赖的扩展源码（[integrations/tea/](./integrations/tea/tea-ai-ext.ts)）、Agent 技能文档（[skills/tea-ai/SKILL.md](./skills/tea-ai/SKILL.md)）及 5 平台 npm 分发包装（[npm/tea-ai/](./npm/tea-ai/README.md)）。
 
 ## 明确非目标
@@ -46,6 +46,10 @@ server:
   listen: 127.0.0.1:3435
   allow_remote: false
   safe_mode: false
+  # 诊断日志级别（debug | info | warn | error，默认 info，支持热重载动态调整）：
+  log_level: info
+  # usage_events 明细保留天数（省略默认 90 天；0 禁用自动清理；最小 35 天；清理前同事务归档客户端终身预算）：
+  usage_retention_days: 90
   # 远端共享时启用（严禁明文；须 >= 16 字符、非纯空白且不得以 tea_sk_ 开头）：
   # 注意：在 `tea-ai daemon start` 托管下切勿引用 `${TEA_AI_MANAGEMENT_SECRET}`
   # （该变量是 @futuretea/tea 客户端环境变量，后台派生守护进程时会被自动剥离）；
@@ -97,15 +101,16 @@ tea-ai group add <id> --strategy rotate --member <provider>/<model>[#<key>]
 tea-ai group list
 tea-ai cooldown reset [--provider P]
 
-# 客户端密钥与用量账本
+# 客户端密钥与用量账本（注：usage --range all 仅查询保留期内明细；客户端终身预算由归档列永久守恒）
 tea-ai key create <name> --role user --allow-model "group/*" --alias "fast=group/coding" --day-tokens 200000 --day-usd 5.0
 tea-ai key list
 tea-ai key limit <id> --day-usd 10.0
 tea-ai key revoke <id>
 tea-ai usage --range 24h
+tea-ai usage prune [--older-than 90d] [--dry-run]
 
 # 守护进程与实时观测
-tea-ai daemon start | status | reload | restart | stop
+tea-ai daemon start | status | reload | restart | stop | logs [--lines 50] [--follow]
 tea-ai top [--once] [--json]
 tea-ai models [refresh]
 tea-ai doctor
@@ -185,7 +190,7 @@ make ci
 
 `make ci` 串联执行 `go vet`、`golangci-lint`（`bodyclose`/`exhaustive`/`staticcheck`/`errcheck`）、macOS/Linux/Windows 零 CGO 编译与测试编译、`go test -race -count=1 ./...`、Node.js 扩展与 5 平台 npm 打包测试、8 组 Fuzz 烟测、`tea-guard check --all` & `tea-guard test`（全部架构分层与安全原语门禁，零错误零警告）以及 `gitleaks` 密钥扫描。
 
-详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)；安全漏洞报告方式见 [SECURITY.md](./SECURITY.md)。
+详细架构边界与审查标准见 [CONTRACT.md](./CONTRACT.md) 与 [REVIEW.md](./REVIEW.md)；版本变更见 [CHANGELOG.md](./CHANGELOG.md)；安全漏洞报告方式见 [SECURITY.md](./SECURITY.md)。
 
 ## 开源协议
 

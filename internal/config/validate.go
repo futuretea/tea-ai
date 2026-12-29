@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -53,28 +52,6 @@ func IsLoopbackEndpoint(rawURL string) bool {
 // IsLoopbackHost reports whether host is localhost or a loopback IP.
 func IsLoopbackHost(host string) bool {
 	return foundation.IsLoopbackHost(host)
-}
-
-func validateServerConfig(sc ServerConfig) error {
-	if listen := strings.TrimSpace(sc.Listen); listen != "" {
-		host, _, err := net.SplitHostPort(listen)
-		if err != nil {
-			return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("invalid server.listen %q: %v", listen, err))
-		}
-		if !IsLoopbackHost(host) && !sc.AllowRemote {
-			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "non-loopback server.listen requires explicit server.allow_remote: true")
-		}
-	}
-	if sc.ManagementSecret != "" {
-		ref, err := ParseKeyRef(sc.ManagementSecret)
-		if err != nil {
-			return err
-		}
-		if ref.Kind == KeyRefNone {
-			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, "server.management_secret cannot be 'none' (use ${ENV_VAR} or vault:<id>)")
-		}
-	}
-	return validateTrustedProxies(sc.TrustedProxies)
 }
 
 // ParseTrustedProxyPrefix parses and canonicalizes a server.trusted_proxies

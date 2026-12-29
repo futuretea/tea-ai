@@ -347,17 +347,18 @@ func EnsureDetached(ctx context.Context, opts SpawnOptions) (*HealthStatus, bool
 	if health, _, err := Probe(ctx, opts.HomeDir); err == nil {
 		return health, false, nil
 	}
+	spawnStart := time.Now().UTC()
 	if err := spawnDetachedProcess(opts); err != nil {
 		return nil, false, err
 	}
-	health, err := waitHealthy(ctx, opts.HomeDir, startWaitBudget)
+	health, err := waitHealthy(ctx, opts.HomeDir, startWaitBudget, spawnStart)
 	if err != nil {
 		return nil, false, err
 	}
 	return health, true, nil
 }
 
-func waitHealthy(ctx context.Context, homeDir string, budget time.Duration) (*HealthStatus, error) {
+func waitHealthy(ctx context.Context, homeDir string, budget time.Duration, spawnStart time.Time) (*HealthStatus, error) {
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		if health, _, err := Probe(ctx, homeDir); err == nil {
@@ -369,5 +370,10 @@ func waitHealthy(ctx context.Context, homeDir string, budget time.Duration) (*He
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, "detached daemon did not become healthy before timeout")
+	msg := "detached daemon did not become healthy before timeout"
+	if clue := latestStartupLogHint(homeDir, spawnStart); clue != "" {
+		msg = fmt.Sprintf("%s (recent log: %s)", msg, clue)
+	}
+	return nil, foundation.NewError(foundation.ExitDaemon, foundation.CategoryDaemon, msg).
+		WithHint(fmt.Sprintf("Inspect logs via `tea-ai daemon logs` or %s", paths.LogPath(homeDir)))
 }

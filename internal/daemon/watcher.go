@@ -21,10 +21,12 @@ const (
 // 0-byte truncation protection, and SHA-256 content dedup). Invalid reloads
 // never overwrite the live Snapshot.
 type ConfigWatcher struct {
-	path         string
-	pollInterval time.Duration
-	debounce     time.Duration
-	applyFn      func(*config.Config) error
+	path            string
+	pollInterval    time.Duration
+	debounce        time.Duration
+	applyFn         func(*config.Config) error
+	onReloadSuccess func()
+	onReloadError   func(error)
 
 	applyMu  sync.Mutex
 	lastETag string
@@ -35,10 +37,12 @@ type ConfigWatcher struct {
 }
 
 type WatcherOptions struct {
-	Path         string
-	PollInterval time.Duration
-	Debounce     time.Duration
-	Apply        func(*config.Config) error
+	Path            string
+	PollInterval    time.Duration
+	Debounce        time.Duration
+	Apply           func(*config.Config) error
+	OnReloadSuccess func()
+	OnReloadError   func(error)
 }
 
 func StartConfigWatcher(opts WatcherOptions) *ConfigWatcher {
@@ -51,12 +55,14 @@ func StartConfigWatcher(opts WatcherOptions) *ConfigWatcher {
 		deb = defaultWatchDebounce
 	}
 	w := &ConfigWatcher{
-		path:         opts.Path,
-		pollInterval: poll,
-		debounce:     deb,
-		applyFn:      opts.Apply,
-		stopCh:       make(chan struct{}),
-		doneCh:       make(chan struct{}),
+		path:            opts.Path,
+		pollInterval:    poll,
+		debounce:        deb,
+		applyFn:         opts.Apply,
+		onReloadSuccess: opts.OnReloadSuccess,
+		onReloadError:   opts.OnReloadError,
+		stopCh:          make(chan struct{}),
+		doneCh:          make(chan struct{}),
 	}
 	w.seedInitialETag()
 	go w.loop()
@@ -185,8 +191,21 @@ func (w *ConfigWatcher) loop() {
 		case <-debC:
 			debTimer = nil
 			debC = nil
-			_, _ = w.ReloadNow(false)
+			w.runWatchedReload()
 		}
+	}
+}
+
+func (w *ConfigWatcher) runWatchedReload() {
+	changed, err := w.ReloadNow(false)
+	if err != nil {
+		if w.onReloadError != nil {
+			w.onReloadError(err)
+		}
+		return
+	}
+	if changed && w.onReloadSuccess != nil {
+		w.onReloadSuccess()
 	}
 }
 
