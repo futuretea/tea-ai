@@ -1035,4 +1035,28 @@ func TestCLIProviderOutOfBoxAntiBanGuardrailsAndKeyLimitFlags(t *testing.T) {
 	if keys[2].MaxConcurrency != 2 || keys[2].MinIntervalMs != 0 {
 		t.Fatalf("k3 tri-state override (inherit conc=2, disable min_interval_ms=0) mismatch: %+v", keys[2])
 	}
+
+	// 4. Optional 5h/24h quota guard and uTLS fingerprint flags on provider add & provider key add.
+	subJSON := run("provider", "add", "subguard", "--preset", "deepseek", "--api-key-env", "SUB_K1",
+		"--max-5h-requests", "80", "--max-rpd", "300", "--max-day-tokens", "250000", "--tls-fingerprint", "chrome", "--json")
+	if !strings.Contains(subJSON, `"max_5h_requests": 80`) || !strings.Contains(subJSON, `"tls_fingerprint": "chrome"`) {
+		t.Fatalf("provider add quota/tls JSON mismatch: %s", subJSON)
+	}
+	run("provider", "key", "add", "subguard", "k2", "--api-key-env", "SUB_K2",
+		"--max-5h-requests", "40", "--max-rpd", "0", "--max-day-tokens", "100000", "--tls-fingerprint", "firefox", "--json")
+
+	var badOut, badErr bytes.Buffer
+	if badCode := cli.Run(context.Background(), []string{"provider", "add", "badtls", "--preset", "openai", "--api-key-env", "K", "--tls-fingerprint", "bogus"}, cli.IO{Stdout: &badOut, Stderr: &badErr, Getenv: getenv}); badCode != foundation.ExitUsage {
+		t.Fatalf("invalid --tls-fingerprint exit=%d, want ExitUsage", badCode)
+	}
+
+	cfg2, err := config.LoadFile(filepath.Join(home, "config.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile after subguard: %v", err)
+	}
+	subKeys := cfg2.Providers["subguard"].Effective().EffectiveKeys()
+	if len(subKeys) != 2 || subKeys[0].Max5hRequests != 80 || subKeys[0].TLSFingerprint != "chrome" ||
+		subKeys[1].Max5hRequests != 40 || subKeys[1].MaxRPD != 0 || subKeys[1].MaxDayTokens != 100000 || subKeys[1].TLSFingerprint != "firefox" {
+		t.Fatalf("subguard persisted keys mismatch: %+v", subKeys)
+	}
 }

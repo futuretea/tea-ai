@@ -28,11 +28,14 @@ type Candidate struct {
 	Priority         int
 	ProxyURL         string
 	DisableCooling   bool
-	MaxConcurrency   int
-	MaxRPM           int
-	AccountsAtOnce   int
-	MinIntervalMs    int
-	CostPerMTok      float64
+	MaxConcurrency        int
+	MaxRPM                int
+	AccountsAtOnce        int
+	MinIntervalMs         int
+	Max5hRequests, MaxRPD int
+	MaxDayTokens          int64
+	TLSFingerprint        string
+	CostPerMTok           float64
 	UpstreamProtocol protocol.Protocol
 	Provider         config.ProviderConfig
 }

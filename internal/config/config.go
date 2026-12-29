@@ -115,6 +115,10 @@ type KeyAccountConfig struct {
 	MaxConcurrency *int    `yaml:"max_concurrency,omitempty"`
 	MaxRPM         *int    `yaml:"max_rpm,omitempty"`
 	MinIntervalMs  *int    `yaml:"min_interval_ms,omitempty"`
+	Max5hRequests  *int    `yaml:"max_5h_requests,omitempty"`
+	MaxRPD         *int    `yaml:"max_rpd,omitempty"`
+	MaxDayTokens   *int64  `yaml:"max_day_tokens,omitempty"`
+	TLSFingerprint *string `yaml:"tls_fingerprint,omitempty"`
 }
 
 func (k KeyAccountConfig) IsEnabled() bool { return k.Enabled == nil || *k.Enabled }
@@ -130,6 +134,10 @@ type EffectiveKey struct {
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
 	MaxRPM         int    `json:"max_rpm,omitempty"`
 	MinIntervalMs  int    `json:"min_interval_ms,omitempty"`
+	Max5hRequests  int    `json:"max_5h_requests,omitempty"`
+	MaxRPD         int    `json:"max_rpd,omitempty"`
+	MaxDayTokens   int64  `json:"max_day_tokens,omitempty"`
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
 }
 
 // PayloadRulesConfig defines lightweight final outbound JSON body mutations.
@@ -157,6 +165,10 @@ type ProviderConfig struct {
 	MaxRPM                     int                      `yaml:"max_rpm,omitempty"`
 	AccountsAtOnce             int                      `yaml:"accounts_at_once,omitempty"`
 	MinIntervalMs              int                      `yaml:"min_interval_ms,omitempty"`
+	Max5hRequests              int                      `yaml:"max_5h_requests,omitempty"`
+	MaxRPD                     int                      `yaml:"max_rpd,omitempty"`
+	MaxDayTokens               int64                    `yaml:"max_day_tokens,omitempty"`
+	TLSFingerprint             string                   `yaml:"tls_fingerprint,omitempty"`
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
 	Headers                    map[string]string        `yaml:"headers,omitempty"`

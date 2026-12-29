@@ -69,6 +69,7 @@ type Handler struct {
 	proxyPool *ProxyPool
 	cooldown  *CooldownTracker
 	limiter   *UpstreamLimiter
+	quota     *UpstreamQuota
 	router    *Router
 	stats     *RoutingStats
 	affinity  *AffinityStore
@@ -90,20 +91,14 @@ func NewHandler(opts Options) *Handler {
 	}
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	h := &Handler{
-		opts:      opts,
-		startedAt: nowFn(),
-		nowFn:     nowFn,
-		cooldown:  NewCooldownTrackerWithPersistence(opts.CooldownPath, opts.Now, opts.FlushInterval),
-		limiter:   NewUpstreamLimiter(opts.Now),
-		router:    NewRouter(),
-		stats:     NewRoutingStats(nowFn),
-		affinity:  NewAffinityStore(opts.AffinityPath, nowFn, opts.FlushInterval),
-		budgets:   NewBudgetManager(opts.Store, nowFn),
-		events:    NewEventHub(),
-		inFlight:  NewInFlightTracker(),
-		wsCtx:     wsCtx,
-		wsCancel:  wsCancel,
-		mux:       http.NewServeMux(),
+		opts: opts, startedAt: nowFn(), nowFn: nowFn,
+		cooldown: NewCooldownTrackerWithPersistence(opts.CooldownPath, opts.Now, opts.FlushInterval),
+		limiter:  NewUpstreamLimiter(opts.Now),
+		quota:    NewUpstreamQuota(opts.Store, opts.Now),
+		router:   NewRouter(), stats: NewRoutingStats(nowFn),
+		affinity: NewAffinityStore(opts.AffinityPath, nowFn, opts.FlushInterval),
+		budgets:  NewBudgetManager(opts.Store, nowFn), events: NewEventHub(), inFlight: NewInFlightTracker(),
+		wsCtx: wsCtx, wsCancel: wsCancel, mux: http.NewServeMux(),
 	}
 	h.proxyPool = newGatewayProxyPool(opts.HTTPClient, func() time.Duration {
 		return resolveResponseHeaderTimeout(h.currentConfig())

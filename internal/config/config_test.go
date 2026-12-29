@@ -925,3 +925,62 @@ providers:
 		}
 	}
 }
+
+func TestUpstreamQuotaGuardsAndTLSFingerprintConfig(t *testing.T) {
+	raw := []byte(`version: 1
+providers:
+  sub:
+    preset: kimi-code
+    max_5h_requests: 50
+    max_rpd: 200
+    max_day_tokens: 500000
+    tls_fingerprint: chrome
+    keys:
+      - id: k1
+        api_key: ${K1}
+      - id: k2
+        api_key: ${K2}
+        max_5h_requests: 0
+        max_rpd: 100
+        max_day_tokens: 0
+        tls_fingerprint: none
+`)
+	cfg, err := config.DecodeBytes(raw)
+	if err != nil {
+		t.Fatalf("DecodeBytes: %v", err)
+	}
+	eff := cfg.Providers["sub"].Effective()
+	keys := eff.EffectiveKeys()
+	if len(keys) != 2 {
+		t.Fatalf("keys = %+v, want 2", keys)
+	}
+	if keys[0].Max5hRequests != 50 || keys[0].MaxRPD != 200 || keys[0].MaxDayTokens != 500000 || keys[0].TLSFingerprint != "chrome" {
+		t.Fatalf("k1 inherited quota/tls mismatch: %+v", keys[0])
+	}
+	if keys[1].Max5hRequests != 0 || keys[1].MaxRPD != 100 || keys[1].MaxDayTokens != 0 || keys[1].TLSFingerprint != "none" {
+		t.Fatalf("k2 tri-state override mismatch: %+v", keys[1])
+	}
+
+	// Coding Plan preset must keep 5h/24h soft quota guards off (0) by default.
+	defCfg, err := config.DecodeBytes([]byte("version: 1\nproviders:\n  kimi-code:\n    preset: kimi-code\n    api_key: ${K}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defEff := defCfg.Providers["kimi-code"].Effective()
+	if defEff.Max5hRequests != 0 || defEff.MaxRPD != 0 || defEff.MaxDayTokens != 0 || defEff.TLSFingerprint != "" {
+		t.Fatalf("coding plan preset should default quota/tls to off: %+v", defEff)
+	}
+
+	for _, bad := range []string{
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    max_5h_requests: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    max_rpd: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    max_day_tokens: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    tls_fingerprint: bogus\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    keys:\n      - id: k1\n        api_key: ${K}\n        tls_fingerprint: bogus\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    keys:\n      - id: k1\n        api_key: ${K}\n        max_day_tokens: -10\n",
+	} {
+		if _, err := config.DecodeBytes([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid quota/tls config to be rejected:\n%s", bad)
+		}
+	}
+}

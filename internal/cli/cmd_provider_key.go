@@ -46,11 +46,19 @@ type providerKeyAddOpts struct {
 	maxRPM         int
 	minIntervalSet bool
 	minIntervalMs  int
+	max5hSet       bool
+	max5hRequests  int
+	maxRPDSet      bool
+	maxRPD         int
+	maxDayTokSet   bool
+	maxDayTokens   int64
+	tlsFPSet       bool
+	tlsFingerprint string
 }
 
 func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 	if len(args) < 2 || strings.HasPrefix(args[0], "-") || strings.HasPrefix(args[1], "-") {
-		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env VAR|--no-auth] [--weight N] [--priority N] [--proxy-url URL] [--max-concurrency N] [--max-rpm N] [--min-interval-ms MS]")
+		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env VAR|--no-auth] [--weight N] [--priority N] [--proxy-url URL] [--tls-fingerprint P] [--max-concurrency N] [--max-rpm N] [--min-interval-ms MS] [--max-5h-requests N] [--max-rpd N] [--max-day-tokens N]")
 	}
 	opts := providerKeyAddOpts{
 		providerID: strings.ToLower(strings.TrimSpace(args[0])),
@@ -64,10 +72,14 @@ func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 	fs.IntVar(&opts.weight, "weight", 0, "smooth WRR weight (default 1)")
 	fs.IntVar(&opts.priority, "priority", 0, "override provider priority tier")
 	fs.StringVar(&opts.proxyURL, "proxy-url", "", "override provider proxy_url (or 'direct')")
+	fs.StringVar(&opts.tlsFingerprint, "tls-fingerprint", "", "override provider tls_fingerprint (chrome|firefox|safari|ios|edge|random|none)")
 	fs.BoolVar(&opts.disableCooling, "disable-cooling", false, "override provider disable_cooling")
 	fs.IntVar(&opts.maxConcurrency, "max-concurrency", 0, "override provider max_concurrency (0 disables)")
 	fs.IntVar(&opts.maxRPM, "max-rpm", 0, "override provider max_rpm (0 disables)")
 	fs.IntVar(&opts.minIntervalMs, "min-interval-ms", 0, "override provider min_interval_ms (0 disables)")
+	fs.IntVar(&opts.max5hRequests, "max-5h-requests", 0, "override provider max_5h_requests (0 disables)")
+	fs.IntVar(&opts.maxRPD, "max-rpd", 0, "override provider max_rpd (0 disables)")
+	fs.Int64Var(&opts.maxDayTokens, "max-day-tokens", 0, "override provider max_day_tokens (0 disables)")
 	if err := fs.Parse(args[2:]); err != nil {
 		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
 	}
@@ -76,19 +88,20 @@ func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 }
 
 func markVisitedProviderKeyFlag(opts *providerKeyAddOpts, name string) {
-	switch name {
-	case "priority":
-		opts.prioritySet = true
-	case "proxy-url":
-		opts.proxySet = true
-	case "disable-cooling":
-		opts.disableSet = true
-	case "max-concurrency":
-		opts.maxConcSet = true
-	case "max-rpm":
-		opts.maxRPMSet = true
-	case "min-interval-ms":
-		opts.minIntervalSet = true
+	visited := map[string]*bool{
+		"priority":        &opts.prioritySet,
+		"proxy-url":       &opts.proxySet,
+		"tls-fingerprint": &opts.tlsFPSet,
+		"disable-cooling": &opts.disableSet,
+		"max-concurrency": &opts.maxConcSet,
+		"max-rpm":         &opts.maxRPMSet,
+		"min-interval-ms": &opts.minIntervalSet,
+		"max-5h-requests": &opts.max5hSet,
+		"max-rpd":         &opts.maxRPDSet,
+		"max-day-tokens":  &opts.maxDayTokSet,
+	}
+	if ptr := visited[name]; ptr != nil {
+		*ptr = true
 	}
 }
 
@@ -148,36 +161,27 @@ func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg 
 
 func buildKeySlotConfig(opts providerKeyAddOpts, keyRef string) config.KeyAccountConfig {
 	slot := config.KeyAccountConfig{
-		ID:     opts.keyID,
-		APIKey: keyRef,
-		Weight: opts.weight,
-	}
-	if opts.prioritySet {
-		p := opts.priority
-		slot.Priority = &p
-	}
-	if opts.proxySet {
-		u := opts.proxyURL
-		slot.ProxyURL = &u
-	}
-	if opts.disableSet {
-		d := opts.disableCooling
-		slot.DisableCooling = &d
-	}
-	if opts.maxConcSet {
-		c := opts.maxConcurrency
-		slot.MaxConcurrency = &c
-	}
-	if opts.maxRPMSet {
-		r := opts.maxRPM
-		slot.MaxRPM = &r
-	}
-	if opts.minIntervalSet {
-		m := opts.minIntervalMs
-		slot.MinIntervalMs = &m
+		ID:             opts.keyID,
+		APIKey:         keyRef,
+		Weight:         opts.weight,
+		Priority:       optIntPtr(opts.prioritySet, opts.priority),
+		ProxyURL:       optStringPtr(opts.proxySet, opts.proxyURL),
+		TLSFingerprint: optStringPtr(opts.tlsFPSet, strings.TrimSpace(opts.tlsFingerprint)),
+		DisableCooling: optBoolPtr(opts.disableSet, opts.disableCooling),
+		MaxConcurrency: optIntPtr(opts.maxConcSet, opts.maxConcurrency),
+		MaxRPM:         optIntPtr(opts.maxRPMSet, opts.maxRPM),
+		MinIntervalMs:  optIntPtr(opts.minIntervalSet, opts.minIntervalMs),
+		Max5hRequests:  optIntPtr(opts.max5hSet, opts.max5hRequests),
+		MaxRPD:         optIntPtr(opts.maxRPDSet, opts.maxRPD),
+		MaxDayTokens:   optInt64Ptr(opts.maxDayTokSet, opts.maxDayTokens),
 	}
 	return slot
 }
+
+func optIntPtr(set bool, v int) *int          { if !set { return nil }; return &v }
+func optInt64Ptr(set bool, v int64) *int64    { if !set { return nil }; return &v }
+func optBoolPtr(set bool, v bool) *bool       { if !set { return nil }; return &v }
+func optStringPtr(set bool, v string) *string { if !set { return nil }; return &v }
 
 func upsertKeySlot(slots []config.KeyAccountConfig, slot config.KeyAccountConfig) []config.KeyAccountConfig {
 	for i := range slots {

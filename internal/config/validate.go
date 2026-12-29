@@ -165,6 +165,9 @@ func ValidateProvider(id string, p ProviderConfig) error {
 	if err := validateProxyURL(id, p.ProxyURL); err != nil {
 		return err
 	}
+	if err := validateTLSFingerprint(id, p.TLSFingerprint); err != nil {
+		return err
+	}
 	if err := validateAuthHeaderMode(id, p.AuthHeader); err != nil {
 		return err
 	}
@@ -229,12 +232,42 @@ func validateKeySlot(providerID string, k KeyAccountConfig, seen map[string]stru
 			return false, err
 		}
 	}
+	if k.TLSFingerprint != nil {
+		if err := validateTLSFingerprint(providerID+"/"+k.ID, *k.TLSFingerprint); err != nil {
+			return false, err
+		}
+	}
 	return ref.Kind == KeyRefNone, nil
 }
 
+func validateTLSFingerprint(scope, raw string) error {
+	if _, err := foundation.ParseTLSFingerprint(raw); err != nil {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("%q %s", scope, err.Error()))
+	}
+	return nil
+}
+
+func hasNegativeInt(vals ...int) bool {
+	for _, v := range vals {
+		if v < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNegativeIntPtr(ptrs ...*int) bool {
+	for _, p := range ptrs {
+		if p != nil && *p < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func validateProviderLimits(id string, p ProviderConfig) error {
-	if p.MaxConcurrency < 0 || p.MaxRPM < 0 || p.AccountsAtOnce < 0 || p.MinIntervalMs < 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q max_concurrency, max_rpm, accounts_at_once, and min_interval_ms must be non-negative", id))
+	if hasNegativeInt(p.MaxConcurrency, p.MaxRPM, p.AccountsAtOnce, p.MinIntervalMs, p.Max5hRequests, p.MaxRPD) || p.MaxDayTokens < 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q rate and quota limits must be non-negative", id))
 	}
 	return nil
 }
@@ -243,10 +276,8 @@ func validateKeyLimits(providerID string, k KeyAccountConfig) error {
 	if k.Weight < 0 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q weight must be non-negative", providerID, k.ID))
 	}
-	if (k.MaxConcurrency != nil && *k.MaxConcurrency < 0) ||
-		(k.MaxRPM != nil && *k.MaxRPM < 0) ||
-		(k.MinIntervalMs != nil && *k.MinIntervalMs < 0) {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q max_concurrency, max_rpm, and min_interval_ms must be non-negative", providerID, k.ID))
+	if hasNegativeIntPtr(k.MaxConcurrency, k.MaxRPM, k.MinIntervalMs, k.Max5hRequests, k.MaxRPD) || (k.MaxDayTokens != nil && *k.MaxDayTokens < 0) {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q rate and quota limits must be non-negative", providerID, k.ID))
 	}
 	return nil
 }

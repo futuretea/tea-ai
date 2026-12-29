@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -79,7 +78,7 @@ func (h *Handler) serveResponsesWebSocket(ctx context.Context, r *http.Request, 
 		h.failWSClient(ctx, clientConn, errType, errMsg)
 		return
 	}
-	dialed, ok := h.dialResponsesUpstreamWS(ctx, r, cfg, route, firstFrame, signals, ordered, clientConn)
+	dialed, ok := h.dialResponsesUpstreamWS(ctx, r, cfg, route, firstFrame, signals, ordered, initEstTok, clientConn)
 	if !ok {
 		return
 	}
@@ -93,7 +92,7 @@ func (h *Handler) serveResponsesWebSocket(ctx context.Context, r *http.Request, 
 	})
 	sess := &wsTurnSession{
 		h: h, cfg: cfg, caller: caller, route: route, sessionID: sessionID, dialed: dialed,
-		initResv: initResv, initEstTok: initEstTok, initEstUSD: initEstUSD,
+		initResv: initResv, initQuotaResv: dialed.quotaResv, initEstTok: initEstTok, initEstUSD: initEstUSD,
 	}
 	initHandedOff = true
 	defer sess.settleAbandoned()
@@ -121,67 +120,56 @@ type dialedWSUpstream struct {
 	cand                       Candidate
 	spec                       protocol.TargetSpec
 	lease                      *CapacityLease
+	quotaResv                  *QuotaReservation
 	seq                        uint64
 	hadFailover, failoverQuota bool
 	failoverCount              int
 }
 
-func (h *Handler) dialResponsesUpstreamWS(ctx context.Context, r *http.Request, cfg *config.Config, route resolvedRoute, firstFrame []byte, signals protocol.InboundSignals, ordered []Candidate, clientConn *websocket.Conn) (dialedWSUpstream, bool) {
+func (h *Handler) dialResponsesUpstreamWS(ctx context.Context, r *http.Request, cfg *config.Config, route resolvedRoute, firstFrame []byte, signals protocol.InboundSignals, ordered []Candidate, estTokens int64, clientConn *websocket.Conn) (dialedWSUpstream, bool) {
 	inReq := inboundRequest{Proto: protocol.ProtoOpenAIResponses, Body: firstFrame, Suffix: "/responses", RawQuery: r.URL.RawQuery, RewriteBody: true, Signals: signals}
 	attempted, skipped := make(map[string]struct{}, len(ordered)), make(map[string]struct{})
 	queueTimeout := resolveQueueTimeout(cfg)
 	var hadFailover, failoverQuota bool
 
-	for attempts := 0; ; attempts++ {
+	for attempts := 0; ; {
 		remaining := filterViableCandidates(ordered, attempted, skipped)
 		if len(remaining) == 0 {
 			h.failWSClient(ctx, clientConn, "upstream_error", "all upstream WebSocket candidates failed")
 			return dialedWSUpstream{}, false
 		}
-		cand, lease, _, capErr := h.limiter.Acquire(ctx, remaining, queueTimeout)
-		if capErr != nil {
-			if errors.Is(capErr, ErrUpstreamCapacity) {
-				h.failWSClient(ctx, clientConn, "upstream_capacity_limit", ErrUpstreamCapacity.Error())
-			}
+		cand, lease, qResv, stop := h.acquireWSCandidate(ctx, remaining, attempted, estTokens, queueTimeout, clientConn)
+		if stop {
 			return dialedWSUpstream{}, false
 		}
-		attempted[cand.ID] = struct{}{}
-		upConn, spec, seq, dec, err := h.tryDialOneWS(ctx, r, cfg, cand, inReq, route.ThinkingOverride)
-		if err == nil {
-			return dialedWSUpstream{conn: upConn, cand: cand, spec: spec, lease: lease, seq: seq, hadFailover: hadFailover, failoverQuota: failoverQuota, failoverCount: attempts}, true
+		if cand.ID == "" {
+			continue
 		}
+		attempted[cand.ID] = struct{}{}
+		upConn, spec, seq, dec, err := h.tryDialOneWS(ctx, r, cfg, cand, inReq, route.ThinkingOverride, qResv)
+		if err == nil {
+			return dialedWSUpstream{conn: upConn, cand: cand, spec: spec, lease: lease, quotaResv: qResv, seq: seq, hadFailover: hadFailover, failoverQuota: failoverQuota, failoverCount: attempts}, true
+		}
+		qResv.Settle(false, 0)
 		lease.Release()
-		if !h.shouldContinueWSDial(ctx, clientConn, ordered, attempted, skipped, cand, dec, err) {
+		attempts++
+		if !h.shouldContinueWSDial(ctx, clientConn, ordered, attempted, skipped, estTokens, cand, dec, err) {
 			return dialedWSUpstream{}, false
 		}
 		hadFailover, failoverQuota = true, failoverQuota || dec.IsQuotaOrAuth
 	}
 }
 
-func (h *Handler) shouldContinueWSDial(ctx context.Context, clientConn *websocket.Conn, ordered []Candidate, attempted, skipped map[string]struct{}, cand Candidate, dec FailureDecision, err error) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	if dec.SkipSameProvider {
-		skipped[cand.ProviderID] = struct{}{}
-	}
-	if dec.ShouldContinue() && len(filterViableCandidates(ordered, attempted, skipped)) > 0 {
-		return true
-	}
-	h.failWSClient(ctx, clientConn, "upstream_error", fmt.Sprintf("upstream WebSocket handshake failed: %s", h.cleanError(err)))
-	return false
-}
-
-func (h *Handler) tryDialOneWS(ctx context.Context, r *http.Request, cfg *config.Config, cand Candidate, inReq inboundRequest, thinking *protocol.ThinkingSpec) (*websocket.Conn, protocol.TargetSpec, uint64, FailureDecision, error) {
+func (h *Handler) tryDialOneWS(ctx context.Context, r *http.Request, cfg *config.Config, cand Candidate, inReq inboundRequest, thinking *protocol.ThinkingSpec, qResv *QuotaReservation) (*websocket.Conn, protocol.TargetSpec, uint64, FailureDecision, error) {
 	seq := h.cooldown.NextSeq()
 	spec, err := h.buildTargetSpec(cand, inReq, thinking)
 	if err != nil {
 		return nil, protocol.TargetSpec{}, seq, h.classifyWSSpecError(cand, seq, cfg.Routing, err), err
 	}
 	h.stats.MarkProbed(cand.ID)
-	client, err := h.proxyPool.ClientForScope(cand.ProxyURL, cand.ProviderID+"/"+cand.KeyID)
+	client, err := h.proxyPool.ClientForProfile(cand.ProxyURL, cand.ProviderID+"/"+cand.KeyID, cand.TLSFingerprint)
 	if err != nil {
-		dec := ClassifyTransportError("invalid_proxy_url")
+		dec := ClassifyTransportError(clientProfileFailureReason(err))
 		h.recordCandidateCooldown(cand, seq, dec, cfg.Routing)
 		return nil, spec, seq, dec, err
 	}
@@ -189,45 +177,41 @@ func (h *Handler) tryDialOneWS(ctx context.Context, r *http.Request, cfg *config
 	if err == nil {
 		return upConn, spec, seq, FailureDecision{}, nil
 	}
+	qResv.Settle(!errors.Is(err, protocol.ErrInvalidRequest), 0)
 	dec := h.classifyWSDialError(hs, cfg.Routing, err)
 	h.recordCandidateCooldown(cand, seq, dec, cfg.Routing)
 	return nil, spec, seq, dec, err
 }
 
-func (h *Handler) failWSClient(ctx context.Context, clientConn *websocket.Conn, errType, msg string) {
-	wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	_ = protocol.WriteWebSocketError(wCtx, clientConn, errType, msg)
-	_ = clientConn.CloseNow()
-}
-
 type wsTurnSession struct {
-	mu                     sync.Mutex
-	h                      *Handler
-	cfg                    *config.Config
-	caller                 *CallerIdentity
-	route                  resolvedRoute
-	sessionID              string
-	dialed                 dialedWSUpstream
-	initResv, resv         *BudgetReservation
-	initEstTok, estTokens  int64
-	initEstUSD, estUSD     float64
-	active                 bool
-	turnModel              string
-	turnSeq                uint64
-	sniffer                *protocol.UsageSniffer
-	turnStart              time.Time
+	mu                       sync.Mutex
+	h                        *Handler
+	cfg                      *config.Config
+	caller                   *CallerIdentity
+	route                    resolvedRoute
+	sessionID                string
+	dialed                   dialedWSUpstream
+	initResv, resv           *BudgetReservation
+	initQuotaResv, quotaResv *QuotaReservation
+	initEstTok, estTokens    int64
+	initEstUSD, estUSD       float64
+	active                   bool
+	turnModel                string
+	turnSeq                  uint64
+	sniffer                  *protocol.UsageSniffer
+	turnStart                time.Time
 }
 
 type wsTurnSnapshot struct {
-	resv      *BudgetReservation
-	modelID   string
-	seq       uint64
-	estTokens int64
-	estUSD    float64
-	usage     protocol.Usage
-	duration  time.Duration
-	errBody   []byte
+	resv             *BudgetReservation
+	quotaResv        *QuotaReservation
+	modelID          string
+	seq              uint64
+	estTokens        int64
+	estUSD           float64
+	usage            protocol.Usage
+	duration         time.Duration
+	errBody          []byte
 }
 
 func (s *wsTurnSession) onClientText(relayCtx context.Context, frame []byte, isFirst bool) ([]byte, string, string, error) {
@@ -255,13 +239,14 @@ func (s *wsTurnSession) onClientText(relayCtx context.Context, frame []byte, isF
 }
 
 func (s *wsTurnSession) commitClientTurn(relayCtx context.Context, frame []byte, upstreamModel string, isFirst bool) (string, string, error) {
-	resv, estTok, estUSD, rejectType, rejectMsg := s.reserveTurnBudget(frame, upstreamModel, isFirst)
+	resv, qResv, estTok, estUSD, rejectType, rejectMsg := s.reserveTurnBudgetAndQuota(frame, upstreamModel, isFirst)
 	if rejectMsg != "" {
 		return rejectType, rejectMsg, nil
 	}
 	if !isFirst {
 		if rejectType, rejectMsg, err := s.acquireNextTurnRPM(relayCtx); err != nil || rejectMsg != "" {
 			s.h.budgets.Settle(resv, 0, 0)
+			qResv.Settle(false, 0)
 			return rejectType, rejectMsg, err
 		}
 	}
@@ -269,8 +254,9 @@ func (s *wsTurnSession) commitClientTurn(relayCtx context.Context, frame []byte,
 	if !isFirst {
 		turnSeq = s.h.cooldown.NextSeq()
 	}
-	if !s.activateTurn(upstreamModel, turnSeq, resv, estTok, estUSD) {
+	if !s.activateTurn(upstreamModel, turnSeq, resv, qResv, estTok, estUSD) {
 		s.h.budgets.Settle(resv, 0, 0)
+		qResv.Settle(false, 0)
 		return "concurrent_turn_unsupported", "a response is already in progress on this WebSocket connection", nil
 	}
 	return "", "", nil
@@ -293,26 +279,36 @@ func (s *wsTurnSession) acquireNextTurnRPM(relayCtx context.Context) (string, st
 	return "", "", nil
 }
 
-func (s *wsTurnSession) reserveTurnBudget(frame []byte, upstreamModel string, isFirst bool) (*BudgetReservation, int64, float64, string, string) {
+func (s *wsTurnSession) reserveTurnBudgetAndQuota(frame []byte, upstreamModel string, isFirst bool) (*BudgetReservation, *QuotaReservation, int64, float64, string, string) {
 	if isFirst {
 		s.mu.Lock()
-		resv, estTok, estUSD := s.initResv, s.initEstTok, s.initEstUSD
-		s.initResv = nil
+		resv, qResv, estTok, estUSD := s.initResv, s.initQuotaResv, s.initEstTok, s.initEstUSD
+		s.initResv, s.initQuotaResv = nil, nil
 		s.mu.Unlock()
-		return resv, estTok, estUSD, "", ""
+		return resv, qResv, estTok, estUSD, "", ""
 	}
 	turnCand := s.dialed.cand
 	turnCand.ModelID = upstreamModel
-	return s.h.budgets.reserveForFrame(s.caller, frame, []Candidate{turnCand})
+	resv, estTok, estUSD, rejType, rejMsg := s.h.budgets.reserveForFrame(s.caller, frame, []Candidate{turnCand})
+	if rejMsg != "" {
+		return nil, nil, 0, 0, rejType, rejMsg
+	}
+	qResv, qWait, qReason, qErr := s.h.quota.ReserveOne(turnCand, estTok)
+	if qErr != nil {
+		s.h.budgets.Settle(resv, 0, 0)
+		errType, errMsg := quotaGuardWSError(qWait, qReason, qErr)
+		return nil, nil, 0, 0, errType, errMsg
+	}
+	return resv, qResv, estTok, estUSD, "", ""
 }
 
-func (s *wsTurnSession) activateTurn(upstreamModel string, seq uint64, resv *BudgetReservation, estTok int64, estUSD float64) bool {
+func (s *wsTurnSession) activateTurn(upstreamModel string, seq uint64, resv *BudgetReservation, qResv *QuotaReservation, estTok int64, estUSD float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active {
 		return false
 	}
-	s.active, s.turnModel, s.turnSeq, s.resv, s.estTokens, s.estUSD = true, upstreamModel, seq, resv, estTok, estUSD
+	s.active, s.turnModel, s.turnSeq, s.resv, s.quotaResv, s.estTokens, s.estUSD = true, upstreamModel, seq, resv, qResv, estTok, estUSD
 	s.sniffer, s.turnStart = protocol.NewUsageSniffer(protocol.ProtoOpenAIResponses), s.h.nowFn()
 	return true
 }
@@ -349,8 +345,8 @@ func (s *wsTurnSession) popActiveTurnLocked() (wsTurnSnapshot, bool) {
 	if modelID == "" {
 		modelID = s.dialed.cand.ModelID
 	}
-	snap := wsTurnSnapshot{resv: s.resv, modelID: modelID, seq: s.turnSeq, estTokens: s.estTokens, estUSD: s.estUSD, usage: s.sniffer.Usage(), duration: s.h.nowFn().Sub(s.turnStart)}
-	s.resv = nil
+	snap := wsTurnSnapshot{resv: s.resv, quotaResv: s.quotaResv, modelID: modelID, seq: s.turnSeq, estTokens: s.estTokens, estUSD: s.estUSD, usage: s.sniffer.Usage(), duration: s.h.nowFn().Sub(s.turnStart)}
+	s.resv, s.quotaResv = nil, nil
 	return snap, true
 }
 
@@ -364,13 +360,15 @@ func (s *wsTurnSession) settleCompletedTurn(snap wsTurnSnapshot, succeeded bool,
 	if !succeeded {
 		dec := s.h.classifyInlineStreamFailure(snap.errBody, failReason, s.cfg.Routing)
 		s.h.recordCandidateCooldown(cand, snap.seq, dec, s.cfg.Routing)
-		s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, dec, s.dialed.failoverCount)
+		s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{Result: res}, dec, s.dialed.failoverCount, true)
+		snap.quotaResv.Settle(true, totalTokens)
 		return
 	}
 	s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, snap.seq)
 	s.h.stats.RecordObservation(cand.ID, totalTokens, snap.duration)
 	s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, snap.usage, s.dialed.hadFailover, s.dialed.failoverQuota)
-	s.h.recordSuccessUsage(s.caller, cand, protocol.ProtoOpenAIResponses, res, costUSD, s.dialed.failoverCount)
+	s.h.recordSuccessUsage(s.caller, cand, protocol.ProtoOpenAIResponses, res, costUSD, s.dialed.failoverCount, true)
+	snap.quotaResv.Settle(true, totalTokens)
 	if s.h.opts.OnResult != nil {
 		s.h.opts.OnResult(cand.ProviderID, cand.ModelID, res)
 	}
@@ -378,20 +376,23 @@ func (s *wsTurnSession) settleCompletedTurn(snap wsTurnSnapshot, succeeded bool,
 
 func (s *wsTurnSession) settleAbandoned() {
 	s.mu.Lock()
-	unusedInit := s.initResv
-	s.initResv = nil
+	unusedInit, unusedQuota := s.initResv, s.initQuotaResv
+	s.initResv, s.initQuotaResv = nil, nil
 	snap, ok := s.popActiveTurnLocked()
 	s.mu.Unlock()
 	if unusedInit != nil {
 		s.h.budgets.Settle(unusedInit, 0, 0)
 	}
+	unusedQuota.Settle(false, 0)
 	if !ok {
 		return
 	}
-	s.h.budgets.Settle(snap.resv, max(usageTokens(snap.usage), snap.estTokens), maxFloat(ComputeActualCostUSD(snap.modelID, s.dialed.cand.Provider, snap.usage), snap.estUSD))
+	actualTok := max(usageTokens(snap.usage), snap.estTokens)
+	s.h.budgets.Settle(snap.resv, actualTok, maxFloat(ComputeActualCostUSD(snap.modelID, s.dialed.cand.Provider, snap.usage), snap.estUSD))
 	cand := s.dialed.cand
 	cand.ModelID = snap.modelID
 	s.h.recordFailedUsage(s.caller, cand, protocol.ProtoOpenAIResponses, protocol.AttemptOutcome{
 		Result: protocol.Result{StatusCode: http.StatusSwitchingProtocols, Streamed: true, Usage: snap.usage, Duration: snap.duration},
-	}, FailureDecision{Reason: "ws_abandoned"}, s.dialed.failoverCount)
+	}, FailureDecision{Reason: "ws_abandoned"}, s.dialed.failoverCount, true)
+	snap.quotaResv.Settle(true, actualTok)
 }

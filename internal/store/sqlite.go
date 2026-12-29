@@ -151,6 +151,7 @@ func initSchema(db *sql.DB) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_usage_client_ts ON usage_events(client_key_id, ts DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_usage_upstream_ts ON usage_events(provider, key_id, ts DESC);`,
 		`CREATE TABLE IF NOT EXISTS client_keys (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,

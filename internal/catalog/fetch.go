@@ -17,7 +17,7 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.clientPool.ClientForScope(effectiveCatalogProxyURL(p), effectiveCatalogTransportScope(id, p))
+	client, err := s.clientPool.ClientForProfile(effectiveCatalogProxyURL(p), effectiveCatalogTransportScope(id, p), effectiveCatalogTLSFingerprint(p))
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +160,13 @@ func effectiveCatalogTransportScope(providerID string, p config.ProviderConfig) 
 		return providerID + "/" + keys[0].ID
 	}
 	return providerID + "/default"
+}
+
+func effectiveCatalogTLSFingerprint(p config.ProviderConfig) string {
+	if keys := p.EffectiveKeys(); len(keys) > 0 {
+		return strings.TrimSpace(keys[0].TLSFingerprint)
+	}
+	return strings.TrimSpace(p.TLSFingerprint)
 }
 
 // CloseIdleConnections releases idle upstream sockets across default and proxy clients.

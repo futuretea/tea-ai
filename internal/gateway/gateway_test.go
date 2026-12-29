@@ -2945,3 +2945,359 @@ func TestWSIncompleteNoCooldownTurn2SeqAfterResetAndAbruptSSEBan(t *testing.T) {
 		t.Fatalf("abrupt SSE TOS_VIOLATION did not quarantine account: code=%d hits=%d body=%s", rec2.Code, abruptHits.Load(), rec2.Body.String())
 	}
 }
+
+func TestUpstreamQuotaGuardFailoverRestartPersistenceWSAndUTLS(t *testing.T) {
+	// 1. Multi-key pool with max_5h_requests=1 + SQLite persistence across Handler restart.
+	var k1Hits, k2Hits atomic.Int32
+	upSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer key-q1":
+			k1Hits.Add(1)
+		case "Bearer key-q2":
+			k2Hits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Upstream-Proto", r.Proto)
+		_, _ = io.WriteString(w, `{"id":"c1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	upSrv.EnableHTTP2 = true
+	upSrv.StartTLS()
+	defer upSrv.Close()
+
+	// 2. WebSocket server verifying Turn 2 soft-quota blocking without touching upstream.
+	var wsTurns atomic.Int32
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		for {
+			_, _, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			wsTurns.Add(1)
+			_ = conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}`))
+		}
+	}))
+	defer wsSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "usage.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	env := map[string]string{"KQ1": "key-q1", "KQ2": "key-q2"}
+	cfg := config.DefaultConfig()
+	cfg.Providers["sub"] = config.ProviderConfig{
+		Max5hRequests:  1,
+		TLSFingerprint: "chrome",
+		Endpoints:      config.EndpointsConfig{Chat: upSrv.URL + "/v1"},
+		Keys:           []config.KeyAccountConfig{{ID: "k1", APIKey: "${KQ1}"}, {ID: "k2", APIKey: "${KQ2}"}},
+	}
+	cfg.Providers["wsq"] = config.ProviderConfig{
+		APIKey:    "none",
+		MaxRPD:    1,
+		Endpoints: config.EndpointsConfig{Responses: wsSrv.URL + "/v1"},
+	}
+
+	newH := func() *gateway.Handler {
+		return gateway.NewHandler(gateway.Options{
+			Snapshot:   config.NewSnapshot(cfg),
+			Store:      st,
+			AuthToken:  "tok",
+			Getenv:     func(k string) string { return env[k] },
+			HTTPClient: upSrv.Client(),
+			Now:        nowFn,
+		})
+	}
+	h1 := newH()
+
+	postSub := func(h *gateway.Handler) *httptest.ResponseRecorder {
+		req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"sub/gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Request 1 hits k1 over uTLS HTTP/2; Request 2 seamlessly shifts to k2; Request 3 hits 429 upstream_quota_guard.
+	r1 := postSub(h1)
+	if r1.Code != http.StatusOK || r1.Header().Get("X-Upstream-Proto") != "HTTP/2.0" || k1Hits.Load() != 1 {
+		t.Fatalf("req1 = code=%d proto=%q k1=%d", r1.Code, r1.Header().Get("X-Upstream-Proto"), k1Hits.Load())
+	}
+	r2 := postSub(h1)
+	if r2.Code != http.StatusOK || k2Hits.Load() != 1 {
+		t.Fatalf("req2 did not shift to k2: code=%d k1=%d k2=%d", r2.Code, k1Hits.Load(), k2Hits.Load())
+	}
+	r3 := postSub(h1)
+	if r3.Code != http.StatusTooManyRequests || !strings.Contains(r3.Body.String(), "upstream_quota_guard") || r3.Header().Get("X-Should-Retry") != "false" || r3.Header().Get("Retry-After") == "" {
+		t.Fatalf("req3 expected 429 upstream_quota_guard: code=%d hdr=%+v body=%s", r3.Code, r3.Header(), r3.Body.String())
+	}
+	if len(h1.CooldownSnapshot()) != 0 {
+		t.Fatalf("local quota guard polluted upstream failure cooldowns: %+v", h1.CooldownSnapshot())
+	}
+
+	// WebSocket Turn 1 consumes MaxRPD=1; Turn 2 is blocked locally as upstream_quota_guard with 0 upstream hits.
+	gwSrv := httptest.NewServer(h1)
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/v1/responses"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"wsq/gpt-5","input":"t1"}`))
+	_, t1Resp, err := c.Read(ctx)
+	if err != nil || !strings.Contains(string(t1Resp), `"response.completed"`) {
+		t.Fatalf("ws turn1 = %q err=%v", t1Resp, err)
+	}
+	_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"wsq/gpt-5","input":"t2"}`))
+	_, t2Resp, err := c.Read(ctx)
+	_ = c.CloseNow()
+	gwSrv.Close()
+	if err != nil || !strings.Contains(string(t2Resp), `"upstream_quota_guard"`) || wsTurns.Load() != 1 {
+		t.Fatalf("ws turn2 not blocked by MaxRPD=1: resp=%q err=%v turns=%d", t2Resp, err, wsTurns.Load())
+	}
+	_ = h1.Close()
+
+	// Simulated daemon restart: fresh Handler backed by same SQLite usage.db MUST keep sub blocked with 0 upstream hits.
+	h2 := newH()
+	defer func() { _ = h2.Close() }()
+	r4 := postSub(h2)
+	if r4.Code != http.StatusTooManyRequests || !strings.Contains(r4.Body.String(), "upstream_quota_guard") || k1Hits.Load() != 1 || k2Hits.Load() != 1 {
+		t.Fatalf("restarted handler did not restore SQLite 5h quota: code=%d k1=%d k2=%d body=%s", r4.Code, k1Hits.Load(), k2Hits.Load(), r4.Body.String())
+	}
+}
+
+func TestQuotaGuardLastSlotRaceCountTokensExclusionAndWSFailoverError(t *testing.T) {
+	// 1. P0-2: Concurrent HTTP & WS last-slot ReserveOne race on single key MUST return 429 / upstream_quota_guard (NEVER silent 200 OK).
+	gate := make(chan struct{})
+	var httpHits atomic.Int32
+	slowUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"input_tokens":5}`)
+			return
+		}
+		httpHits.Add(1)
+		<-gate
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"ok","choices":[{"message":{"content":"won"}}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`)
+	}))
+	defer slowUp.Close()
+
+	// 2. P2-3: WS k1 handshake fails 502 while k2 is already quota-exhausted -> client sees upstream_error (NOT upstream_quota_guard).
+	wsUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer ws-k1" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		for {
+			_, _, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":5}}}`))
+		}
+	}))
+	defer wsUp.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	env := map[string]string{"WSK1": "ws-k1", "WSK2": "ws-k2"}
+	cfg := config.DefaultConfig()
+	cfg.Providers["single"] = config.ProviderConfig{
+		APIKey:        "none",
+		Max5hRequests: 1,
+		Endpoints:     config.EndpointsConfig{Chat: slowUp.URL + "/v1", Anthropic: slowUp.URL},
+	}
+	k1RPD, k2RPD := 5, 1
+	cfg.Providers["wsfail"] = config.ProviderConfig{
+		Endpoints: config.EndpointsConfig{Responses: wsUp.URL + "/v1"},
+		Keys: []config.KeyAccountConfig{
+			{ID: "k1", APIKey: "${WSK1}", MaxRPD: &k1RPD},
+			{ID: "k2", APIKey: "${WSK2}", MaxRPD: &k2RPD},
+		},
+	}
+	wsRaceGate := make(chan struct{})
+	wsRaceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.CloseNow() }()
+		_, _, err = c.Read(r.Context())
+		if err != nil {
+			return
+		}
+		<-wsRaceGate
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":5}}}`))
+	}))
+	defer wsRaceSrv.Close()
+	cfg.Providers["wsrace"] = config.ProviderConfig{
+		APIKey:    "none",
+		MaxRPD:    1,
+		Endpoints: config.EndpointsConfig{Responses: wsRaceSrv.URL + "/v1"},
+	}
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	newH := func() *gateway.Handler {
+		return gateway.NewHandler(gateway.Options{
+			Snapshot:  config.NewSnapshot(cfg),
+			Store:     st,
+			AuthToken: "tok",
+			Getenv:    func(k string) string { return env[k] },
+			Now:       func() time.Time { return now },
+		})
+	}
+	h := newH()
+
+	// P1-3: 3 count_tokens calls MUST NOT consume single's Max5hRequests=1 across restart!
+	for range 3 {
+		ctReq := newLocalRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(`{"model":"single/m1","messages":[{"role":"user","content":"hi"}]}`))
+		ctReq.Header.Set("Authorization", "Bearer tok")
+		ctRec := httptest.NewRecorder()
+		h.ServeHTTP(ctRec, ctReq)
+		if ctRec.Code != http.StatusOK {
+			t.Fatalf("count_tokens status = %d, want 200", ctRec.Code)
+		}
+	}
+	_ = h.Close()
+
+	// Restart handler from same SQLite DB -> single MUST still have its 1 generation slot available!
+	h = newH()
+	defer func() { _ = h.Close() }()
+
+	// Launch 8 concurrent HTTP requests for the single remaining slot: 1 wins 200 OK, ALL 7 others MUST get 429 upstream_quota_guard!
+	const nConc = 8
+	recs := make([]*httptest.ResponseRecorder, nConc)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range nConc {
+		recs[i] = httptest.NewRecorder()
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := newLocalRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"single/m1","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer tok")
+			h.ServeHTTP(recs[idx], req)
+		}(i)
+	}
+	close(start)
+	time.Sleep(60 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	okCount, quota429Count := 0, 0
+	for i, rec := range recs {
+		switch rec.Code {
+		case http.StatusOK:
+			if !strings.Contains(rec.Body.String(), "won") {
+				t.Fatalf("req %d returned silent empty 200 OK: body=%q", i, rec.Body.String())
+			}
+			okCount++
+		case http.StatusTooManyRequests:
+			if !strings.Contains(rec.Body.String(), "upstream_quota_guard") || rec.Header().Get("X-Should-Retry") != "false" || rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("req %d 429 missing quota guard contract: hdr=%+v body=%s", i, rec.Header(), rec.Body.String())
+			}
+			quota429Count++
+		default:
+			t.Fatalf("req %d unexpected status %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if okCount != 1 || quota429Count != nConc-1 || httpHits.Load() != 1 {
+		t.Fatalf("concurrent last-slot race = ok:%d quota429:%d hits:%d, want 1,%d,1", okCount, quota429Count, httpHits.Load(), nConc-1)
+	}
+
+	// Verify P2-3: exhaust wsfail#k2 first, then reset cooldown so wsfail tries k1 (502) -> MUST report upstream_error (not upstream_quota_guard).
+	gwSrv := httptest.NewServer(h)
+	defer gwSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/v1/responses"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Session 1: k1 fails 502, fails over to k2 which succeeds and consumes k2's MaxRPD=1.
+	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"wsfail/gpt-5","input":"t1"}`))
+	_, f1, err := c1.Read(ctx)
+	_ = c1.CloseNow()
+	if err != nil || !strings.Contains(string(f1), `"response.completed"`) {
+		t.Fatalf("ws session 1 failed: frame=%q err=%v", f1, err)
+	}
+
+	// Reset cooldown on k1 so Session 2 tries k1 (502) while k2 is quota-exhausted.
+	h.ResetCooldown("wsfail", "k1", "")
+	c2, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"wsfail/gpt-5","input":"t2"}`))
+	_, f2, err := c2.Read(ctx)
+	_ = c2.CloseNow()
+	if err != nil || !strings.Contains(string(f2), `"upstream_error"`) || strings.Contains(string(f2), `"upstream_quota_guard"`) {
+		t.Fatalf("ws session 2 masked k1 handshake failure: frame=%q err=%v", f2, err)
+	}
+
+	// Verify P0-2 on WebSocket: concurrent last-slot WS race returns 1 response.completed and N-1 upstream_quota_guard (NEVER upstream_error).
+	const wsConc = 4
+	wsFrames := make([]string, wsConc)
+	var wsWG sync.WaitGroup
+	wsStart := make(chan struct{})
+	for i := range wsConc {
+		wsWG.Add(1)
+		go func(idx int) {
+			defer wsWG.Done()
+			c, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer tok"}}})
+			if err != nil {
+				wsFrames[idx] = "dial_err:" + err.Error()
+				return
+			}
+			defer func() { _ = c.CloseNow() }()
+			<-wsStart
+			_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"wsrace/gpt-5","input":"race"}`))
+			_, frame, err := c.Read(ctx)
+			if err != nil {
+				wsFrames[idx] = "read_err:" + err.Error()
+				return
+			}
+			wsFrames[idx] = string(frame)
+		}(i)
+	}
+	close(wsStart)
+	time.Sleep(60 * time.Millisecond)
+	close(wsRaceGate)
+	wsWG.Wait()
+
+	wsOK, wsQuota := 0, 0
+	for i, f := range wsFrames {
+		switch {
+		case strings.Contains(f, `"response.completed"`):
+			wsOK++
+		case strings.Contains(f, `"upstream_quota_guard"`):
+			wsQuota++
+		default:
+			t.Fatalf("ws concurrent race[%d] unexpected frame: %q", i, f)
+		}
+	}
+	if wsOK != 1 || wsQuota != wsConc-1 {
+		t.Fatalf("ws concurrent last-slot race = ok:%d quota:%d, want 1,%d", wsOK, wsQuota, wsConc-1)
+	}
+}

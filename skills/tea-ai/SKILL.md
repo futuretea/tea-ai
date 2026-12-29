@@ -29,6 +29,8 @@ Guide AI coding agents to set up, configure, monitor, and troubleshoot `tea-ai` 
    # Coding Plan presets (kimi-code / zhipu-coding / ark-coding) apply safe out-of-the-box limits
    # (max_concurrency=2, accounts_at_once=1, min_interval_ms=300), and local aggregator proxies
    # auto-enable passthrough_only: true unless --passthrough-only=false is explicitly passed.
+   # Optional per-key 5h/24h soft quota caps (--max-5h-requests, --max-rpd, --max-day-tokens) and
+   # uTLS impersonation (--tls-fingerprint chrome|firefox|safari|ios|edge|random) are off by default.
    tea-ai provider test deepseek --json
    tea-ai daemon start --json
    tea-ai doctor --json

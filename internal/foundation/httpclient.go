@@ -19,6 +19,7 @@ type HTTPClientOptions struct {
 	MaxIdleConns          int
 	MaxIdleConnsPerHost   int
 	ProxyURL              string
+	TLSFingerprint        string
 	BaseTransport         http.RoundTripper
 	IsolateTransport      bool
 }
@@ -98,7 +99,11 @@ func DefaultOutboundHTTPClient(timeout time.Duration) *http.Client {
 
 func buildOutboundTransport(opts HTTPClientOptions) (http.RoundTripper, error) {
 	key := NormalizeProxyKey(opts.ProxyURL)
-	if key == "" && !opts.IsolateTransport && !hasCustomTransportLimits(opts) {
+	fp, err := ParseTLSFingerprint(opts.TLSFingerprint)
+	if err != nil {
+		return nil, err
+	}
+	if key == "" && fp == "" && !opts.IsolateTransport && !hasCustomTransportLimits(opts) {
 		// Nil returns http.DefaultTransport singleton so repeated callers reuse pools
 		// without leaking per-call idle transports or persistConn goroutines.
 		return opts.BaseTransport, nil
@@ -110,6 +115,9 @@ func buildOutboundTransport(opts HTTPClientOptions) (http.RoundTripper, error) {
 	applyTransportLimits(tr, opts, opts.BaseTransport != nil)
 	if err := applyProxySetting(tr, key); err != nil {
 		return nil, err
+	}
+	if fp != "" {
+		return newUTLSRoundTripper(fp, tr)
 	}
 	return tr, nil
 }
@@ -208,22 +216,29 @@ func (p *OutboundClientPool) ClientFor(proxyURL string) (*http.Client, error) {
 // per (proxyURL, scope) so distinct upstream accounts/keys never share TCP,
 // TLS session tickets, or HTTP/2 connections even on the same proxy or direct egress.
 func (p *OutboundClientPool) ClientForScope(proxyURL, scope string) (*http.Client, error) {
+	return p.ClientForProfile(proxyURL, scope, "")
+}
+
+// ClientForProfile returns a cached redirect-refusing outbound client isolated
+// per (proxyURL, scope, tlsFingerprint), enabling optional uTLS impersonation.
+func (p *OutboundClientPool) ClientForProfile(proxyURL, scope, tlsFingerprint string) (*http.Client, error) {
 	proxyKey := NormalizeProxyKey(proxyURL)
 	scopeKey := strings.TrimSpace(scope)
+	fpKey := NormalizeTLSFingerprint(tlsFingerprint)
 	if p == nil {
-		return nilPoolClient(proxyKey)
+		return nilPoolClient(proxyKey, fpKey)
 	}
-	if proxyKey == "" && scopeKey == "" {
+	if proxyKey == "" && scopeKey == "" && fpKey == "" {
 		return p.base, nil
 	}
-	if proxyKey == "" && !canCloneBaseTransport(p.base) {
+	if proxyKey == "" && fpKey == "" && !canCloneBaseTransport(p.base) {
 		return p.base, nil
 	}
-	cacheKey := poolCacheKey(proxyKey, scopeKey)
+	cacheKey := poolCacheKey(proxyKey, scopeKey, fpKey)
 	if c := p.cached(cacheKey); c != nil {
 		return c, nil
 	}
-	return p.getOrCreate(cacheKey, proxyKey, scopeKey != "")
+	return p.getOrCreate(cacheKey, proxyKey, fpKey, scopeKey != "")
 }
 
 func canCloneBaseTransport(base *http.Client) bool {
@@ -234,18 +249,18 @@ func canCloneBaseTransport(base *http.Client) bool {
 	return ok && tr != nil
 }
 
-func poolCacheKey(proxyKey, scopeKey string) string {
-	if scopeKey == "" {
+func poolCacheKey(proxyKey, scopeKey, fpKey string) string {
+	if scopeKey == "" && fpKey == "" {
 		return proxyKey
 	}
-	return proxyKey + "\x00" + scopeKey
+	return proxyKey + "\x00" + scopeKey + "\x00" + fpKey
 }
 
-func nilPoolClient(key string) (*http.Client, error) {
-	if key == "" {
+func nilPoolClient(key, fpKey string) (*http.Client, error) {
+	if key == "" && fpKey == "" {
 		return DefaultOutboundHTTPClient(0), nil
 	}
-	return NewOutboundHTTPClient(HTTPClientOptions{ProxyURL: key})
+	return NewOutboundHTTPClient(HTTPClientOptions{ProxyURL: key, TLSFingerprint: fpKey})
 }
 
 func (p *OutboundClientPool) cached(cacheKey string) *http.Client {
@@ -255,13 +270,14 @@ func (p *OutboundClientPool) cached(cacheKey string) *http.Client {
 	return c
 }
 
-func (p *OutboundClientPool) getOrCreate(cacheKey, proxyKey string, isolate bool) (*http.Client, error) {
+func (p *OutboundClientPool) getOrCreate(cacheKey, proxyKey, fpKey string, isolate bool) (*http.Client, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if c, ok := p.clients[cacheKey]; ok {
 		return c, nil
 	}
 	opts := p.optionsFor(proxyKey)
+	opts.TLSFingerprint = fpKey
 	opts.IsolateTransport = isolate
 	c, err := NewOutboundHTTPClient(opts)
 	if err != nil {

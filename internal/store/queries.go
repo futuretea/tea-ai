@@ -58,6 +58,14 @@ type WindowTotals struct {
 	Total WindowSpend `json:"total"`
 }
 
+// UpstreamWindowStats holds committed rolling-5h request timestamps and UTC day
+// request/token totals for one upstream (provider, key_id) account slot.
+type UpstreamWindowStats struct {
+	Recent5hTimestamps []int64
+	DayRequests        int64
+	DayTokens          int64
+}
+
 // QueryUsage returns summary totals, per-model breakdown, and cursor-paginated records.
 func (s *Store) QueryUsage(q UsageQuery) (UsageReport, error) {
 	now := q.Now
@@ -200,6 +208,56 @@ func (s *Store) KeyWindowTotals(keyID string, now time.Time) (WindowTotals, erro
 		&wt.Total.Tokens, &wt.Total.USD,
 	)
 	return wt, err
+}
+
+const upstreamQuotaExcludedReasons = `('upstream_capacity_limit', 'upstream_quota_guard', 'quota_store_unavailable', 'invalid_request', 'invalid_proxy_url', 'invalid_tls_fingerprint', 'key_resolve_error')`
+
+// UpstreamWindowStats aggregates rolling 5-hour request timestamps and UTC day
+// request/token totals for one upstream (provider, keyID) slot, excluding local
+// pre-dial/capacity/quota rejections so soft caps only count real upstream calls.
+func (s *Store) UpstreamWindowStats(provider, keyID string, now time.Time) (UpstreamWindowStats, error) {
+	if s == nil {
+		return UpstreamWindowStats{}, nil
+	}
+	if err := s.Flush(); err != nil {
+		return UpstreamWindowStats{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	utc := now.UTC()
+	since5h := utc.Add(-5 * time.Hour).Unix()
+	dayStart := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC).Unix()
+
+	var stats UpstreamWindowStats
+	if err := s.db.QueryRow(`SELECT
+		COUNT(*),
+		COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0)
+		FROM usage_events
+		WHERE provider = ? AND key_id = ? AND ts >= ?
+		  AND error_reason NOT IN `+upstreamQuotaExcludedReasons,
+		provider, keyID, dayStart,
+	).Scan(&stats.DayRequests, &stats.DayTokens); err != nil {
+		return UpstreamWindowStats{}, err
+	}
+	rows, err := s.db.Query(`SELECT ts FROM usage_events
+		WHERE provider = ? AND key_id = ? AND ts >= ?
+		  AND error_reason NOT IN `+upstreamQuotaExcludedReasons+`
+		ORDER BY ts ASC LIMIT 50000`,
+		provider, keyID, since5h,
+	)
+	if err != nil {
+		return UpstreamWindowStats{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return UpstreamWindowStats{}, err
+		}
+		stats.Recent5hTimestamps = append(stats.Recent5hTimestamps, ts)
+	}
+	return stats, rows.Err()
 }
 
 func parseUsageRange(raw string, now time.Time) (string, int64) {

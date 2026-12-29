@@ -307,6 +307,10 @@ func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
 			MaxConcurrency: p.MaxConcurrency,
 			MaxRPM:         p.MaxRPM,
 			MinIntervalMs:  p.MinIntervalMs,
+			Max5hRequests:  p.Max5hRequests,
+			MaxRPD:         p.MaxRPD,
+			MaxDayTokens:   p.MaxDayTokens,
+			TLSFingerprint: p.TLSFingerprint,
 		})
 	}
 	for _, k := range p.Keys {
@@ -341,6 +345,10 @@ func resolveEffectiveKeySlot(p ProviderConfig, k KeyAccountConfig, defaultDisabl
 		MaxConcurrency: resolveOptInt(k.MaxConcurrency, p.MaxConcurrency),
 		MaxRPM:         resolveOptInt(k.MaxRPM, p.MaxRPM),
 		MinIntervalMs:  resolveOptInt(k.MinIntervalMs, p.MinIntervalMs),
+		Max5hRequests:  resolveOptInt(k.Max5hRequests, p.Max5hRequests),
+		MaxRPD:         resolveOptInt(k.MaxRPD, p.MaxRPD),
+		MaxDayTokens:   resolveOptInt64(k.MaxDayTokens, p.MaxDayTokens),
+		TLSFingerprint: resolveOptString(k.TLSFingerprint, p.TLSFingerprint),
 	}
 }
 
@@ -349,4 +357,18 @@ func resolveOptInt(override *int, fallback int) int {
 		return *override
 	}
 	return fallback
+}
+
+func resolveOptInt64(override *int64, fallback int64) int64 {
+	if override != nil {
+		return *override
+	}
+	return fallback
+}
+
+func resolveOptString(override *string, fallback string) string {
+	if override != nil {
+		return strings.TrimSpace(*override)
+	}
+	return strings.TrimSpace(fallback)
 }

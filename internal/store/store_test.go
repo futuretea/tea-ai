@@ -216,3 +216,45 @@ func TestKeyWindowTotalsFlushesAsyncQueue(t *testing.T) {
 		t.Fatalf("KeyWindowTotals missed queued async record: got day.tokens=%d total.usd=%.6f, want day.tokens=150 total.usd=0.042", wt.Day.Tokens, wt.Total.USD)
 	}
 }
+
+func TestUpstreamWindowStatsFlushesIsolatesAndExcludesLocalRejections(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	records := []store.UsageRecord{
+		// Earlier today but > 5h ago: counts toward day, NOT 5h rolling window.
+		{Timestamp: now.Add(-6 * time.Hour).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 200, InputTokens: 100, OutputTokens: 50},
+		// Within 5h window: counts toward both 5h and day.
+		{Timestamp: now.Add(-2 * time.Hour).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 200, InputTokens: 200, OutputTokens: 100},
+		// Local capacity/quota/pre-dial rejections: MUST be excluded from both 5h and day counts.
+		{Timestamp: now.Add(-1 * time.Hour).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 429, ErrorReason: "upstream_capacity_limit"},
+		{Timestamp: now.Add(-30 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 429, ErrorReason: "upstream_quota_guard"},
+		{Timestamp: now.Add(-25 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 503, ErrorReason: "quota_store_unavailable"},
+		{Timestamp: now.Add(-20 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 400, ErrorReason: "invalid_request"},
+		{Timestamp: now.Add(-15 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 502, ErrorReason: "invalid_proxy_url"},
+		{Timestamp: now.Add(-14 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 502, ErrorReason: "invalid_tls_fingerprint"},
+		{Timestamp: now.Add(-13 * time.Minute).Unix(), Provider: "sub", KeyID: "k1", Model: "m", StatusCode: 502, ErrorReason: "key_resolve_error"},
+		// Sibling key k2: must not contaminate k1.
+		{Timestamp: now.Add(-10 * time.Minute).Unix(), Provider: "sub", KeyID: "k2", Model: "m", StatusCode: 200, InputTokens: 999, OutputTokens: 1},
+	}
+	for _, r := range records {
+		if !st.RecordUsageAsync(r) {
+			t.Fatalf("RecordUsageAsync dropped record")
+		}
+	}
+
+	stats, err := st.UpstreamWindowStats("sub", "k1", now)
+	if err != nil {
+		t.Fatalf("UpstreamWindowStats: %v", err)
+	}
+	if len(stats.Recent5hTimestamps) != 1 || stats.Recent5hTimestamps[0] != now.Add(-2*time.Hour).Unix() {
+		t.Fatalf("Recent5hTimestamps = %v, want single ts at -2h", stats.Recent5hTimestamps)
+	}
+	if stats.DayRequests != 2 || stats.DayTokens != 450 {
+		t.Fatalf("Day stats = (req=%d, tok=%d), want (2, 450)", stats.DayRequests, stats.DayTokens)
+	}
+}

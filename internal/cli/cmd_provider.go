@@ -47,10 +47,14 @@ type providerAddOpts struct {
 	passthroughOnly            bool
 	disableCooling             bool
 	proxyURL                   string
+	tlsFingerprint             string
 	maxConcurrency             int
 	maxRPM                     int
 	accountsAtOnce             int
 	minIntervalMs              int
+	max5hRequests              int
+	maxRPD                     int
+	maxDayTokens               int64
 	authHeader                 string
 	chatURL                    string
 	responsesURL               string
@@ -73,10 +77,14 @@ func parseProviderAddArgs(args []string) (providerAddOpts, error) {
 	fs.BoolVar(&opts.passthroughOnly, "passthrough-only", false, "enforce native passthrough only (auto-enabled for local aggregator proxies)")
 	fs.BoolVar(&opts.disableCooling, "disable-cooling", false, "disable tea-ai-side failure cooldowns for this provider")
 	fs.StringVar(&opts.proxyURL, "proxy-url", "", "outbound proxy URL (http/https/socks5/socks5h or 'direct')")
+	fs.StringVar(&opts.tlsFingerprint, "tls-fingerprint", "", "outbound uTLS profile (chrome|firefox|safari|ios|edge|random|none)")
 	fs.IntVar(&opts.maxConcurrency, "max-concurrency", 0, "max concurrent upstream requests per key")
 	fs.IntVar(&opts.maxRPM, "max-rpm", 0, "max requests per minute per key")
 	fs.IntVar(&opts.accountsAtOnce, "accounts-at-once", 0, "max concurrent active keys sharing the same egress/proxy")
 	fs.IntVar(&opts.minIntervalMs, "min-interval-ms", 0, "minimum interval in milliseconds between requests per key")
+	fs.IntVar(&opts.max5hRequests, "max-5h-requests", 0, "max upstream requests per key in a rolling 5h window (0=unlimited)")
+	fs.IntVar(&opts.maxRPD, "max-rpd", 0, "max upstream requests per key per UTC day (0=unlimited)")
+	fs.Int64Var(&opts.maxDayTokens, "max-day-tokens", 0, "max upstream tokens per key per UTC day (0=unlimited)")
 	fs.StringVar(&opts.authHeader, "auth-header", "", "override auth header mode (bearer|x-api-key|x-goog-api-key)")
 	fs.StringVar(&opts.chatURL, "chat-url", "", "OpenAI Chat Completions base URL")
 	fs.StringVar(&opts.responsesURL, "responses-url", "", "OpenAI Responses base URL")
@@ -151,15 +159,18 @@ func emitProviderAddJSON(w io.Writer, id, cfgPath string, p config.ProviderConfi
 	if autoPassthrough {
 		out["auto_passthrough_only"] = true
 	}
-	for k, v := range map[string]int{
-		"max_concurrency":  p.MaxConcurrency,
-		"max_rpm":          p.MaxRPM,
-		"accounts_at_once": p.AccountsAtOnce,
-		"min_interval_ms":  p.MinIntervalMs,
+	for k, v := range map[string]int64{
+		"max_concurrency": int64(p.MaxConcurrency), "max_rpm": int64(p.MaxRPM),
+		"accounts_at_once": int64(p.AccountsAtOnce), "min_interval_ms": int64(p.MinIntervalMs),
+		"max_5h_requests": int64(p.Max5hRequests), "max_rpd": int64(p.MaxRPD),
+		"max_day_tokens": p.MaxDayTokens,
 	} {
 		if v > 0 {
 			out[k] = v
 		}
+	}
+	if p.TLSFingerprint != "" {
+		out["tls_fingerprint"] = p.TLSFingerprint
 	}
 	return foundation.WriteJSON(w, out)
 }
@@ -173,33 +184,28 @@ func emitProviderAddText(w io.Writer, id, cfgPath string, p config.ProviderConfi
 			return err
 		}
 	}
-	if p.MaxConcurrency > 0 || p.MaxRPM > 0 || p.AccountsAtOnce > 0 || p.MinIntervalMs > 0 {
-		_, err := fmt.Fprintf(w, "  guardrail: max_concurrency=%d max_rpm=%d accounts_at_once=%d min_interval_ms=%d\n",
-			p.MaxConcurrency, p.MaxRPM, p.AccountsAtOnce, p.MinIntervalMs)
+	if hasAnyProviderGuardrail(p) {
+		_, err := fmt.Fprintf(w, "  guardrail: max_concurrency=%d max_rpm=%d accounts_at_once=%d min_interval_ms=%d max_5h=%d max_rpd=%d max_day_tokens=%d tls=%s\n",
+			p.MaxConcurrency, p.MaxRPM, p.AccountsAtOnce, p.MinIntervalMs, p.Max5hRequests, p.MaxRPD, p.MaxDayTokens, p.TLSFingerprint)
 		return err
 	}
 	return nil
 }
 
+func hasAnyProviderGuardrail(p config.ProviderConfig) bool {
+	return p.MaxConcurrency > 0 || p.MaxRPM > 0 || p.AccountsAtOnce > 0 || p.MinIntervalMs > 0 ||
+		p.Max5hRequests > 0 || p.MaxRPD > 0 || p.MaxDayTokens > 0 || p.TLSFingerprint != ""
+}
+
 func buildProviderConfig(opts providerAddOpts, keyRef string) (config.ProviderConfig, bool) {
 	p := config.ProviderConfig{
-		Preset:                     opts.preset,
-		APIKey:                     keyRef,
-		AllowUnauthenticatedRemote: opts.allowUnauthenticatedRemote,
-		PassthroughOnly:            opts.passthroughOnly,
-		DisableCooling:             opts.disableCooling,
-		ProxyURL:                   strings.TrimSpace(opts.proxyURL),
-		MaxConcurrency:             opts.maxConcurrency,
-		MaxRPM:                     opts.maxRPM,
-		AccountsAtOnce:             opts.accountsAtOnce,
-		MinIntervalMs:              opts.minIntervalMs,
-		AuthHeader:                 opts.authHeader,
-		Endpoints: config.EndpointsConfig{
-			Chat:      opts.chatURL,
-			Responses: opts.responsesURL,
-			Anthropic: opts.anthropicURL,
-			Gemini:    opts.geminiURL,
-		},
+		Preset: opts.preset, APIKey: keyRef, AllowUnauthenticatedRemote: opts.allowUnauthenticatedRemote,
+		PassthroughOnly: opts.passthroughOnly, DisableCooling: opts.disableCooling,
+		ProxyURL: strings.TrimSpace(opts.proxyURL), TLSFingerprint: strings.TrimSpace(opts.tlsFingerprint),
+		MaxConcurrency: opts.maxConcurrency, MaxRPM: opts.maxRPM, AccountsAtOnce: opts.accountsAtOnce,
+		MinIntervalMs: opts.minIntervalMs, Max5hRequests: opts.max5hRequests, MaxRPD: opts.maxRPD,
+		MaxDayTokens: opts.maxDayTokens, AuthHeader: opts.authHeader,
+		Endpoints: config.EndpointsConfig{Chat: opts.chatURL, Responses: opts.responsesURL, Anthropic: opts.anthropicURL, Gemini: opts.geminiURL},
 	}
 	eff := p.Effective()
 	autoPassthrough := false
