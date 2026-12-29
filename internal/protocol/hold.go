@@ -1,27 +1,27 @@
 package protocol
 
 import (
-	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/protocol/ir"
 )
 
-const (
-	holdStatePending   int32 = 0
-	holdStateCommitted int32 = 1
-	holdStateTimedOut  int32 = 2
-)
-
 // ForwardAttempt executes one upstream attempt with optional bounded pre-commit
 // holding (HoldWriter) so multi-candidate failover never leaks partial frames.
+//
+// Two-stage timeout contract:
+//  1. Before HTTP response headers arrive, upstream liveness is bounded by the
+//     HTTP Transport's ResponseHeaderTimeout (default 5m) so dead upstreams fail
+//     over cleanly.
+//  2. After HTTP 200 text/event-stream headers arrive while HoldWriter buffers
+//     pre-substantive frames, expiring BootstrapTimeout commits SSE headers and
+//     flushes the held buffer to the client WITHOUT canceling the healthy
+//     upstream request.
 func ForwardAttempt(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -32,122 +32,6 @@ func ForwardAttempt(
 	hold HoldOptions,
 ) (AttemptOutcome, error) {
 	return forwardAttemptWithLimit(ctx, w, r, body, spec, client, hold, MaxSSELineBytes)
-}
-
-func startBootstrapGuard(ctx context.Context, spec TargetSpec, hold HoldOptions) (context.Context, context.CancelFunc, *atomic.Int32, *time.Timer) {
-	attemptCtx, cancel := context.WithCancel(ctx)
-	state := &atomic.Int32{}
-	if !hold.Enabled || hold.DisableBootstrapTimeout || (spec.PassthroughOnly && hold.BootstrapTimeout <= 0) {
-		return attemptCtx, cancel, state, nil
-	}
-	wait := hold.BootstrapTimeout
-	if wait <= 0 {
-		wait = DefaultBootstrapWait
-	}
-	timer := time.AfterFunc(wait, func() {
-		if state.CompareAndSwap(holdStatePending, holdStateTimedOut) {
-			cancel()
-		}
-	})
-	return attemptCtx, cancel, state, timer
-}
-
-// attemptCommitter is the single pre-commit/commit CAS gate shared by buffered
-// and streaming responses. Its atomic state transitions monotonically from
-// holdStatePending to either holdStateCommitted or holdStateTimedOut.
-type attemptCommitter struct {
-	w         http.ResponseWriter
-	resp      *http.Response
-	state     *atomic.Int32
-	bootTimer *time.Timer
-	rc        *http.ResponseController
-	committed bool
-}
-
-func newAttemptCommitter(w http.ResponseWriter, resp *http.Response, state *atomic.Int32, bootTimer *time.Timer) *attemptCommitter {
-	return &attemptCommitter{
-		w: w, resp: resp, state: state, bootTimer: bootTimer, rc: http.NewResponseController(w),
-	}
-}
-
-func (c *attemptCommitter) timedOut() bool {
-	return !c.committed && c.state.Load() == holdStateTimedOut
-}
-
-func (c *attemptCommitter) claimCommit() error {
-	if c.committed {
-		return nil
-	}
-	if !c.state.CompareAndSwap(holdStatePending, holdStateCommitted) {
-		return ErrBootstrapTimeout
-	}
-	if c.bootTimer != nil {
-		c.bootTimer.Stop()
-	}
-	return nil
-}
-
-func (c *attemptCommitter) commitSSE(buf *bytes.Buffer) error {
-	if c.committed {
-		return nil
-	}
-	if err := c.claimCommit(); err != nil {
-		return err
-	}
-	copySanitizedResponseHeaders(c.w.Header(), c.resp.Header, true)
-	WriteSSEHeaders(c.w, c.resp.StatusCode)
-	c.committed = true
-	if buf != nil && buf.Len() > 0 {
-		_, err := c.w.Write(buf.Bytes())
-		// Release the up-to-1 MiB backing array immediately upon commit.
-		*buf = bytes.Buffer{}
-		if err != nil {
-			return err
-		}
-	}
-	if c.rc != nil {
-		_ = c.rc.Flush()
-	}
-	return nil
-}
-
-func (c *attemptCommitter) writeStream(p []byte) error {
-	if _, err := c.w.Write(p); err != nil {
-		return err
-	}
-	if c.rc != nil {
-		_ = c.rc.Flush()
-	}
-	return nil
-}
-
-func (c *attemptCommitter) commitBuffered(body []byte, contentType string, dropContentLength bool) error {
-	if c.committed {
-		return nil
-	}
-	if err := c.claimCommit(); err != nil {
-		return err
-	}
-	copySanitizedResponseHeaders(c.w.Header(), c.resp.Header, dropContentLength)
-	if contentType != "" {
-		c.w.Header().Set("Content-Type", contentType)
-	}
-	if c.resp.StatusCode == http.StatusNoContent || c.resp.StatusCode == http.StatusNotModified {
-		c.w.Header().Del("Content-Length")
-		c.w.WriteHeader(c.resp.StatusCode)
-		c.committed = true
-		return nil
-	}
-	if dropContentLength {
-		c.w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	}
-	c.w.WriteHeader(c.resp.StatusCode)
-	c.committed = true
-	if len(body) == 0 {
-		return nil
-	}
-	_, err := c.w.Write(body)
-	return err
 }
 
 func forwardAttemptWithLimit(
@@ -165,22 +49,17 @@ func forwardAttemptWithLimit(
 	if err != nil {
 		return AttemptOutcome{}, err
 	}
-	attemptCtx, cancel, state, bootTimer := startBootstrapGuard(ctx, spec, hold)
-	defer cancel()
-	if bootTimer != nil {
-		defer bootTimer.Stop()
-	}
 
 	for attempt := range 2 {
-		resp, err := doUpstreamHTTP(attemptCtx, r, outBody, spec, client)
+		resp, err := doUpstreamHTTP(ctx, r, outBody, spec, client)
 		if err != nil {
-			return httpErrorOutcome(start, state, err)
+			return AttemptOutcome{Result: Result{Duration: time.Since(start)}}, err
 		}
 		if !isNon2xxStatus(resp.StatusCode) {
 			defer func() { _ = resp.Body.Close() }()
-			return handle2xxUpstreamResponse(w, resp, spec, start, maxSSELine, hold, state, bootTimer)
+			return handle2xxUpstreamResponse(w, resp, spec, start, maxSSELine, hold)
 		}
-		out, nerr := handleNon2xxAttempt(resp, start, maxSSELine, state)
+		out, nerr := handleNon2xxAttempt(resp, start, maxSSELine)
 		_ = resp.Body.Close()
 		if attempt == 0 {
 			if downgraded, ok := maybeDowngradeAnthropicTTL(spec, resp.StatusCode, out, nerr, outBody); ok {
@@ -191,13 +70,6 @@ func forwardAttemptWithLimit(
 		return out, nerr
 	}
 	return AttemptOutcome{Result: Result{Duration: time.Since(start)}}, nil
-}
-
-func httpErrorOutcome(start time.Time, state *atomic.Int32, err error) (AttemptOutcome, error) {
-	if state.Load() == holdStateTimedOut {
-		return AttemptOutcome{Result: Result{Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
-	}
-	return AttemptOutcome{Result: Result{Duration: time.Since(start)}}, err
 }
 
 func isNon2xxStatus(code int) bool { return code < 200 || code >= 300 }
@@ -224,26 +96,21 @@ func handle2xxUpstreamResponse(
 	start time.Time,
 	maxSSELine int,
 	hold HoldOptions,
-	state *atomic.Int32,
-	bootTimer *time.Timer,
 ) (AttemptOutcome, error) {
-	committer := newAttemptCommitter(w, resp, state, bootTimer)
+	committer := newAttemptCommitter(w, resp)
 	if isEventStream(resp.Header.Get("Content-Type")) {
 		return relaySSEAttempt(committer, resp, spec, start, maxSSELine, hold)
 	}
 	return handleBuffered2xxAttempt(committer, resp, spec, start, maxSSELine, hold.Enabled)
 }
 
-func handleNon2xxAttempt(resp *http.Response, start time.Time, limit int, state *atomic.Int32) (AttemptOutcome, error) {
+func handleNon2xxAttempt(resp *http.Response, start time.Time, limit int) (AttemptOutcome, error) {
 	capLimit := DefaultHoldMaxBytes
 	if limit > 0 && limit < capLimit {
 		capLimit = limit
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(capLimit)))
 	if err != nil {
-		if state.Load() == holdStateTimedOut {
-			return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
-		}
 		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
 	}
 	return AttemptOutcome{
@@ -263,7 +130,7 @@ func handleBuffered2xxAttempt(
 	limit int,
 	holdEnabled bool,
 ) (AttemptOutcome, error) {
-	payload, out, err := readBounded2xxPayload(resp, start, limit, committer.state)
+	payload, out, err := readBounded2xxPayload(resp, start, limit)
 	if err != nil {
 		return out, err
 	}
@@ -341,24 +208,19 @@ func commitBufferedOutcome(
 	start time.Time,
 ) (AttemptOutcome, error) {
 	writeErr := committer.commitBuffered(body, contentType, dropContentLength)
-	if errors.Is(writeErr, ErrBootstrapTimeout) && !committer.committed {
-		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
-	}
+	committed := committer.isCommitted()
 	return AttemptOutcome{
 		Result: Result{
-			StatusCode: resp.StatusCode, HeadersWritten: committer.committed,
+			StatusCode: resp.StatusCode, HeadersWritten: committed,
 			InlineErrorSeen: inlineErr, Usage: usage, Duration: time.Since(start),
 		},
-		Committed: committer.committed, InlineError: inlineErr,
+		Committed: committed, InlineError: inlineErr,
 	}, writeErr
 }
 
-func readBounded2xxPayload(resp *http.Response, start time.Time, limit int, state *atomic.Int32) ([]byte, AttemptOutcome, error) {
+func readBounded2xxPayload(resp *http.Response, start time.Time, limit int) ([]byte, AttemptOutcome, error) {
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		if state.Load() == holdStateTimedOut {
-			return nil, AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}, TimedOut: true}, ErrBootstrapTimeout
-		}
 		return nil, AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
 	}
 	if len(payload) > limit {
@@ -372,4 +234,21 @@ func positiveOr(val, def int) int {
 		return val
 	}
 	return def
+}
+
+func formatClientProtocolErrorJSON(proto Protocol, msg string) []byte {
+	if strings.TrimSpace(msg) == "" {
+		msg = "upstream error"
+	}
+	var payload any
+	switch proto {
+	case ProtoAnthropicMessages:
+		payload = map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": msg}}
+	case ProtoGemini:
+		payload = map[string]any{"error": map[string]any{"code": http.StatusOK, "message": msg, "status": "INTERNAL"}}
+	default:
+		payload = map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}}
+	}
+	raw, _ := json.Marshal(payload)
+	return raw
 }

@@ -372,3 +372,19 @@ func estimateBlendedCost(modelID string, p config.ProviderConfig) float64 {
 	}
 	return (price.Input + 3*price.Output) / 4
 }
+
+func (b *BudgetManager) reserveForFrame(caller *CallerIdentity, frame []byte, cands []Candidate) (*BudgetReservation, int64, float64, string, string) {
+	estTok := max(int64(len(frame)/4), 1)
+	estUSD := EstimateMaxRequestUSD(cands, estTok)
+	if caller == nil || caller.IsLocalDaemon || caller.Key == nil {
+		return nil, estTok, estUSD, "", ""
+	}
+	resv, err := b.Reserve(caller.Key, estTok, estUSD)
+	if err == nil {
+		return resv, estTok, estUSD, "", ""
+	}
+	if errors.Is(err, ErrBudgetStoreDown) {
+		return nil, 0, 0, "budget_store_unavailable", err.Error()
+	}
+	return nil, 0, 0, "budget_exceeded", err.Error()
+}

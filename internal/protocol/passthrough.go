@@ -1,16 +1,16 @@
 package protocol
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol/ir"
@@ -41,7 +41,11 @@ var inboundCredentialHeaders = map[string]struct{}{
 
 var proxyBoundaryStripHeaders = map[string]struct{}{
 	"forwarded":                        {},
+	"via":                              {},
+	"cdn-loop":                         {},
 	"x-real-ip":                        {},
+	"x-client-ip":                      {},
+	"x-original-forwarded-for":         {},
 	"true-client-ip":                   {},
 	strings.ToLower(SessionHeaderName): {},
 	"cookie":                           {},
@@ -50,7 +54,7 @@ var proxyBoundaryStripHeaders = map[string]struct{}{
 }
 
 // ReadInboundBody enforces MaxInboundBodyBytes and transparently decompresses
-// bounded gzip request bodies while rejecting unsupported encodings with 415.
+// bounded gzip and zstd request bodies while rejecting unsupported encodings with 415.
 func ReadInboundBody(r *http.Request) ([]byte, int, error) {
 	return ReadInboundBodyLimit(r, MaxInboundBodyBytes)
 }
@@ -59,32 +63,73 @@ func ReadInboundBodyLimit(r *http.Request, limit int64) ([]byte, int, error) {
 	if r.Body == nil {
 		return nil, http.StatusOK, nil
 	}
-	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-	var reader io.Reader = r.Body
-	switch enc {
-	case "", "identity":
-	case "gzip":
-		gz, err := gzip.NewReader(io.LimitReader(r.Body, limit+1))
-		if err != nil {
-			return nil, http.StatusBadRequest, fmt.Errorf("invalid gzip request body: %w", err)
-		}
-		defer func() { _ = gz.Close() }()
-		reader = gz
-	default:
-		return nil, http.StatusUnsupportedMediaType, fmt.Errorf("%w: %s", ErrUnsupportedEnc, enc)
-	}
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	reader, limitedWire, cleanup, status, err := openInboundBodyReader(r, limit)
 	if err != nil {
-		return nil, http.StatusBadRequest, fmt.Errorf("read request body: %w", err)
+		return nil, status, err
 	}
+	defer cleanup()
+
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if int64(len(data)) > limit {
 		return nil, http.StatusRequestEntityTooLarge, ErrBodyTooLarge
+	}
+	if err != nil {
+		if limitedWire != nil && limitedWire.N == 0 {
+			return nil, http.StatusRequestEntityTooLarge, ErrBodyTooLarge
+		}
+		return nil, http.StatusBadRequest, fmt.Errorf("read request body: %w", err)
 	}
 	return data, http.StatusOK, nil
 }
 
-// CopySanitizedRequestHeaders copies non-hop-by-hop, non-credential headers to
-// dst and forces Accept-Encoding: identity so streaming sniffers see plain text.
+func openInboundBodyReader(r *http.Request, limit int64) (io.Reader, *io.LimitedReader, func(), int, error) {
+	noop := func() {}
+	enc, err := singleContentEncoding(r.Header.Values("Content-Encoding"))
+	if err != nil {
+		return nil, nil, noop, http.StatusUnsupportedMediaType, err
+	}
+	switch enc {
+	case "", "identity":
+		return r.Body, nil, noop, http.StatusOK, nil
+	case "gzip", "x-gzip":
+		lw := &io.LimitedReader{R: r.Body, N: limit + 1}
+		gz, err := gzip.NewReader(lw)
+		if err != nil {
+			return nil, nil, noop, http.StatusBadRequest, fmt.Errorf("invalid gzip request body: %w", err)
+		}
+		return gz, lw, func() { _ = gz.Close() }, http.StatusOK, nil
+	case "zstd":
+		lw := &io.LimitedReader{R: r.Body, N: limit + 1}
+		dec, err := zstd.NewReader(lw, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(MaxInboundBodyBytes)))
+		if err != nil {
+			return nil, nil, noop, http.StatusBadRequest, fmt.Errorf("invalid zstd request body: %w", err)
+		}
+		return dec, lw, dec.Close, http.StatusOK, nil
+	default:
+		return nil, nil, noop, http.StatusUnsupportedMediaType, fmt.Errorf("%w: %s", ErrUnsupportedEnc, enc)
+	}
+}
+
+func singleContentEncoding(vals []string) (string, error) {
+	var enc string
+	for _, raw := range vals {
+		for part := range strings.SplitSeq(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" {
+				continue
+			}
+			if enc != "" {
+				return "", fmt.Errorf("%w: stacked encoding", ErrUnsupportedEnc)
+			}
+			enc = tok
+		}
+	}
+	return enc, nil
+}
+
+// CopySanitizedRequestHeaders copies non-hop-by-hop, non-credential, non-boundary
+// headers to dst and strips Accept-Encoding so Go's http.Transport advertises
+// standard gzip and transparently decompresses responses for plain-text sniffing.
 func CopySanitizedRequestHeaders(dst, src http.Header) {
 	connTokens := connectionHeaderTokens(src)
 	for k, vals := range src {
@@ -96,7 +141,6 @@ func CopySanitizedRequestHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
-	dst.Set("Accept-Encoding", "identity")
 }
 
 func shouldStripRequestHeader(lower string, connTokens map[string]struct{}) bool {
@@ -109,7 +153,7 @@ func shouldStripRequestHeader(lower string, connTokens map[string]struct{}) bool
 	if _, ok := connTokens[lower]; ok {
 		return true
 	}
-	if _, ok := proxyBoundaryStripHeaders[lower]; ok || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "cf-") {
+	if _, ok := proxyBoundaryStripHeaders[lower]; ok || hasProxyOrBrowserHeaderPrefix(lower) {
 		return true
 	}
 	switch lower {
@@ -118,6 +162,14 @@ func shouldStripRequestHeader(lower string, connTokens map[string]struct{}) bool
 	default:
 		return false
 	}
+}
+
+func hasProxyOrBrowserHeaderPrefix(lower string) bool {
+	return strings.HasPrefix(lower, "x-forwarded-") ||
+		strings.HasPrefix(lower, "cf-") ||
+		strings.HasPrefix(lower, "tailscale-") ||
+		strings.HasPrefix(lower, "x-hc-") ||
+		strings.HasPrefix(lower, "sec-")
 }
 
 func copySanitizedResponseHeaders(dst, src http.Header, dropContentLength bool) {
@@ -231,16 +283,72 @@ func buildUpstreamRequest(ctx context.Context, inbound *http.Request, body []byt
 	if _, hasUA := req.Header["User-Agent"]; !hasUA {
 		req.Header["User-Agent"] = []string{""}
 	}
-	// Re-assert transport encoding and resolved provider credentials after ExtraHeaders
-	// so custom config headers can never disable plain-text sniffing or override auth.
-	req.Header.Set("Accept-Encoding", "identity")
+	// Re-assert transport encoding absence (letting net/http negotiate gzip and
+	// auto-decompress transparently) and resolved provider credentials after ExtraHeaders.
+	req.Header.Del("Accept-Encoding")
 	if spec.AuthHeaderName != "" && spec.AuthHeaderValue != "" {
 		req.Header.Set(spec.AuthHeaderName, spec.AuthHeaderValue)
 	}
-	if spec.EffectiveUpstreamProtocol() == ProtoAnthropicMessages && req.Header.Get("anthropic-version") == "" {
-		req.Header.Set("anthropic-version", "2023-06-01")
-	}
+	applyAnthropicHeaderHygiene(req.Header, spec)
 	return req, nil
+}
+
+func applyAnthropicHeaderHygiene(h http.Header, spec TargetSpec) {
+	if spec.EffectiveUpstreamProtocol() != ProtoAnthropicMessages {
+		return
+	}
+	if h.Get("anthropic-version") == "" {
+		h.Set("anthropic-version", "2023-06-01")
+	}
+	if vals := h.Values("Accept"); len(vals) > 0 && !hasConcreteAcceptMedia(vals) {
+		h.Set("Accept", "application/json, text/event-stream")
+	}
+	if !spec.PassthroughOnly {
+		stripOAuthAnthropicBetas(h)
+	}
+}
+
+func hasConcreteAcceptMedia(vals []string) bool {
+	for _, v := range vals {
+		for part := range strings.SplitSeq(v, ",") {
+			media, _, _ := strings.Cut(part, ";")
+			media = strings.TrimSpace(media)
+			if media != "" && media != "*/*" && media != "*" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripOAuthAnthropicBetas(h http.Header) {
+	vals := h.Values("Anthropic-Beta")
+	if len(vals) == 0 {
+		return
+	}
+	var kept []string
+	removed := false
+	for _, v := range vals {
+		for part := range strings.SplitSeq(v, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(tok), "oauth-") {
+				removed = true
+				continue
+			}
+			kept = append(kept, tok)
+		}
+	}
+	if !removed {
+		return
+	}
+	if len(kept) == 0 {
+		h.Del("Anthropic-Beta")
+		return
+	}
+	h.Set("Anthropic-Beta", strings.Join(kept, ","))
 }
 
 func doUpstreamHTTP(ctx context.Context, r *http.Request, outBody []byte, spec TargetSpec, client *http.Client) (*http.Response, error) {
@@ -267,62 +375,4 @@ func WriteSSEHeaders(w http.ResponseWriter, status int) {
 	}
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(status)
-}
-
-func splitSSEDataLine(line []byte) (prefix, payload, ending []byte, ok bool) {
-	body := line
-	switch {
-	case bytes.HasSuffix(body, []byte("\r\n")):
-		ending = []byte("\r\n")
-		body = body[:len(body)-2]
-	case bytes.HasSuffix(body, []byte("\n")):
-		ending = []byte("\n")
-		body = body[:len(body)-1]
-	}
-	switch {
-	case bytes.HasPrefix(body, []byte("data: ")):
-		return []byte("data: "), body[6:], ending, true
-	case bytes.HasPrefix(body, []byte("data:")):
-		return []byte("data:"), body[5:], ending, true
-	default:
-		return nil, nil, nil, false
-	}
-}
-
-func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
-	var line []byte
-	for {
-		frag, err := r.ReadSlice('\n')
-		if len(line)+len(frag) > maxBytes {
-			return nil, false, ErrSSELineTooLarge
-		}
-		line = append(line, frag...)
-		if err == nil {
-			return line, false, nil
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			return line, true, nil
-		}
-		return nil, false, err
-	}
-}
-
-func formatClientProtocolErrorJSON(proto Protocol, msg string) []byte {
-	if strings.TrimSpace(msg) == "" {
-		msg = "upstream error"
-	}
-	var payload any
-	switch proto {
-	case ProtoAnthropicMessages:
-		payload = map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": msg}}
-	case ProtoGemini:
-		payload = map[string]any{"error": map[string]any{"code": http.StatusOK, "message": msg, "status": "INTERNAL"}}
-	default:
-		payload = map[string]any{"error": map[string]any{"message": msg, "type": "upstream_error"}}
-	}
-	raw, _ := json.Marshal(payload)
-	return raw
 }

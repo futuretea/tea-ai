@@ -13,6 +13,12 @@ func validateRoutingConfig(rc RoutingConfig) error {
 	if rc.CooldownBaseSeconds < 0 || rc.TransientCooldownSeconds < 0 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "routing cooldown seconds must be non-negative")
 	}
+	if rc.ResponseHeaderTimeoutSeconds < -1 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "routing.response_header_timeout_seconds must be >= -1 (-1 disables response header timeout)")
+	}
+	if rc.QueueTimeoutSeconds < 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, "routing.queue_timeout_seconds must be non-negative")
+	}
 	for i, rule := range rc.RequestScopedErrors {
 		if err := validateErrorActionRule(i, rule); err != nil {
 			return err

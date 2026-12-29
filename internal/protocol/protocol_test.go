@@ -114,8 +114,8 @@ func TestPassthroughStripsInboundCredentialsAndHopByHopHeaders(t *testing.T) {
 	if seenAuth != "" || seenAPIKey != "" || seenGoogKey != "" {
 		t.Fatalf("leaked inbound credentials to upstream: auth=%q x-api-key=%q x-goog=%q", seenAuth, seenAPIKey, seenGoogKey)
 	}
-	if seenAcceptEnc != "identity" {
-		t.Fatalf("upstream Accept-Encoding = %q, want identity", seenAcceptEnc)
+	if seenAcceptEnc != "gzip" {
+		t.Fatalf("upstream Accept-Encoding = %q, want gzip (standard Go transport compression, not identity or client br)", seenAcceptEnc)
 	}
 	if res.StatusCode != http.StatusOK || res.Usage.InputTokens != 10 || res.Usage.OutputTokens != 5 {
 		t.Fatalf("unexpected result: %+v", res)
@@ -731,5 +731,123 @@ func TestBuildUpstreamEndpointAndProtocolSelection(t *testing.T) {
 	}
 	if up, err := SelectUpstreamProtocol(ProtoOpenAIResponses, ep, true); err != nil || up != ProtoAnthropicMessages {
 		t.Fatalf("SelectUpstreamProtocol fallback = (%q, %v), want anthropic-messages", up, err)
+	}
+}
+
+func TestAntiBanHeaderHygieneGzipDecompressionAndSessionExtraction(t *testing.T) {
+	var seenHeaders http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		gz := gzip.NewWriter(w)
+		_, _ = io.WriteString(gz, `{"id":"msg_gz","type":"message","usage":{"input_tokens":42,"output_tokens":7}}`)
+		_ = gz.Close()
+	}))
+	defer upstream.Close()
+
+	// 1. Extended proxy/tunnel/browser headers (Via, Cdn-Loop, Tailscale-*, X-Client-IP,
+	//    X-Original-Forwarded-For, X-Hc-*, Sec-*) are stripped; wildcard Accept: */* on
+	//    Anthropic becomes concrete; oauth-* beta stripped on non-passthrough; gzip response
+	//    is transparently decompressed so UsageSniffer reads token counts.
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set("Via", "1.1 caddy")
+	req.Header.Set("Cdn-Loop", "cloudflare")
+	req.Header.Set("Tailscale-User-Login", "alice@example.com")
+	req.Header.Set("Tailscale-Funnel-Request", "1")
+	req.Header.Set("X-Client-IP", "203.0.113.5")
+	req.Header.Set("X-Original-Forwarded-For", "203.0.113.5")
+	req.Header.Set("X-Hc-Trace", "hc-1")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-CH-UA", `"Chromium"`)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	req.Header.Set("Anthropic-Beta", "claude-code-20250219, interleaved-thinking-2025-05-14, oauth-2025-04-20")
+
+	rec := httptest.NewRecorder()
+	res, err := Forward(context.Background(), rec, req, []byte(`{"model":"anth/claude-sonnet-4-6","messages":[]}`), TargetSpec{
+		Protocol:      ProtoAnthropicMessages,
+		UpstreamURL:   upstream.URL,
+		UpstreamModel: "claude-sonnet-4-6",
+		RewriteBody:   true,
+	}, upstream.Client())
+	if err != nil {
+		t.Fatalf("Forward gzipped Anthropic failed: %v", err)
+	}
+	for _, stripped := range []string{
+		"Via", "Cdn-Loop", "Tailscale-User-Login", "Tailscale-Funnel-Request",
+		"X-Client-IP", "X-Original-Forwarded-For", "X-Hc-Trace", "Sec-Fetch-Site", "Sec-CH-UA",
+	} {
+		if got := seenHeaders.Get(stripped); got != "" {
+			t.Fatalf("proxy/browser header %s leaked upstream: %q", stripped, got)
+		}
+	}
+	if got := seenHeaders.Get("Accept-Encoding"); got != "gzip" {
+		t.Fatalf("Accept-Encoding = %q, want gzip", got)
+	}
+	if got := seenHeaders.Get("Accept"); got != "application/json, text/event-stream" {
+		t.Fatalf("wildcard Accept on Anthropic = %q, want concrete media types", got)
+	}
+	if got := seenHeaders.Get("Anthropic-Beta"); got != "claude-code-20250219,interleaved-thinking-2025-05-14" {
+		t.Fatalf("Anthropic-Beta oauth strip = %q", got)
+	}
+	if res.Usage.InputTokens != 42 || res.Usage.OutputTokens != 7 {
+		t.Fatalf("gzipped response usage sniffing failed: %+v", res.Usage)
+	}
+
+	// 2. Concrete Accept: application/json and oauth-* betas stay verbatim on passthrough_only.
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req2.Header.Set("Accept", "application/json")
+	req2.Header.Set("Anthropic-Beta", "claude-code-20250219,oauth-2025-04-20")
+	rec2 := httptest.NewRecorder()
+	if _, err := Forward(context.Background(), rec2, req2, []byte(`{"model":"cpa/claude-sonnet-4-6","messages":[]}`), TargetSpec{
+		Protocol:        ProtoAnthropicMessages,
+		UpstreamURL:     upstream.URL,
+		UpstreamModel:   "claude-sonnet-4-6",
+		RewriteBody:     true,
+		PassthroughOnly: true,
+	}, upstream.Client()); err != nil {
+		t.Fatalf("passthrough Forward failed: %v", err)
+	}
+	if got := seenHeaders.Get("Accept"); got != "application/json" {
+		t.Fatalf("concrete Accept mutated: %q", got)
+	}
+	if got := seenHeaders.Get("Anthropic-Beta"); got != "claude-code-20250219,oauth-2025-04-20" {
+		t.Fatalf("passthrough_only mutated Anthropic-Beta: %q", got)
+	}
+
+	// 3. Inbound Content-Encoding: x-gzip decodes cleanly.
+	var xgz bytes.Buffer
+	zw := gzip.NewWriter(&xgz)
+	_, _ = zw.Write([]byte(`{"model":"oa/gpt-5"}`))
+	_ = zw.Close()
+	xReq := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(xgz.Bytes()))
+	xReq.Header.Set("Content-Encoding", "x-gzip")
+	if decoded, code, err := ReadInboundBodyLimit(xReq, 1024); err != nil || code != http.StatusOK || string(decoded) != `{"model":"oa/gpt-5"}` {
+		t.Fatalf("x-gzip decode = (%q, %d, %v)", string(decoded), code, err)
+	}
+
+	// 4. Expanded session headers (Session_id, Thread-Id, X-Opencode-Session-Id, CommandCode-Session-Id)
+	//    and Claude Code 2.x JSON metadata.user_id.session_id extraction.
+	for _, tc := range []struct {
+		hdr string
+		val string
+	}{
+		{"Session_id", "codex-underscore-1"},
+		{"Thread-Id", "codex-thread-2"},
+		{"X-Opencode-Session-Id", "ses_opencode_3"},
+		{"CommandCode-Session-Id", "cmd-sess-4"},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		r.Header.Set(tc.hdr, tc.val)
+		sig := InspectInboundRequest(ProtoOpenAIResponses, r, []byte(`{"input":"hi"}`), "/responses")
+		if sig.ExplicitSessionID != tc.val || sig.SessionSource != "hdr" {
+			t.Fatalf("InspectInboundRequest(%s) = %+v, want %q", tc.hdr, sig, tc.val)
+		}
+	}
+	cc2Body := []byte(`{"metadata":{"user_id":"{\"device_id\":\"abcd\",\"account_uuid\":\"1111\",\"session_id\":\"cc-uuid-99\"}"},"messages":[{"role":"user","content":"hi"}]}`)
+	cc2Sig := InspectInboundRequest(ProtoAnthropicMessages, nil, cc2Body, "/messages")
+	if cc2Sig.ExplicitSessionID != "cc-uuid-99" || cc2Sig.SessionSource != "body" {
+		t.Fatalf("Claude Code 2.x JSON metadata.user_id session = %+v, want cc-uuid-99", cc2Sig)
 	}
 }

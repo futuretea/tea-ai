@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -114,19 +115,70 @@ func checkProviderDoctorWarnings(cfg *config.Config) []doctorWarning {
 	var out []doctorWarning
 	for _, id := range ids {
 		p := cfg.Providers[id]
-		if !p.IsEnabled() || p.PassthroughOnly || strings.TrimSpace(p.Preset) != "" {
+		if !p.IsEnabled() {
 			continue
 		}
-		if hasLoopbackEndpoint(p.Endpoints) && len(catalog.NativeEndpointsFor(p.Endpoints)) >= 2 {
+		if w, ok := checkAggregatorPassthroughWarning(id, p); ok {
+			out = append(out, w)
+		}
+		if p.PassthroughOnly && !p.Payload.IsEmpty() {
 			out = append(out, doctorWarning{
-				Code:    "aggregator_missing_passthrough_only",
+				Code:    "passthrough_with_payload_rules",
 				Scope:   "providers." + id,
-				Message: fmt.Sprintf("custom loopback multi-protocol provider %q does not set passthrough_only: true", id),
-				Hint:    "Enable passthrough_only: true if this points to a local subscription/aggregator proxy (e.g. CPA/magpie) to block cross-protocol mutation, 20s bootstrap aborts, and retry amplification.",
+				Message: fmt.Sprintf("passthrough_only provider %q also configures payload mutation rules", id),
+				Hint:    "Remove payload.default/override/filter on passthrough_only providers so JSON key order and native client fingerprints (CPA/magpie) stay byte-identical.",
 			})
+		}
+		if w, ok := checkSharedEgressWarning(id, p); ok {
+			out = append(out, w)
 		}
 	}
 	return out
+}
+
+func checkAggregatorPassthroughWarning(id string, p config.ProviderConfig) (doctorWarning, bool) {
+	if p.PassthroughOnly || strings.TrimSpace(p.Preset) != "" {
+		return doctorWarning{}, false
+	}
+	isNamedProxy := isLikelyAggregatorID(id)
+	isMultiLoopback := hasLoopbackEndpoint(p.Endpoints) && len(catalog.NativeEndpointsFor(p.Endpoints)) >= 2
+	isKnownPort := hasKnownAggregatorLoopbackPort(p.Endpoints)
+	if !isNamedProxy && !isMultiLoopback && !isKnownPort {
+		return doctorWarning{}, false
+	}
+	return doctorWarning{
+		Code:    "aggregator_missing_passthrough_only",
+		Scope:   "providers." + id,
+		Message: fmt.Sprintf("custom proxy/aggregator provider %q does not set passthrough_only: true", id),
+		Hint:    "Enable passthrough_only: true if this points to a subscription/aggregator proxy (e.g. CPA/magpie) to block cross-protocol mutation, premature bootstrap header flushes, and retry amplification.",
+	}, true
+}
+
+func checkSharedEgressWarning(id string, p config.ProviderConfig) (doctorWarning, bool) {
+	if !p.PassthroughOnly && !isCodingPlanPreset(p.Preset) {
+		return doctorWarning{}, false
+	}
+	if p.AccountsAtOnce > 0 && p.AccountsAtOnce <= 2 {
+		return doctorWarning{}, false
+	}
+	egressCounts := make(map[string]int)
+	maxShared := 0
+	for _, k := range p.EffectiveKeys() {
+		egress := foundation.NormalizeProxyKey(k.ProxyURL)
+		egressCounts[egress]++
+		if egressCounts[egress] > maxShared {
+			maxShared = egressCounts[egress]
+		}
+	}
+	if maxShared < 3 {
+		return doctorWarning{}, false
+	}
+	return doctorWarning{
+		Code:    "coding_plan_multi_key_shared_egress",
+		Scope:   "providers." + id,
+		Message: fmt.Sprintf("provider %q has %d enabled keys sharing the same egress IP/proxy", id, maxShared),
+		Hint:    "Assign distinct per-key proxy_url values or keep concurrent accounts per IP <= 2 to reduce multi-account IP risk-control bans.",
+	}, true
 }
 
 func checkGroupDoctorWarnings(cfg *config.Config) []doctorWarning {
@@ -139,29 +191,95 @@ func checkGroupDoctorWarnings(cfg *config.Config) []doctorWarning {
 	var out []doctorWarning
 	for _, id := range ids {
 		g := cfg.Groups[id]
-		if !groupHasPassthroughMember(g, cfg.Providers) {
-			continue
-		}
-		strat := strings.ToLower(strings.TrimSpace(g.Strategy))
-		aff := strings.ToLower(strings.TrimSpace(g.Affinity.Mode))
-		if strat == "rotate" || strat == "weight" || aff == "off" {
-			out = append(out, doctorWarning{
-				Code:    "passthrough_group_session_churn",
-				Scope:   "groups." + id,
-				Message: fmt.Sprintf("group %q includes a passthrough_only provider with strategy=%q affinity.mode=%q", id, g.Strategy, g.Affinity.Mode),
-				Hint:    "Use strategy: order and affinity.mode: auto (or session) to preserve upstream session stickiness and prompt cache.",
-			})
-		}
-		if g.BootstrapTimeoutSeconds > 0 && g.BootstrapTimeoutSeconds < 60 {
-			out = append(out, doctorWarning{
-				Code:    "passthrough_group_short_bootstrap",
-				Scope:   "groups." + id,
-				Message: fmt.Sprintf("group %q sets bootstrap_timeout_seconds=%d on a passthrough_only upstream", id, g.BootstrapTimeoutSeconds),
-				Hint:    "Use bootstrap_timeout_seconds: -1 (disabled) or >= 60 to avoid aborting slow reasoning turns mid-flight.",
-			})
-		}
+		out = append(out, checkSingleGroupDoctorWarnings(id, g, cfg.Providers)...)
 	}
 	return out
+}
+
+func checkSingleGroupDoctorWarnings(id string, g config.RouteGroupConfig, providers map[string]config.ProviderConfig) []doctorWarning {
+	strat := strings.ToLower(strings.TrimSpace(g.Strategy))
+	aff := strings.ToLower(strings.TrimSpace(g.Affinity.Mode))
+	if groupHasPassthroughMember(g, providers) {
+		return checkPassthroughGroupWarnings(id, g, strat, aff)
+	}
+	if groupHasCodingPlanMember(g, providers) && isRotatingStrategy(strat) && aff == "off" {
+		return []doctorWarning{{
+			Code:    "coding_plan_group_session_churn",
+			Scope:   "groups." + id,
+			Message: fmt.Sprintf("group %q rotates a Coding Plan provider with affinity.mode=off", id),
+			Hint:    "Enable affinity.mode: auto (or session) so multi-turn conversations stay pinned to one key and preserve prompt cache.",
+		}}
+	}
+	return nil
+}
+
+func checkPassthroughGroupWarnings(id string, g config.RouteGroupConfig, strat, aff string) []doctorWarning {
+	var out []doctorWarning
+	if isRotatingStrategy(strat) || aff == "off" {
+		out = append(out, doctorWarning{
+			Code:    "passthrough_group_session_churn",
+			Scope:   "groups." + id,
+			Message: fmt.Sprintf("group %q includes a passthrough_only provider with strategy=%q affinity.mode=%q", id, g.Strategy, g.Affinity.Mode),
+			Hint:    "Use strategy: order and affinity.mode: auto (or session) to preserve upstream session stickiness and prompt cache.",
+		})
+	}
+	if g.BootstrapTimeoutSeconds > 0 && g.BootstrapTimeoutSeconds < 60 {
+		out = append(out, doctorWarning{
+			Code:    "passthrough_group_short_bootstrap",
+			Scope:   "groups." + id,
+			Message: fmt.Sprintf("group %q sets bootstrap_timeout_seconds=%d on a passthrough_only upstream", id, g.BootstrapTimeoutSeconds),
+			Hint:    "Use bootstrap_timeout_seconds: -1 (hold until first substantive token) or >= 60 so pre-token errors can still fail over cleanly.",
+		})
+	}
+	return out
+}
+
+func isRotatingStrategy(strat string) bool {
+	return strat == "rotate" || strat == "weight"
+}
+
+func isLikelyAggregatorID(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	return lower == "cpa" || strings.Contains(lower, "cliproxy") || strings.Contains(lower, "magpie")
+}
+
+func hasKnownAggregatorLoopbackPort(ep config.EndpointsConfig) bool {
+	for _, raw := range ep.All() {
+		if !config.IsLoopbackEndpoint(raw) {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		switch u.Port() {
+		case "8317", "8318", "4000", "4096":
+			return true
+		}
+	}
+	return false
+}
+
+func isCodingPlanPreset(preset string) bool {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "kimi-code", "zhipu-coding", "ark-coding", "minimax", "dashscope":
+		return true
+	default:
+		return false
+	}
+}
+
+func groupHasCodingPlanMember(g config.RouteGroupConfig, providers map[string]config.ProviderConfig) bool {
+	for _, member := range g.Members {
+		gm, err := config.ParseGroupMember(member)
+		if err != nil {
+			continue
+		}
+		if p, exists := providers[gm.ProviderID]; exists && p.IsEnabled() && isCodingPlanPreset(p.Preset) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasLoopbackEndpoint(ep config.EndpointsConfig) bool {

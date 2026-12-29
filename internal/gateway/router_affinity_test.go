@@ -463,3 +463,308 @@ func TestFastestColdStartNoStampedeGemini429AndAffinityFlushRecovery(t *testing.
 		t.Fatalf("AffinityStore cleared dirty flag despite Flush write error")
 	}
 }
+
+func TestAntiBanClassificationQuarantineOverloadJitterAndResetParsing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Account suspension / TOS_VIOLATION / account_on_hold -> KindDisabled + never probed by Router when all disabled.
+	for _, body := range []string{
+		`{"error":{"status":"PERMISSION_DENIED","message":"disabled in this account for violation of Terms of Service","details":[{"reason":"TOS_VIOLATION"}]}}`,
+		`{"error":"invalid_grant","error_description":"account_on_hold"}`,
+		`{"error":{"message":"Your User ID is TEMPORARILY_SUSPENDED"}}`,
+	} {
+		dec := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(body), nil, now)
+		if dec.Kind != KindDisabled || dec.Scope != ScopeKey || !dec.NoClientRetry {
+			t.Fatalf("disabled body %q misclassified: %+v", body, dec)
+		}
+	}
+
+	ct := NewCooldownTracker(func() time.Time { return now })
+	ct.RecordFailure("google", "k1", "gemini-2.5-pro", ct.NextSeq(), ClassifyHTTPFailure(
+		http.StatusForbidden, nil, []byte(`{"error":{"reason":"TOS_VIOLATION"}}`), nil, now,
+	), config.RoutingConfig{}, false)
+	router := NewRouter()
+	cands := []Candidate{{ID: "google/gemini-2.5-pro#k1", ProviderID: "google", KeyID: "k1", ModelID: "gemini-2.5-pro"}}
+	if ord := router.Order("g", "order", cands, ct, nil, ""); len(ord) != 0 {
+		t.Fatalf("Router probed hard-disabled TOS_VIOLATION account: %+v", ord)
+	}
+	snaps := ct.Snapshot()
+	if len(snaps) != 1 || !snaps[0].Disabled || snaps[0].Until.Sub(now) != 24*time.Hour {
+		t.Fatalf("expected 24h disabled cooldown snapshot, got %+v", snaps)
+	}
+
+	// 2. Risk control (ZCode 405/3012, WorkBuddy 403/11140), AUP refusal, Cloudflare WAF,
+	//    503 TOS pool pause, and upstream X-Should-Retry: false all set SkipSameProvider.
+	zcode := ClassifyHTTPFailure(http.StatusMethodNotAllowed, nil, []byte(`{"code":3012,"msg":"request has been blocked due to unusual activity"}`), nil, now)
+	if !zcode.SkipSameProvider || !zcode.NoClientRetry || zcode.Scope != ScopeKey {
+		t.Fatalf("ZCode risk refusal misclassified: %+v", zcode)
+	}
+	aup := ClassifyHTTPFailure(http.StatusBadRequest, nil, []byte(`{"error":{"message":"violates our usage policy"}}`), nil, now)
+	if aup.Action != ActionContinue || aup.Scope != ScopeNone || !aup.SkipSameProvider {
+		t.Fatalf("AUP refusal misclassified: %+v", aup)
+	}
+	cf := ClassifyHTTPFailure(http.StatusForbidden, http.Header{"Cf-Mitigated": []string{"challenge"}}, []byte("Just a moment... Cloudflare"), nil, now)
+	if !cf.SkipSameProvider || !cf.NoClientRetry || cf.RetryAfter < 30*time.Second {
+		t.Fatalf("Cloudflare WAF misclassified: %+v", cf)
+	}
+	tosPause := ClassifyHTTPFailure(http.StatusServiceUnavailable, nil, []byte(`{"error":"antigravity pool paused after TOS_VIOLATION"}`), nil, now)
+	if !tosPause.SkipSameProvider || !tosPause.NoClientRetry || tosPause.ShouldCooldown() {
+		t.Fatalf("503 TOS pause misclassified: %+v", tosPause)
+	}
+	noRetry := ClassifyHTTPFailure(http.StatusTooManyRequests, http.Header{"X-Should-Retry": []string{"false"}}, []byte(`{"error":"rate_limit_exceeded"}`), nil, now)
+	if !noRetry.NoClientRetry || !noRetry.SkipSameProvider {
+		t.Fatalf("X-Should-Retry: false ignored: %+v", noRetry)
+	}
+
+	// 3. 529 overload uses 30s base (KindOverload) and 404 uses 5m base (KindModelNotFound),
+	//    and injectable jitter adds bounded positive offset on overload/rate_limit.
+	ct2 := NewCooldownTracker(func() time.Time { return now })
+	ct2.SetJitterFunc(func(d time.Duration) time.Duration { return d / 10 })
+	ovDec := ClassifyHTTPFailure(529, nil, []byte(`{"error":{"type":"server_is_overloaded"}}`), nil, now)
+	if ovDec.Kind != KindOverload {
+		t.Fatalf("529 kind = %q, want overload", ovDec.Kind)
+	}
+	ct2.RecordFailure("openai", "k1", "gpt-5", ct2.NextSeq(), ovDec, config.RoutingConfig{}, false)
+	_, ovUntil, _ := ct2.IsCooling("openai", "k1", "gpt-5")
+	if want := now.Add(33 * time.Second); !ovUntil.Equal(want) {
+		t.Fatalf("529 overload+10%% jitter until = %v, want %v", ovUntil, want)
+	}
+
+	nfDec := ClassifyHTTPFailure(http.StatusNotFound, nil, []byte(`{"error":"model_not_found"}`), nil, now)
+	if nfDec.Kind != KindModelNotFound {
+		t.Fatalf("404 kind = %q, want model_not_found", nfDec.Kind)
+	}
+	ct2.RecordFailure("openai", "k1", "missing-m", ct2.NextSeq(), nfDec, config.RoutingConfig{}, false)
+	_, nfUntil, _ := ct2.IsCooling("openai", "k1", "missing-m")
+	if want := now.Add(5 * time.Minute); !nfUntil.Equal(want) {
+		t.Fatalf("404 model_not_found until = %v, want %v", nfUntil, want)
+	}
+
+	// 4. Extended rate-limit reset headers & bodies (Anthropic unified 5h reset, Retry-After-Ms,
+	//    Codex resets_in_seconds, Google retryDelay) honor explicit >30m windows up to 24h.
+	twoHoursLater := fmt.Sprintf("%d", now.Add(2*time.Hour).Unix())
+	anthRL := ClassifyHTTPFailure(http.StatusTooManyRequests, http.Header{
+		"Anthropic-Ratelimit-Unified-Status":   []string{"rejected"},
+		"Anthropic-Ratelimit-Unified-5h-Reset": []string{twoHoursLater},
+	}, []byte(`{"error":"rate_limit_error"}`), nil, now)
+	if anthRL.RetryAfter != 2*time.Hour || !anthRL.NoClientRetry {
+		t.Fatalf("Anthropic unified 5h reset = %+v, want 2h & NoClientRetry", anthRL)
+	}
+	ct3 := NewCooldownTracker(func() time.Time { return now })
+	ct3.RecordFailure("anthropic", "k1", "claude-opus-4-6", ct3.NextSeq(), anthRL, config.RoutingConfig{}, false)
+	_, anthUntil, _ := ct3.IsCooling("anthropic", "k1", "claude-opus-4-6")
+	if !anthUntil.Equal(now.Add(2 * time.Hour)) {
+		t.Fatalf("explicit 2h rate-limit reset truncated to %v", anthUntil.Sub(now))
+	}
+
+	codexRL := ParseUpstreamRetryDelay(http.StatusTooManyRequests, nil, []byte(`{"error":{"type":"usage_limit_reached","resets_in_seconds":600}}`), now)
+	if codexRL != 10*time.Minute {
+		t.Fatalf("Codex resets_in_seconds = %v, want 10m", codexRL)
+	}
+	msRL := ParseUpstreamRetryDelay(http.StatusTooManyRequests, http.Header{"Retry-After-Ms": []string{"4500"}}, nil, now)
+	if msRL != 4500*time.Millisecond {
+		t.Fatalf("Retry-After-Ms = %v, want 4.5s", msRL)
+	}
+	gemDelay := ParseUpstreamRetryDelay(http.StatusTooManyRequests, nil, []byte(`{"error":{"details":[{"retryDelay":"35s"}]}}`), now)
+	if gemDelay != 35*time.Second {
+		t.Fatalf("Google retryDelay = %v, want 35s", gemDelay)
+	}
+}
+
+func TestAffinityAutoPinsExplicitSessionsAndImplicitCacheTurns(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store := NewAffinityStore("", func() time.Time { return now }, time.Second)
+	defer func() { _ = store.Close() }()
+	cfg := config.AffinityConfig{Mode: "auto", RebindOn: "quota", TTLSeconds: 300}
+
+	// 1. Explicit header/body session pins Turn 2 even with <1024 tokens and 0 cache_write_tokens.
+	store.Record("group/codex", "hdr:sess-explicit", "cand-a", cfg, protocol.Usage{InputTokens: 200}, false, false)
+	if target, ok := store.Lookup("group/codex", "hdr:sess-explicit", cfg, false); !ok || target != "cand-a" {
+		t.Fatalf("auto affinity dropped explicit session on turn 2: (%q, %v)", target, ok)
+	}
+
+	// 2. Implicit prefix-cache provider (OpenAI/Codex/Gemini/Coding Plan): Turn 1 reports
+	//    InputTokens >= 1024 and CacheWriteTokens == 0 -> Turn 2 sticks to cand-a.
+	store.Record("group/openai", "lcp:hash1", "cand-a", cfg, protocol.Usage{InputTokens: 2048}, false, false)
+	if target, ok := store.Lookup("group/openai", "lcp:hash1", cfg, false); !ok || target != "cand-a" {
+		t.Fatalf("auto affinity dropped >=1024-token implicit-cache session on turn 2: (%q, %v)", target, ok)
+	}
+
+	// 3. Short uncached LCP session (<1024 tokens, no explicit session header) still does not over-pin.
+	store.Record("group/openai", "lcp:short", "cand-a", cfg, protocol.Usage{InputTokens: 128}, false, false)
+	if target, ok := store.Lookup("group/openai", "lcp:short", cfg, false); ok {
+		t.Fatalf("short uncached LCP session over-pinned: %q", target)
+	}
+
+	// 4. Partial implicit cache hit (e.g. DeepSeek 64 cached + 2048 input) still pins Turn 2.
+	store.Record("group/deepseek", "lcp:partial", "cand-a", cfg, protocol.Usage{InputTokens: 2048, CacheReadTokens: 64}, false, false)
+	if target, ok := store.Lookup("group/deepseek", "lcp:partial", cfg, false); !ok || target != "cand-a" {
+		t.Fatalf("partial implicit cache hit failed to pin turn 2: (%q, %v)", target, ok)
+	}
+
+	// 5. X-Claude-Code-Session-Id header and Claude Code 2.x JSON metadata.user_id.session_id
+	//    produce the exact same unified affinity session key ("sess:<uuid>").
+	rHdr := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	rHdr.Header.Set("X-Claude-Code-Session-Id", "cc-uuid-777")
+	sHdr, _ := ExtractSessionSignal(rHdr, []byte(`{"messages":[{"role":"user","content":"hi"}]}`), protocol.ProtoAnthropicMessages)
+	rBody := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	sBody, _ := ExtractSessionSignal(rBody, []byte(`{"metadata":{"user_id":"{\"device_id\":\"d1\",\"session_id\":\"cc-uuid-777\"}"},"messages":[{"role":"user","content":"hi"}]}`), protocol.ProtoAnthropicMessages)
+	if sHdr != "sess:cc-uuid-777" || sBody != sHdr {
+		t.Fatalf("header vs metadata.user_id session keys diverged: hdr=%q body=%q", sHdr, sBody)
+	}
+}
+
+func TestAntiBanReviewEdgeCasesUnifiedHeadersPrecedenceOverflowAndPostExpiryDisabled(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	// P1-1a: Anthropic unified 429 with 5h rejected (+15m) and 7d allowed (+5d) MUST choose 15m, NOT 5d/24h!
+	h5h := http.Header{
+		"Anthropic-Ratelimit-Unified-Status":    []string{"rejected"},
+		"Anthropic-Ratelimit-Unified-5h-Status": []string{"rejected"},
+		"Anthropic-Ratelimit-Unified-5h-Reset":  []string{fmt.Sprintf("%d", now.Add(15*time.Minute).Unix())},
+		"Anthropic-Ratelimit-Unified-7d-Status": []string{"allowed"},
+		"Anthropic-Ratelimit-Unified-7d-Reset":  []string{fmt.Sprintf("%d", now.Add(5*24*time.Hour).Unix())},
+	}
+	if d := ParseUpstreamRetryDelay(http.StatusTooManyRequests, h5h, nil, now); d != 15*time.Minute {
+		t.Fatalf("Anthropic 5h-rejected + 7d-allowed delay = %v, want 15m", d)
+	}
+
+	// P1-1b: OpenAI/Anthropic 429 with Retry-After: 2, Remaining-Tokens: 0 (Reset-Tokens: 2s),
+	//        Remaining-Requests: 9950 (Reset-Requests: 12h) MUST choose 2s, NOT 12h!
+	hSplit := http.Header{
+		"Retry-After":                   []string{"2"},
+		"X-Ratelimit-Remaining-Tokens":  []string{"0"},
+		"X-Ratelimit-Reset-Tokens":      []string{"2s"},
+		"X-Ratelimit-Remaining-Requests": []string{"9950"},
+		"X-Ratelimit-Reset-Requests":    []string{"12h"},
+	}
+	if d := ParseUpstreamRetryDelay(http.StatusTooManyRequests, hSplit, nil, now); d != 2*time.Second {
+		t.Fatalf("split bucket 429 delay = %v, want 2s", d)
+	}
+	hSym := http.Header{
+		"X-Ratelimit-Reset-Requests": []string{"1s"},
+		"X-Ratelimit-Reset-Tokens":   []string{"30s"},
+	}
+	if d := ParseUpstreamRetryDelay(http.StatusTooManyRequests, hSym, nil, now); d != 30*time.Second {
+		t.Fatalf("symmetric fallback reset delay = %v, want 30s", d)
+	}
+
+	// P1-2: HTTP 403 ban mentioning Acceptable Use Policy / usage policy MUST trigger KindDisabled (24h), NOT content_refusal!
+	banAUP := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":{"type":"permission_error","message":"This organization has been disabled for violating our Acceptable Use Policy. https://claude.ai/restricted"}}`), nil, now)
+	if banAUP.Kind != KindDisabled || banAUP.Scope != ScopeKey || !banAUP.NoClientRetry {
+		t.Fatalf("403 AUP org-disabled misclassified as %+v, want KindDisabled", banAUP)
+	}
+	banGeneric403 := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":{"message":"Account violates our usage policy"}}`), nil, now)
+	if banGeneric403.Kind != KindAuthBilling || banGeneric403.Scope != ScopeKey {
+		t.Fatalf("403 usage-policy misclassified as %+v, want KindAuthBilling/ScopeKey", banGeneric403)
+	}
+
+	// P1-5: Post-expiry non-disabled ScopeKey failure after a KindDisabled window expires MUST clear disabled=false!
+	cur := now
+	ct := NewCooldownTracker(func() time.Time { return cur })
+	ct.RecordFailure("p", "k1", "m1", ct.NextSeq(), ClassifyHTTPFailure(
+		http.StatusForbidden, nil, []byte(`{"error":{"message":"TEMPORARILY_SUSPENDED"}}`), nil, cur,
+	), config.RoutingConfig{}, false)
+	cur = cur.Add(25 * time.Hour)
+	ct.RecordFailure("p", "k1", "m1", ct.NextSeq(), ClassifyHTTPFailure(
+		http.StatusForbidden, http.Header{"Cf-Mitigated": []string{"challenge"}}, []byte("Just a moment... Cloudflare"), nil, cur,
+	), config.RoutingConfig{}, false)
+	cooling, _, _, disabled := ct.IsCoolingDetailed("p", "k1", "m1")
+	if !cooling || disabled {
+		t.Fatalf("stale disabled latch persisted after expiry: cooling=%v disabled=%v", cooling, disabled)
+	}
+
+	// P2-1: Huge Retry-After / Retry-After-Ms / resets_in_seconds clamp safely without int64 overflow.
+	hugeHdr := http.Header{"Retry-After": []string{"9999999999999"}, "Retry-After-Ms": []string{"9999999999999999"}}
+	if d := ParseRetryAfter(hugeHdr, now); d != maxParsedResetDelay {
+		t.Fatalf("huge Retry-After = %v, want clamped %v", d, maxParsedResetDelay)
+	}
+	if d := ParseUpstreamRetryDelay(http.StatusTooManyRequests, hugeHdr, []byte(`{"resets_in_seconds":1e20}`), now); d != maxParsedResetDelay {
+		t.Fatalf("huge combined reset delay = %v, want clamped %v", d, maxParsedResetDelay)
+	}
+
+	// P2-3: Bare substring "11140" inside a request trace ID on a normal 403 MUST NOT trigger risk_control_refusal!
+	trace403 := ClassifyHTTPFailure(http.StatusForbidden, nil, []byte(`{"error":{"type":"permission_error","message":"forbidden","request_id":"req_1114099"}}`), nil, now)
+	if trace403.Reason == "risk_control_refusal" || trace403.SkipSameProvider {
+		t.Fatalf("403 trace_id false-positived risk_control_refusal: %+v", trace403)
+	}
+}
+
+func TestCooldownPersistenceRestorePruneCorruptAndCloseNoLeak(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cooldowns.json")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	beforeG := runtime.NumGoroutine()
+	ct := NewCooldownTrackerWithPersistence(path, nowFn, 20*time.Millisecond)
+	ct.RecordFailure("anth", "banned", "claude", ct.NextSeq(), FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindDisabled, Reason: "account_disabled",
+	}, config.RoutingConfig{}, false)
+	ct.RecordFailure("codex", "k1", "gpt-5.4", ct.NextSeq(), FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindRateLimit, RetryAfter: 3 * time.Minute, Reason: "rate_limited",
+	}, config.RoutingConfig{}, false)
+	ct.RecordFailure("short", "k1", "m1", ct.NextSeq(), FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient, RetryAfter: 5 * time.Second, Reason: "upstream_transient",
+	}, config.RoutingConfig{}, false)
+
+	if err := ct.Close(); err != nil {
+		t.Fatalf("ct.Close: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("cooldowns.json not persisted: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("cooldowns.json perm = %o, want 0600", info.Mode().Perm())
+	}
+
+	// Simulate restart 1 minute later: "short" expired (pruned), "banned" & "codex" restored!
+	now = now.Add(time.Minute)
+	ct2 := NewCooldownTrackerWithPersistence(path, nowFn, 20*time.Millisecond)
+	cooling, _, reason, disabled := ct2.IsCoolingDetailed("anth", "banned", "any")
+	if !cooling || !disabled || reason != "account_disabled" {
+		t.Fatalf("disabled quarantine not restored: cooling=%v disabled=%v reason=%q", cooling, disabled, reason)
+	}
+	coolingM, _, reasonM, disabledM := ct2.IsCoolingDetailed("codex", "k1", "gpt-5.4")
+	if !coolingM || disabledM || reasonM != "rate_limited" {
+		t.Fatalf("model rate-limit cooldown not restored: cooling=%v disabled=%v reason=%q", coolingM, disabledM, reasonM)
+	}
+	if coolingS, _, _ := ct2.IsCooling("short", "k1", "m1"); coolingS {
+		t.Fatalf("expired transient cooldown should not be restored after restart")
+	}
+
+	// Resetting all cooldowns and closing must flush empty [] so cleared entries never resurrect.
+	if cleared := ct2.Reset("", "", ""); cleared != 2 {
+		t.Fatalf("Reset cleared %d, want 2", cleared)
+	}
+	if err := ct2.Close(); err != nil {
+		t.Fatalf("ct2.Close: %v", err)
+	}
+	ct3 := NewCooldownTrackerWithPersistence(path, nowFn, 20*time.Millisecond)
+	if len(ct3.Snapshot()) != 0 {
+		t.Fatalf("cleared cooldowns resurrected after restart: %+v", ct3.Snapshot())
+	}
+	_ = ct3.Close()
+
+	// Corrupt JSON must degrade cleanly to empty tracker without panicking.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ct4 := NewCooldownTrackerWithPersistence(corruptPath, nowFn, 20*time.Millisecond)
+	if len(ct4.Snapshot()) != 0 {
+		t.Fatalf("corrupt cooldowns.json yielded non-empty snapshot")
+	}
+	_ = ct4.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= beforeG+4 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("cooldown persister goroutine leak: before=%d after=%d", beforeG, runtime.NumGoroutine())
+}

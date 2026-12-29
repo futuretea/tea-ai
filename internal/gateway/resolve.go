@@ -37,6 +37,25 @@ func (h *Handler) resolveRoute(
 	modelRef protocol.ModelRef,
 	suffix string,
 ) (resolvedRoute, int, error) {
+	return h.resolveRouteWithCross(cfg, proto, modelRef, suffix, protocol.IsCrossProtocolEligible(proto, suffix))
+}
+
+func (h *Handler) resolveNativeOnlyRoute(
+	cfg *config.Config,
+	proto protocol.Protocol,
+	modelRef protocol.ModelRef,
+	suffix string,
+) (resolvedRoute, int, error) {
+	return h.resolveRouteWithCross(cfg, proto, modelRef, suffix, false)
+}
+
+func (h *Handler) resolveRouteWithCross(
+	cfg *config.Config,
+	proto protocol.Protocol,
+	modelRef protocol.ModelRef,
+	suffix string,
+	allowCross bool,
+) (resolvedRoute, int, error) {
 	if cfg == nil {
 		return resolvedRoute{}, http.StatusServiceUnavailable, fmt.Errorf("gateway config is not loaded")
 	}
@@ -44,7 +63,6 @@ func (h *Handler) resolveRoute(
 	if !ok {
 		return resolvedRoute{}, http.StatusBadRequest, fmt.Errorf("model %q must use <provider>/<model> or group/<id> format", modelRef.Base+modelRef.RawSuffix)
 	}
-	allowCross := protocol.IsCrossProtocolEligible(proto, suffix)
 	if prefix == "group" {
 		route, code, err := resolveGroupRoute(cfg, proto, rest, allowCross)
 		route.ThinkingOverride = modelRef.Thinking
@@ -173,6 +191,9 @@ func expandProviderCandidates(providerID, modelID, keyFilter string, upProto pro
 			Priority:         k.Priority,
 			ProxyURL:         k.ProxyURL,
 			DisableCooling:   k.DisableCooling,
+			MaxConcurrency:   k.MaxConcurrency,
+			MaxRPM:           k.MaxRPM,
+			AccountsAtOnce:   p.AccountsAtOnce,
 			CostPerMTok:      cost,
 			UpstreamProtocol: upProto,
 			Provider:         p,
@@ -258,11 +279,7 @@ func SessionFingerprint(body []byte, proto protocol.Protocol) string {
 
 func sessionSignalFromSignals(sig protocol.InboundSignals) (string, bool) {
 	if sig.ExplicitSessionID != "" {
-		prefix := sig.SessionSource
-		if prefix == "" {
-			prefix = "hdr"
-		}
-		return prefix + ":" + sig.ExplicitSessionID, sig.WithinTurn
+		return "sess:" + sig.ExplicitSessionID, sig.WithinTurn
 	}
 	if fp := fingerprintPrefixTexts(sig.PrefixTexts); fp != "" {
 		return "lcp:" + fp, sig.WithinTurn
@@ -305,4 +322,44 @@ func sampleBounded(s string) string {
 	third := maxLCPSampleBytes / 3
 	mid := len(s) / 2
 	return s[:third] + "|" + s[mid-third/2:mid+third/2] + "|" + s[len(s)-third:]
+}
+
+func resolveWSTurnModelSpec(caller *CallerIdentity, cand Candidate, routeScope string, baseSpec protocol.TargetSpec, rawModel string, hasModel, isFirst bool) (protocol.TargetSpec, string, string) {
+	spec := baseSpec
+	if isFirst || !hasModel || strings.TrimSpace(rawModel) == "" {
+		return spec, "", ""
+	}
+	modelRef, allowed := resolveModelRefForCaller(caller, rawModel)
+	if !allowed {
+		return spec, "model_not_allowed", "requested model is not permitted for this API key"
+	}
+	prefix, rest, ok := splitModelRef(modelRef.Base)
+	if !ok {
+		return spec, "invalid_request", `model must use <provider>/<model> or group/<id> format`
+	}
+	if prefix == cand.ProviderID {
+		spec.UpstreamModel, spec.ThinkingOverride = rest, modelRef.Thinking
+		return spec, "", ""
+	}
+	if prefix == "group" && "group/"+rest == routeScope {
+		spec.ThinkingOverride = modelRef.Thinking
+		return spec, "", ""
+	}
+	return spec, "model_switch_unsupported", "switching to a different provider mid-WebSocket is not supported; open a new WebSocket connection"
+}
+
+func (h *Handler) resolveInitialWSRoutePayload(r *http.Request, caller *CallerIdentity, cfg *config.Config, firstFrame []byte) (resolvedRoute, protocol.InboundSignals, string, string) {
+	rawModel, ok := protocol.ExtractTopLevelModel(firstFrame)
+	if !ok || strings.TrimSpace(rawModel) == "" {
+		return resolvedRoute{}, protocol.InboundSignals{}, "invalid_request", `first WebSocket frame must include string field "model" in <provider>/<model> format`
+	}
+	modelRef, allowed := resolveModelRefForCaller(caller, rawModel)
+	if !allowed {
+		return resolvedRoute{}, protocol.InboundSignals{}, "model_not_allowed", "requested model is not permitted for this API key"
+	}
+	route, _, err := h.resolveNativeOnlyRoute(cfg, protocol.ProtoOpenAIResponses, modelRef, "/responses")
+	if err != nil {
+		return resolvedRoute{}, protocol.InboundSignals{}, "routing_error", h.cleanError(err)
+	}
+	return route, protocol.InspectInboundRequest(protocol.ProtoOpenAIResponses, r, firstFrame, "/responses"), "", ""
 }

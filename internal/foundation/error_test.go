@@ -178,7 +178,52 @@ func TestOutboundClientPoolPreservesBaseTransportAndCaches(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || dialCalls.Load() == 0 {
 		t.Fatalf("proxied GET status=%d dialCalls=%d, want 200 and >0", resp.StatusCode, dialCalls.Load())
 	}
+
+	// ClientForScope isolates distinct accounts onto separate *http.Transport instances even on empty proxy.
+	k1, err := pool.ClientForScope("", "anthropic/k1")
+	if err != nil {
+		t.Fatalf("ClientForScope(k1) failed: %v", err)
+	}
+	k2, err := pool.ClientForScope("", "anthropic/k2")
+	if err != nil {
+		t.Fatalf("ClientForScope(k2) failed: %v", err)
+	}
+	k1Again, err := pool.ClientForScope("", "anthropic/k1")
+	if err != nil {
+		t.Fatalf("ClientForScope(k1 again) failed: %v", err)
+	}
+	if k1 != k1Again {
+		t.Fatalf("expected same scoped client reuse: %p != %p", k1, k1Again)
+	}
+	if k1 == k2 || k1.Transport == k2.Transport {
+		t.Fatalf("distinct account scopes shared HTTP client/transport: k1=%p/%p k2=%p/%p", k1, k1.Transport, k2, k2.Transport)
+	}
+
+	// Reset drops cached scoped clients so key rotations start fresh TLS pools.
+	pool.Reset()
+	k1AfterReset, err := pool.ClientForScope("", "anthropic/k1")
+	if err != nil {
+		t.Fatalf("ClientForScope after Reset failed: %v", err)
+	}
+	if k1AfterReset == k1 || k1AfterReset.Transport == k1.Transport {
+		t.Fatalf("Reset did not rotate scoped transport")
+	}
+
+	// Custom non-*http.Transport RoundTripper falls back cleanly to base when proxyURL is empty.
+	customRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	rtBase := &http.Client{Transport: customRT}
+	rtPool := foundation.NewOutboundClientPool(rtBase, nil)
+	gotRT, err := rtPool.ClientForScope("", "prov/k1")
+	if err != nil || gotRT != rtBase {
+		t.Fatalf("non-*http.Transport fallback = (%p, %v), want %p", gotRT, err, rtBase)
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestIsLoopbackHostAndAddr(t *testing.T) {
 	for _, host := range []string{"localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]", "::1%lo0", "::ffff:127.0.0.1", "::ffff:127.0.0.2"} {

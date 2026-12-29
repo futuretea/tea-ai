@@ -657,12 +657,30 @@ providers:
     api_key: none
     endpoints:
       anthropic: http://127.0.0.1:8787
+    payload:
+      default:
+        max_tokens: 4096
+  zhipu-coding:
+    preset: zhipu-coding
+    keys:
+      - id: k1
+        api_key: ${Z1}
+      - id: k2
+        api_key: ${Z2}
+      - id: k3
+        api_key: ${Z3}
 groups:
   risky-group:
     strategy: rotate
     bootstrap_timeout_seconds: 15
     members:
       - magpie/claude-sonnet-4-6
+  churn-plan:
+    strategy: rotate
+    affinity:
+      mode: off
+    members:
+      - zhipu-coding/glm-5
 `
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(riskyYAML), 0o600); err != nil {
 		t.Fatal(err)
@@ -695,8 +713,11 @@ groups:
 		"reverse_proxy_missing_trusted_proxies",
 		"remote_safe_mode_auto",
 		"aggregator_missing_passthrough_only",
+		"passthrough_with_payload_rules",
+		"coding_plan_multi_key_shared_egress",
 		"passthrough_group_session_churn",
 		"passthrough_group_short_bootstrap",
+		"coding_plan_group_session_churn",
 	} {
 		if !codes[want] {
 			t.Fatalf("doctor missing expected warning %q (got %+v)", want, rep.Warnings)

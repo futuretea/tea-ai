@@ -2,14 +2,12 @@ package gateway
 
 import (
 	"encoding/json"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
-	"github.com/futuretea/tea-ai/internal/paths"
 	"github.com/futuretea/tea-ai/internal/protocol"
 )
 
@@ -34,17 +32,12 @@ type AffinityEntry struct {
 // AffinityStore manages cross-protocol prompt-cache session affinity in memory
 // with 8192->4096 LRU pruning and 60s debounced atomic 0600 disk persistence.
 type AffinityStore struct {
-	mu            sync.Mutex
-	flushMu       sync.Mutex
-	path          string
-	nowFn         func() time.Time
-	flushInterval time.Duration
-	entries       map[string]*AffinityEntry
-	dirty         bool
-	closed        bool
-	dirtyCh       chan struct{}
-	stopCh        chan struct{}
-	doneCh        chan struct{}
+	mu        sync.Mutex
+	path      string
+	nowFn     func() time.Time
+	entries   map[string]*AffinityEntry
+	dirty     bool
+	persister *debouncedJSONFile
 }
 
 func NewAffinityStore(path string, nowFn func() time.Time, flushInterval time.Duration) *AffinityStore {
@@ -55,32 +48,18 @@ func NewAffinityStore(path string, nowFn func() time.Time, flushInterval time.Du
 		flushInterval = defaultAffinityFlush
 	}
 	s := &AffinityStore{
-		path:          path,
-		nowFn:         nowFn,
-		flushInterval: flushInterval,
-		entries:       make(map[string]*AffinityEntry),
-		dirtyCh:       make(chan struct{}, 1),
-		stopCh:        make(chan struct{}),
-		doneCh:        make(chan struct{}),
+		path:    path,
+		nowFn:   nowFn,
+		entries: make(map[string]*AffinityEntry),
 	}
 	s.loadFromDisk()
-	if s.path != "" {
-		go s.flushLoop()
-	} else {
-		close(s.doneCh)
-	}
+	s.persister = newDebouncedJSONFile(path, flushInterval, s.marshalDirty, s.restoreDirty)
 	return s
 }
 
 func (s *AffinityStore) loadFromDisk() {
-	if s.path == "" {
-		return
-	}
-	if err := paths.RefuseSymlink(s.path); err != nil {
-		return
-	}
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
+	raw, ok := readPrivateJSONFile(s.path)
+	if !ok {
 		return
 	}
 	var list []AffinityEntry
@@ -99,60 +78,22 @@ func (s *AffinityStore) loadFromDisk() {
 	}
 }
 
-func (s *AffinityStore) flushLoop() {
-	defer close(s.doneCh)
-	var timer *time.Timer
-	var timerC <-chan time.Time
-	defer func() {
-		if timer != nil {
-			timer.Stop()
-		}
-	}()
-
-	for {
-		select {
-		case <-s.stopCh:
-			_ = s.Flush()
-			return
-		case <-s.dirtyCh:
-			if timer == nil {
-				timer = time.NewTimer(s.flushInterval)
-				timerC = timer.C
-			}
-		case <-timerC:
-			timer = nil
-			timerC = nil
-			_ = s.Flush()
-		}
-	}
-}
-
 // Close stops the background debounce goroutine and flushes pending changes.
 func (s *AffinityStore) Close() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s == nil {
 		return nil
 	}
-	s.closed = true
-	close(s.stopCh)
-	s.mu.Unlock()
-	<-s.doneCh
-	return nil
+	return s.persister.Close()
 }
 
 // Flush atomically persists dirty affinity entries to disk with mode 0600.
-func (s *AffinityStore) Flush() error {
-	if s.path == "" {
-		return nil
-	}
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
+func (s *AffinityStore) Flush() error { return s.persister.Flush() }
 
+func (s *AffinityStore) marshalDirty() ([]byte, bool, error) {
 	s.mu.Lock()
 	if !s.dirty {
 		s.mu.Unlock()
-		return nil
+		return nil, false, nil
 	}
 	now := s.nowFn()
 	list := make([]AffinityEntry, 0, len(s.entries))
@@ -173,16 +114,13 @@ func (s *AffinityStore) Flush() error {
 		return list[i].SessionID < list[j].SessionID
 	})
 	raw, err := json.MarshalIndent(list, "", "  ")
-	if err == nil {
-		err = paths.AtomicWriteFile(s.path, append(raw, '\n'), 0o600)
-	}
-	if err != nil {
-		s.mu.Lock()
-		s.dirty = true
-		s.mu.Unlock()
-		return err
-	}
-	return nil
+	return raw, true, err
+}
+
+func (s *AffinityStore) restoreDirty() {
+	s.mu.Lock()
+	s.dirty = true
+	s.mu.Unlock()
 }
 
 // Lookup resolves a bound target ID for (scope, sessionID) respecting mode.
@@ -197,20 +135,28 @@ func (s *AffinityStore) Lookup(scope, sessionID string, cfg config.AffinityConfi
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e := s.entries[affinityKey(scope, sessionID)]
+	k := affinityKey(scope, sessionID)
+	e := s.entries[k]
 	if e == nil {
 		return "", false
 	}
 	now := s.nowFn()
 	if now.After(e.HotUntil) {
-		delete(s.entries, affinityKey(scope, sessionID))
+		delete(s.entries, k)
 		return "", false
 	}
-	if mode == "auto" && !withinTurn && e.HotTokens < affinityHotCacheTokens {
+	if !isAutoAffinityHit(mode, sessionID, withinTurn, e.HotTokens) {
 		return "", false
 	}
 	e.LastSeen = now
 	return e.TargetID, true
+}
+
+func isAutoAffinityHit(mode, sessionID string, withinTurn bool, hotTokens int64) bool {
+	if mode != "auto" || withinTurn || isExplicitSessionID(sessionID) {
+		return true
+	}
+	return hotTokens >= affinityHotCacheTokens
 }
 
 // Record updates affinity state after a successful upstream call, honoring
@@ -222,30 +168,21 @@ func (s *AffinityStore) Record(
 	failoverOccurred bool,
 	failoverQuotaOrAuth bool,
 ) {
-	if sessionID == "" || targetID == "" {
-		return
-	}
-	mode := normalizeAffinityMode(cfg.Mode)
-	if mode == "off" {
+	if sessionID == "" || targetID == "" || normalizeAffinityMode(cfg.Mode) == "off" {
 		return
 	}
 	now := s.nowFn()
 	ttl := resolveAffinityTTL(cfg.TTLSeconds)
-	cacheTokens := usage.CacheReadTokens + usage.CacheWriteTokens
+	cacheTokens := effectiveAffinityTokens(usage)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	k := affinityKey(scope, sessionID)
-	existing := s.entries[k]
-	if existing != nil && now.Before(existing.HotUntil) {
-		if existing.TargetID != targetID {
-			if !shouldRebind(cfg.RebindOn, failoverOccurred, failoverQuotaOrAuth) {
-				return
-			}
-		} else if existing.HotTokens > cacheTokens {
-			cacheTokens = existing.HotTokens
-		}
+	var ok bool
+	cacheTokens, ok = resolveAffinityUpdate(s.entries[k], targetID, cacheTokens, now, cfg.RebindOn, failoverOccurred, failoverQuotaOrAuth)
+	if !ok {
+		return
 	}
 	s.entries[k] = &AffinityEntry{
 		Scope:     scope,
@@ -261,6 +198,37 @@ func (s *AffinityStore) Record(
 	s.markDirtyLocked()
 }
 
+func effectiveAffinityTokens(usage protocol.Usage) int64 {
+	cacheTokens := usage.CacheReadTokens + usage.CacheWriteTokens
+	if usage.InputTokens >= affinityHotCacheTokens && usage.InputTokens > cacheTokens {
+		// Implicit prefix-caching vendors (OpenAI, Codex, Gemini, DeepSeek, Coding Plans)
+		// may report 0 cache_write_tokens on turn 1 or small partial cache reads; promote
+		// >=1024 input tokens so turn 2 sticks to the same account and hits prefix cache.
+		return usage.InputTokens
+	}
+	return cacheTokens
+}
+
+func resolveAffinityUpdate(
+	existing *AffinityEntry,
+	targetID string,
+	cacheTokens int64,
+	now time.Time,
+	rebindOn string,
+	failoverOccurred, failoverQuotaOrAuth bool,
+) (int64, bool) {
+	if existing == nil || !now.Before(existing.HotUntil) {
+		return cacheTokens, true
+	}
+	if existing.TargetID != targetID {
+		return cacheTokens, shouldRebind(rebindOn, failoverOccurred, failoverQuotaOrAuth)
+	}
+	if existing.HotTokens > cacheTokens {
+		return existing.HotTokens, true
+	}
+	return cacheTokens, true
+}
+
 func resolveAffinityTTL(seconds int) time.Duration {
 	if seconds > 0 {
 		return time.Duration(seconds) * time.Second
@@ -270,13 +238,7 @@ func resolveAffinityTTL(seconds int) time.Duration {
 
 func (s *AffinityStore) markDirtyLocked() {
 	s.dirty = true
-	if s.closed || s.path == "" {
-		return
-	}
-	select {
-	case s.dirtyCh <- struct{}{}:
-	default:
-	}
+	s.persister.markDirty()
 }
 
 func shouldRebind(rebindOn string, failoverOccurred, failoverQuotaOrAuth bool) bool {
@@ -301,6 +263,12 @@ func normalizeAffinityMode(mode string) string {
 
 func affinityKey(scope, sessionID string) string {
 	return scope + "\x00" + sessionID
+}
+
+func isExplicitSessionID(sessionID string) bool {
+	return strings.HasPrefix(sessionID, "sess:") ||
+		strings.HasPrefix(sessionID, "hdr:") ||
+		strings.HasPrefix(sessionID, "body:")
 }
 
 func pruneLRU(m map[string]*AffinityEntry, target int) {

@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -59,14 +58,23 @@ func TestHoldWriterFailoverZeroBytesLeaked(t *testing.T) {
 		t.Fatalf("HoldWriter leaked %d bytes on empty SSE stream", rec2.Body.Len())
 	}
 
-	// Case 3: Bootstrap timeout before first substantive output -> ErrBootstrapTimeout, 0 bytes leaked.
+	// Case 3: Bootstrap timeout after 200 SSE headers -> commits and flushes held
+	// buffer WITHOUT canceling the healthy slow-thinking upstream connection.
+	upstreamAborted := make(chan bool, 1)
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, ": waiting\n\n")
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
-		<-r.Context().Done()
+		select {
+		case <-time.After(140 * time.Millisecond):
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"after-thinking\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			upstreamAborted <- false
+		case <-r.Context().Done():
+			upstreamAborted <- true
+		}
 	}))
 	defer slowSrv.Close()
 
@@ -76,12 +84,15 @@ func TestHoldWriterFailoverZeroBytesLeaked(t *testing.T) {
 		UpstreamURL:   slowSrv.URL,
 		UpstreamModel: "b",
 		RewriteBody:   true,
-	}, slowSrv.Client(), HoldOptions{Enabled: true, BootstrapTimeout: 80 * time.Millisecond})
-	if !errors.Is(err3, ErrBootstrapTimeout) || out3.Committed || !out3.TimedOut {
-		t.Fatalf("expected ErrBootstrapTimeout uncommitted, got out=%+v err=%v", out3, err3)
+	}, slowSrv.Client(), HoldOptions{Enabled: true, BootstrapTimeout: 50 * time.Millisecond})
+	if err3 != nil || !out3.Committed || out3.TimedOut {
+		t.Fatalf("expected non-aborting flush commit, got out=%+v err=%v", out3, err3)
 	}
-	if rec3.Body.Len() != 0 {
-		t.Fatalf("HoldWriter leaked %d bytes on bootstrap timeout", rec3.Body.Len())
+	if <-upstreamAborted {
+		t.Fatalf("bootstrap flush timer aborted healthy slow-thinking upstream")
+	}
+	if !strings.Contains(rec3.Body.String(), ": waiting") || !strings.Contains(rec3.Body.String(), `"after-thinking"`) {
+		t.Fatalf("expected flushed keepalive + trailing thinking delta, got %q", rec3.Body.String())
 	}
 }
 
@@ -174,136 +185,98 @@ func TestHoldWriterPostCommitInlineErrorAnd3xxAnd204(t *testing.T) {
 	}
 }
 
-func TestAttemptCommitterTimeoutCommitRace(t *testing.T) {
-	// I4: bootstrap timeout expiration and commit must be strictly mutually exclusive
-	// across repeated concurrent races:
-	// - If commit wins: headers/bytes are written and attemptCtx is NEVER canceled by bootTimer.
-	// - If timeout wins: ErrBootstrapTimeout is returned, 0 bytes are written, and attemptCtx is canceled.
-	var commitWins, timeoutWins int
+func TestAttemptCommitterFlushTimerCommitRace(t *testing.T) {
+	// Non-aborting flush timer and substantive frame commit must race cleanly
+	// under -race: headers are committed exactly once, buffered bytes are flushed
+	// exactly once, and finish() prevents any post-return write to ResponseWriter.
 	for i := range 150 {
 		var timerDelay, commitDelay time.Duration
 		switch {
 		case i < 40:
-			// Commit-first pressure: timer fires very soon after commit.
 			timerDelay = 1500 * time.Microsecond
 			commitDelay = 0
 		case i < 80:
-			// Timeout-first pressure: timer expires before commit.
 			timerDelay = 150 * time.Microsecond
 			commitDelay = 1500 * time.Microsecond
 		default:
-			// Tight concurrent race right on the boundary.
 			timerDelay = time.Duration(((i-80)%5)+1) * 100 * time.Microsecond
 			commitDelay = timerDelay / 2
 		}
-		attemptCtx, cancel, state, bootTimer := startBootstrapGuard(context.Background(), TargetSpec{
-			Protocol: ProtoOpenAIChat,
-		}, HoldOptions{
-			Enabled:          true,
-			BootstrapTimeout: timerDelay,
-		})
 
 		rec := httptest.NewRecorder()
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 		}
-		committer := newAttemptCommitter(rec, resp, state, bootTimer)
+		committer := newAttemptCommitter(rec, resp)
+		if err := committer.emitFrame([]byte(": keepalive\n\n"), false, 48, 1<<20); err != nil {
+			t.Fatalf("iter %d: buffer keepalive: %v", i, err)
+		}
+		committer.armFlushTimer(TargetSpec{Protocol: ProtoOpenAIChat}, HoldOptions{
+			Enabled:          true,
+			BootstrapTimeout: timerDelay,
+		})
 
 		if commitDelay > 0 {
 			time.Sleep(commitDelay)
 		}
-		var buf bytes.Buffer
-		buf.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
-		err := committer.commitSSE(&buf)
+		if err := committer.emitFrame([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"), true, 48, 1<<20); err != nil {
+			t.Fatalf("iter %d: emit substantive frame: %v", i, err)
+		}
+		committer.finish()
 
-		// Wait past timerDelay to verify a late timer callback never cancels a committed stream.
+		// Wait past timerDelay to verify a late timer callback never races or double-writes.
 		time.Sleep(timerDelay + time.Millisecond)
 
-		if err == nil {
-			commitWins++
-			if !committer.committed {
-				t.Fatalf("iter %d: commitSSE returned nil but committed=false", i)
-			}
-			if attemptCtx.Err() != nil {
-				t.Fatalf("iter %d: bootTimer canceled attemptCtx after commit won: %v", i, attemptCtx.Err())
-			}
-			if rec.Header().Get("X-Accel-Buffering") != "no" || rec.Body.Len() == 0 {
-				t.Fatalf("iter %d: commit won without writing SSE headers/body: hdr=%v body=%q", i, rec.Header(), rec.Body.String())
-			}
-			// Repeated commit must be idempotent.
-			if err2 := committer.commitSSE(nil); err2 != nil {
-				t.Fatalf("iter %d: repeated commitSSE returned %v, want nil", i, err2)
-			}
-		} else {
-			if !errors.Is(err, ErrBootstrapTimeout) {
-				t.Fatalf("iter %d: unexpected commit error: %v", i, err)
-			}
-			timeoutWins++
-			if committer.committed {
-				t.Fatalf("iter %d: timeout won but committed=true", i)
-			}
-			if rec.Body.Len() != 0 || rec.Flushed || rec.Header().Get("X-Accel-Buffering") != "" {
-				t.Fatalf("iter %d: timeout leaked bytes or headers: len=%d flushed=%v hdr=%v", i, rec.Body.Len(), rec.Flushed, rec.Header())
-			}
-			if attemptCtx.Err() == nil {
-				t.Fatalf("iter %d: timeout won but attemptCtx was not canceled", i)
-			}
+		if !committer.isCommitted() {
+			t.Fatalf("iter %d: expected committed=true", i)
 		}
-
-		if bootTimer != nil {
-			bootTimer.Stop()
+		body := rec.Body.String()
+		if strings.Count(body, ": keepalive") != 1 || strings.Count(body, `"content":"hi"`) != 1 {
+			t.Fatalf("iter %d: duplicate or missing frames: %q", i, body)
 		}
-		cancel()
-	}
-	if commitWins == 0 || timeoutWins == 0 {
-		t.Fatalf("expected both race outcomes to occur, got commitWins=%d timeoutWins=%d", commitWins, timeoutWins)
+		if rec.Header().Get("X-Accel-Buffering") != "no" {
+			t.Fatalf("iter %d: missing X-Accel-Buffering header", i)
+		}
 	}
 }
 
 func TestPassthroughOnlyDisablesDefaultBootstrapTimeoutWithoutFlag(t *testing.T) {
-	// 1. Direct guard check: PassthroughOnly + BootstrapTimeout==0 must NOT arm a timer
+	// 1. Direct wait check: PassthroughOnly + BootstrapTimeout==0 must NOT arm a timer
 	//    even when caller leaves DisableBootstrapTimeout=false.
-	_, cancel1, _, timer1 := startBootstrapGuard(context.Background(), TargetSpec{
-		Protocol:        ProtoOpenAIChat,
-		PassthroughOnly: true,
-	}, HoldOptions{
-		Enabled:                 true,
-		BootstrapTimeout:        0,
-		DisableBootstrapTimeout: false,
-	})
-	defer cancel1()
-	if timer1 != nil {
-		timer1.Stop()
-		t.Fatalf("startBootstrapGuard armed default bootstrap timer for PassthroughOnly with BootstrapTimeout=0")
+	if w := resolveSSEFlushWait(TargetSpec{Protocol: ProtoOpenAIChat, PassthroughOnly: true}, HoldOptions{
+		Enabled: true, BootstrapTimeout: 0, DisableBootstrapTimeout: false,
+	}); w != 0 {
+		t.Fatalf("expected 0 flush wait for PassthroughOnly with BootstrapTimeout=0, got %v", w)
 	}
 
-	// 2. Non-passthrough with BootstrapTimeout==0 still arms the default timer.
-	_, cancel2, _, timer2 := startBootstrapGuard(context.Background(), TargetSpec{
-		Protocol:        ProtoOpenAIChat,
-		PassthroughOnly: false,
-	}, HoldOptions{
-		Enabled:          true,
-		BootstrapTimeout: 0,
-	})
-	defer cancel2()
-	if timer2 == nil {
-		t.Fatalf("startBootstrapGuard did not arm default bootstrap timer for non-passthrough spec")
+	// 2. Non-passthrough with BootstrapTimeout==0 still arms the default flush timer.
+	if w := resolveSSEFlushWait(TargetSpec{Protocol: ProtoOpenAIChat, PassthroughOnly: false}, HoldOptions{
+		Enabled: true, BootstrapTimeout: 0,
+	}); w != DefaultBootstrapWait {
+		t.Fatalf("expected default flush wait %v, got %v", DefaultBootstrapWait, w)
 	}
-	timer2.Stop()
 
-	// 3. PassthroughOnly with explicit positive BootstrapTimeout still honors that explicit timeout.
+	// 3. PassthroughOnly with explicit positive BootstrapTimeout flushes buffered frames
+	//    at that timeout while keeping the slow upstream stream alive to completion.
+	flushedCh := make(chan struct{}, 1)
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, ": waiting\n\n")
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
-		<-r.Context().Done()
+		<-flushedCh
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
 	}))
 	defer slowSrv.Close()
 
-	rec := httptest.NewRecorder()
+	rec := &notifyFlushRecorder{ResponseRecorder: httptest.NewRecorder(), onFlush: func() {
+		select {
+		case flushedCh <- struct{}{}:
+		default:
+		}
+	}}
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	out, err := ForwardAttempt(context.Background(), rec, req, []byte(`{"model":"a/b","stream":true}`), TargetSpec{
 		Protocol:        ProtoOpenAIChat,
@@ -313,9 +286,24 @@ func TestPassthroughOnlyDisablesDefaultBootstrapTimeoutWithoutFlag(t *testing.T)
 		PassthroughOnly: true,
 	}, slowSrv.Client(), HoldOptions{
 		Enabled:          true,
-		BootstrapTimeout: 60 * time.Millisecond,
+		BootstrapTimeout: 50 * time.Millisecond,
 	})
-	if !errors.Is(err, ErrBootstrapTimeout) || out.Committed || !out.TimedOut {
-		t.Fatalf("explicit positive BootstrapTimeout on PassthroughOnly did not fire: out=%+v err=%v", out, err)
+	if err != nil || !out.Committed || out.TimedOut {
+		t.Fatalf("explicit positive BootstrapTimeout on PassthroughOnly must flush without abort: out=%+v err=%v", out, err)
+	}
+	if !strings.Contains(rec.Body.String(), `"content":"ok"`) {
+		t.Fatalf("missing trailing frame after flush: %q", rec.Body.String())
+	}
+}
+
+type notifyFlushRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (r *notifyFlushRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	if r.onFlush != nil {
+		r.onFlush()
 	}
 }

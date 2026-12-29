@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,29 +34,30 @@ const (
 type CooldownKind string
 
 const (
-	KindTransient   CooldownKind = "transient"
-	KindRateLimit   CooldownKind = "rate_limit"
-	KindAuthBilling CooldownKind = "auth_billing"
+	KindTransient     CooldownKind = "transient"
+	KindOverload      CooldownKind = "overload"
+	KindModelNotFound CooldownKind = "model_not_found"
+	KindRateLimit     CooldownKind = "rate_limit"
+	KindAuthBilling   CooldownKind = "auth_billing"
+	KindDisabled      CooldownKind = "account_disabled"
 )
+
+const farRateLimitThreshold = 5 * time.Minute
 
 // FailureDecision describes how the gateway should react to an upstream failure.
 type FailureDecision struct {
-	Action        ErrorAction
-	Scope         CooldownScope
-	Kind          CooldownKind
-	RetryAfter    time.Duration
-	Reason        string
-	IsQuotaOrAuth bool
-	NoClientRetry bool
+	Action           ErrorAction
+	Scope            CooldownScope
+	Kind             CooldownKind
+	RetryAfter       time.Duration
+	Reason           string
+	IsQuotaOrAuth    bool
+	NoClientRetry    bool
+	SkipSameProvider bool
 }
 
-func (d FailureDecision) ShouldContinue() bool {
-	return d.Action == ActionContinue || d.Action == ActionContinueAndCooldown
-}
-
-func (d FailureDecision) ShouldCooldown() bool {
-	return (d.Action == ActionContinueAndCooldown || d.Action == ActionStopAndCooldown) && d.Scope != ScopeNone
-}
+func (d FailureDecision) ShouldContinue() bool { return d.Action == ActionContinue || d.Action == ActionContinueAndCooldown }
+func (d FailureDecision) ShouldCooldown() bool { return (d.Action == ActionContinueAndCooldown || d.Action == ActionStopAndCooldown) && d.Scope != ScopeNone }
 
 // ClassifyTransportError converts a pre-response network/timeout/empty-stream error
 // into a retryable model-scoped transient failure decision.
@@ -71,8 +71,9 @@ func ClassifyTransportError(reason string) FailureDecision {
 }
 
 // ClassifyHTTPFailure evaluates custom request_scoped_errors first, followed by
-// built-in LLM error semantics (context overflow, refusals, auth/billing,
-// rate-limit, overload/404, and transient 5xx).
+// built-in LLM error semantics (context overflow, account suspension/TOS, risk
+// control, AUP refusals, Cloudflare WAF, auth/billing, rate-limit, overload/404,
+// and transient 5xx).
 func ClassifyHTTPFailure(
 	status int,
 	headers http.Header,
@@ -81,26 +82,78 @@ func ClassifyHTTPFailure(
 	now time.Time,
 ) FailureDecision {
 	lowerBody := strings.ToLower(string(body))
-	retryAfter := ParseRetryAfter(headers, now)
+	retryAfter := ParseUpstreamRetryDelay(status, headers, body, now)
 
-	if dec, matched := matchCustomRules(status, string(body), lowerBody, retryAfter, rules); matched {
+	dec := classifyHTTPFailureCore(status, headers, string(body), lowerBody, retryAfter, rules)
+	if headers != nil && strings.EqualFold(strings.TrimSpace(headers.Get("X-Should-Retry")), "false") {
+		dec.NoClientRetry = true
+		dec.SkipSameProvider = true
+	}
+	return dec
+}
+
+func classifyHTTPFailureCore(
+	status int,
+	headers http.Header,
+	rawBody, lowerBody string,
+	retryAfter time.Duration,
+	rules []config.ErrorActionRule,
+) FailureDecision {
+	if dec, matched := matchCustomRules(status, rawBody, lowerBody, retryAfter, rules); matched {
 		return dec
 	}
-	if dec, ok := classifySpecialClientErrors(status, lowerBody); ok {
+	if dec, ok := classifyEarlyTerminalErrors(status, lowerBody); ok {
 		return dec
 	}
-	if dec, ok := classifyAuthOrBilling(status, lowerBody); ok {
+	if dec, ok := classifyAccountOrRiskErrors(status, headers, rawBody, lowerBody, retryAfter); ok {
 		return dec
+	}
+	if dec, ok := classifyAuthOrBilling(status, lowerBody, retryAfter); ok {
+		return dec
+	}
+	if status == http.StatusUnavailableForLegalReasons || isRefusalBody(lowerBody) {
+		return FailureDecision{
+			Action: ActionContinue, Scope: ScopeNone, Reason: "content_refusal",
+			SkipSameProvider: true,
+		}
 	}
 	return classifyRetryableStatus(status, lowerBody, retryAfter)
 }
 
-func classifySpecialClientErrors(status int, lowerBody string) (FailureDecision, bool) {
+func classifyEarlyTerminalErrors(status int, lowerBody string) (FailureDecision, bool) {
 	if isContextOverflow(lowerBody) {
 		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "context_overflow"}, true
 	}
-	if status == http.StatusUnavailableForLegalReasons || isRefusalBody(lowerBody) {
-		return FailureDecision{Action: ActionContinue, Scope: ScopeNone, Reason: "content_refusal"}, true
+	if status == http.StatusServiceUnavailable && isUpstreamTOSPoolPause(lowerBody) {
+		return FailureDecision{
+			Action: ActionContinue, Scope: ScopeNone, Reason: "upstream_tos_pause",
+			IsQuotaOrAuth: true, NoClientRetry: true, SkipSameProvider: true,
+		}, true
+	}
+	return FailureDecision{}, false
+}
+
+func classifyAccountOrRiskErrors(status int, headers http.Header, rawBody, lowerBody string, retryAfter time.Duration) (FailureDecision, bool) {
+	if isAccountDisabledBody(status, lowerBody) {
+		return FailureDecision{
+			Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindDisabled,
+			RetryAfter: retryAfter, Reason: "account_disabled",
+			IsQuotaOrAuth: true, NoClientRetry: true,
+		}, true
+	}
+	if isRiskControlRefusal(status, rawBody, lowerBody) {
+		return FailureDecision{
+			Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
+			RetryAfter: retryAfter, Reason: "risk_control_refusal",
+			IsQuotaOrAuth: true, NoClientRetry: true, SkipSameProvider: true,
+		}, true
+	}
+	if isCloudflareWAF(status, headers, lowerBody) {
+		return FailureDecision{
+			Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindRateLimit,
+			RetryAfter: maxDuration(retryAfter, 30*time.Second), Reason: "cloudflare_waf",
+			IsQuotaOrAuth: true, NoClientRetry: true, SkipSameProvider: true,
+		}, true
 	}
 	return FailureDecision{}, false
 }
@@ -109,13 +162,20 @@ func classifyRetryableStatus(status int, lowerBody string, retryAfter time.Durat
 	if status == http.StatusTooManyRequests || isRateLimitBody(lowerBody) {
 		return FailureDecision{
 			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindRateLimit,
-			RetryAfter: retryAfter, Reason: "rate_limited", IsQuotaOrAuth: true,
+			RetryAfter: retryAfter, Reason: "rate_limited",
+			IsQuotaOrAuth: true, NoClientRetry: retryAfter >= farRateLimitThreshold,
 		}
 	}
-	if status == http.StatusNotFound || status == 529 || isModelOverloadBody(lowerBody) {
+	if status == 529 || isModelOverloadBody(lowerBody) {
 		return FailureDecision{
-			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindTransient,
-			RetryAfter: retryAfter, Reason: "model_unavailable",
+			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindOverload,
+			RetryAfter: retryAfter, Reason: "model_overloaded",
+		}
+	}
+	if status == http.StatusNotFound || strings.Contains(lowerBody, "model_not_found") {
+		return FailureDecision{
+			Action: ActionContinueAndCooldown, Scope: ScopeModel, Kind: KindModelNotFound,
+			RetryAfter: retryAfter, Reason: "model_not_found",
 		}
 	}
 	if status >= 300 && status < 400 {
@@ -185,7 +245,7 @@ func customRuleMatches(rule config.ErrorActionRule, status int, rawBody, lowerBo
 	return true
 }
 
-func classifyAuthOrBilling(status int, lowerBody string) (FailureDecision, bool) {
+func classifyAuthOrBilling(status int, lowerBody string, retryAfter time.Duration) (FailureDecision, bool) {
 	isBilling := isBillingExhausted(status, lowerBody)
 	isAuth := isAuthStatusOrBody(status, lowerBody)
 	if !isBilling && !isAuth {
@@ -199,6 +259,7 @@ func classifyAuthOrBilling(status int, lowerBody string) (FailureDecision, bool)
 		Action:        ActionContinueAndCooldown,
 		Scope:         ScopeKey,
 		Kind:          KindAuthBilling,
+		RetryAfter:    retryAfter,
 		Reason:        reason,
 		IsQuotaOrAuth: true,
 		NoClientRetry: true,
@@ -206,7 +267,7 @@ func classifyAuthOrBilling(status int, lowerBody string) (FailureDecision, bool)
 }
 
 func isBillingExhausted(status int, lowerBody string) bool {
-	if containsAny(lowerBody, "insufficient_quota", "credit balance", "payment required", "account_deactivated") {
+	if containsAny(lowerBody, "insufficient_quota", "credit balance", "payment required") {
 		return true
 	}
 	// Real Gemini 429 RESOURCE_EXHAUSTED bodies include "please check your plan and billing details".
@@ -239,15 +300,23 @@ func isContextOverflow(lower string) bool {
 }
 
 func isRefusalBody(lower string) bool {
-	return containsAny(lower, "content_policy_violation", "safety_filter", "blocked by safety")
+	return containsAny(lower,
+		"content_policy_violation",
+		"safety_filter",
+		"blocked by safety",
+		"usage policy",
+		"usage_policy",
+		"acceptable use policy",
+		"violates our usage",
+	)
 }
 
 func isRateLimitBody(lower string) bool {
-	return containsAny(lower, "rate_limit_exceeded", "resource_exhausted", "too many requests", "rate limit")
+	return containsAny(lower, "rate_limit_exceeded", "resource_exhausted", "too many requests", "rate limit", "usage_limit_reached")
 }
 
 func isModelOverloadBody(lower string) bool {
-	return containsAny(lower, "overloaded_error", "overloaded", "model_not_found", "capacity_exceeded")
+	return containsAny(lower, "overloaded_error", "server_is_overloaded", "overloaded", "capacity_exceeded", "model_at_capacity")
 }
 
 func containsAny(haystack string, needles ...string) bool {
@@ -257,46 +326,6 @@ func containsAny(haystack string, needles ...string) bool {
 		}
 	}
 	return false
-}
-
-// ParseRetryAfter parses an HTTP Retry-After header (seconds or HTTP-date).
-func ParseRetryAfter(h http.Header, now time.Time) time.Duration {
-	if h == nil {
-		return 0
-	}
-	raw := strings.TrimSpace(h.Get("Retry-After"))
-	if raw == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
-		return 0
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		if d := t.Sub(now); d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
-// CapRetryAfterHeader caps long upstream Retry-After headers to maxSeconds so
-// clients are never stalled for hours, and emits X-Should-Retry: false for
-// billing/auth exhaustion or long-window backoff (> maxSeconds).
-func CapRetryAfterHeader(h http.Header, now time.Time, maxSeconds int, noClientRetry bool) {
-	if h == nil {
-		return
-	}
-	longWindow := false
-	if d := ParseRetryAfter(h, now); d > time.Duration(maxSeconds)*time.Second {
-		h.Set("Retry-After", strconv.Itoa(maxSeconds))
-		longWindow = true
-	}
-	if noClientRetry || longWindow {
-		h.Set("X-Should-Retry", "false")
-	}
 }
 
 func (h *Handler) classifyOutcome(outcome protocol.AttemptOutcome, err error, rc config.RoutingConfig) FailureDecision {
@@ -343,4 +372,26 @@ func isTimeoutError(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (h *Handler) classifyWSSpecError(cand Candidate, seq uint64, rc config.RoutingConfig, err error) FailureDecision {
+	if errors.Is(err, protocol.ErrInvalidRequest) {
+		return FailureDecision{Action: ActionStop, Scope: ScopeNone, Reason: "invalid_request"}
+	}
+	dec := FailureDecision{
+		Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
+		Reason: "key_resolve_error", IsQuotaOrAuth: true, NoClientRetry: true,
+	}
+	h.recordCandidateCooldown(cand, seq, dec, rc)
+	return dec
+}
+
+func (h *Handler) classifyWSDialError(hs *protocol.WSHandshakeResponse, rc config.RoutingConfig, err error) FailureDecision {
+	if hs != nil {
+		return ClassifyHTTPFailure(hs.StatusCode, hs.Header, hs.Body, rc.RequestScopedErrors, h.nowFn())
+	}
+	if isTimeoutError(err) {
+		return ClassifyTransportError("upstream_timeout")
+	}
+	return ClassifyTransportError("transport_error")
 }

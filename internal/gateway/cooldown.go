@@ -11,18 +11,26 @@ import (
 )
 
 const (
-	defaultCooldownBase      = 15 * time.Second
-	defaultTransientCooldown = 5 * time.Second
-	maxTransientCooldown     = 5 * time.Minute
-	maxRateLimitCooldown     = 30 * time.Minute
-	maxAuthBillingCooldown   = 60 * time.Minute
-	maxBackoffShift          = 8
+	defaultCooldownBase          = 15 * time.Second
+	defaultTransientCooldown     = 5 * time.Second
+	defaultOverloadCooldown      = 30 * time.Second
+	defaultModelNotFoundCooldown = 5 * time.Minute
+	defaultAuthBillingFloor      = 5 * time.Minute
+	disabledAccountCooldown      = 24 * time.Hour
+	maxTransientCooldown         = 5 * time.Minute
+	maxOverloadCooldown          = 10 * time.Minute
+	maxModelNotFoundCooldown     = 60 * time.Minute
+	maxRateLimitCooldown         = 30 * time.Minute
+	maxExplicitResetCooldown     = 24 * time.Hour
+	maxAuthBillingCooldown       = 60 * time.Minute
+	maxBackoffShift              = 8
 )
 
 type cooldownRecord struct {
 	until        time.Time
 	backoffLevel int
 	reason       string
+	disabled     bool
 	cooledSeq    uint64
 	recoveredSeq uint64
 }
@@ -34,6 +42,7 @@ type CooldownStatus struct {
 	KeyID        string    `json:"key_id"`
 	Model        string    `json:"model,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
+	Disabled     bool      `json:"disabled,omitempty"`
 	BackoffLevel int       `json:"backoff_level"`
 	Until        time.Time `json:"until"`
 }
@@ -42,56 +51,85 @@ type CooldownStatus struct {
 // protected by monotonic ExecutionSeq watermarks against concurrent ABA races
 // and same-window concurrent 429 backoff storms.
 type CooldownTracker struct {
-	mu      sync.Mutex
-	seq     atomic.Uint64
-	nowFn   func() time.Time
-	byKey   map[string]*cooldownRecord
-	byModel map[string]*cooldownRecord
+	mu        sync.Mutex
+	seq       atomic.Uint64
+	nowFn     func() time.Time
+	jitterFn  func(time.Duration) time.Duration
+	byKey     map[string]*cooldownRecord
+	byModel   map[string]*cooldownRecord
+	dirty     bool
+	persister *debouncedJSONFile
 }
 
 func NewCooldownTracker(nowFn func() time.Time) *CooldownTracker {
+	return NewCooldownTrackerWithPersistence("", nowFn, 0)
+}
+
+// NewCooldownTrackerWithPersistence creates a CooldownTracker backed by an
+// optional atomic 0600 cooldowns.json file so long cooldowns and 24h account
+// quarantines survive daemon restarts.
+func NewCooldownTrackerWithPersistence(path string, nowFn func() time.Time, flushInterval time.Duration) *CooldownTracker {
+	var jitter func(time.Duration) time.Duration
 	if nowFn == nil {
 		nowFn = time.Now
+		jitter = cryptoPositiveJitter
 	}
-	return &CooldownTracker{
-		nowFn:   nowFn,
-		byKey:   make(map[string]*cooldownRecord),
-		byModel: make(map[string]*cooldownRecord),
+	if flushInterval <= 0 {
+		flushInterval = defaultCooldownFlush
 	}
+	c := &CooldownTracker{
+		nowFn:    nowFn,
+		jitterFn: jitter,
+		byKey:    make(map[string]*cooldownRecord),
+		byModel:  make(map[string]*cooldownRecord),
+	}
+	c.loadFromDisk(path)
+	c.persister = newDebouncedJSONFile(path, flushInterval, c.marshalDirty, c.restoreDirty)
+	return c
 }
 
-func (c *CooldownTracker) NextSeq() uint64 {
-	return c.seq.Add(1)
+// SetJitterFunc configures a custom cooldown jitter hook (nil disables jitter).
+func (c *CooldownTracker) SetJitterFunc(fn func(time.Duration) time.Duration) {
+	c.mu.Lock()
+	c.jitterFn = fn
+	c.mu.Unlock()
 }
 
-func keyScopeKey(provider, keyID string) string {
-	return provider + "\x00" + keyID
-}
-
-func modelScopeKey(provider, keyID, model string) string {
-	return provider + "\x00" + keyID + "\x00" + model
-}
+func (c *CooldownTracker) NextSeq() uint64                 { return c.seq.Add(1) }
+func keyScopeKey(provider, keyID string) string            { return provider + "\x00" + keyID }
+func modelScopeKey(provider, keyID, model string) string   { return provider + "\x00" + keyID + "\x00" + model }
+func matchFilter(val, want string) bool                    { return want == "" || val == want }
 
 // IsCooling reports whether the given (provider, keyID, model) is currently
 // cooled at either key or model layer, returning the latest expiry time.
 func (c *CooldownTracker) IsCooling(provider, keyID, model string) (bool, time.Time, string) {
+	cooling, until, reason, _ := c.IsCoolingDetailed(provider, keyID, model)
+	return cooling, until, reason
+}
+
+// IsCoolingDetailed reports whether the given (provider, keyID, model) is
+// cooled and whether it is hard-quarantined due to account suspension/TOS.
+func (c *CooldownTracker) IsCoolingDetailed(provider, keyID, model string) (bool, time.Time, string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.nowFn()
 
 	var latest time.Time
 	var reason string
+	var disabled bool
 	if rec := c.byKey[keyScopeKey(provider, keyID)]; rec != nil && now.Before(rec.until) {
 		latest = rec.until
 		reason = rec.reason
+		disabled = rec.disabled
 	}
 	if rec := c.byModel[modelScopeKey(provider, keyID, model)]; rec != nil && now.Before(rec.until) {
 		if rec.until.After(latest) {
 			latest = rec.until
 			reason = rec.reason
 		}
+		disabled = disabled || rec.disabled
 	}
-	return !latest.IsZero(), latest, reason
+	return !latest.IsZero(), latest, reason, disabled
 }
 
 // RecordFailure applies a failure decision using monotonic ExecutionSeq watermarks.
@@ -122,16 +160,24 @@ func (c *CooldownTracker) RecordFailure(
 		return
 	}
 
-	maxCap := cooldownCap(decision.Kind)
+	maxCap := cooldownCap(decision.Kind, decision.RetryAfter)
 	if now.Before(rec.until) {
 		extendSameWindow(rec, now, seq, decision, maxCap)
+		c.markDirtyLocked()
 		return
 	}
-	escalateWindow(rec, now, seq, decision, rc, maxCap)
+	escalateWindow(rec, now, seq, decision, rc, maxCap, c.jitterFn)
+	c.markDirtyLocked()
 }
 
 func extendSameWindow(rec *cooldownRecord, now time.Time, seq uint64, decision FailureDecision, maxCap time.Duration) {
 	// Same-window concurrent failure: preserve backoffLevel to avoid storm.
+	if decision.Kind == KindDisabled {
+		rec.disabled = true
+		if ext := now.Add(disabledAccountCooldown); ext.After(rec.until) {
+			rec.until = ext
+		}
+	}
 	if decision.RetryAfter > 0 {
 		if ext := now.Add(minDuration(decision.RetryAfter, maxCap)); ext.After(rec.until) {
 			rec.until = ext
@@ -145,9 +191,22 @@ func extendSameWindow(rec *cooldownRecord, now time.Time, seq uint64, decision F
 	}
 }
 
-func escalateWindow(rec *cooldownRecord, now time.Time, seq uint64, decision FailureDecision, rc config.RoutingConfig, maxCap time.Duration) {
+func escalateWindow(
+	rec *cooldownRecord,
+	now time.Time,
+	seq uint64,
+	decision FailureDecision,
+	rc config.RoutingConfig,
+	maxCap time.Duration,
+	jitterFn func(time.Duration) time.Duration,
+) {
 	rec.backoffLevel++
-	rec.until = now.Add(computeBackoffDelay(decision, rec.backoffLevel, rc, maxCap))
+	delay := computeBackoffDelay(decision, rec.backoffLevel, rc, maxCap)
+	if jitterFn != nil && (decision.Kind == KindOverload || decision.Kind == KindRateLimit) {
+		delay = minDuration(delay+jitterFn(delay), maxCap)
+	}
+	rec.until = now.Add(delay)
+	rec.disabled = decision.Kind == KindDisabled
 	if seq > rec.cooledSeq {
 		rec.cooledSeq = seq
 	}
@@ -161,25 +220,27 @@ func (c *CooldownTracker) RecordSuccess(provider, keyID, model string, seq uint6
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	clearRecordIfFresh(c.byKey, keyScopeKey(provider, keyID), seq)
-	clearRecordIfFresh(c.byModel, modelScopeKey(provider, keyID, model), seq)
+	changed := clearRecordIfFresh(c.byKey, keyScopeKey(provider, keyID), seq)
+	changed = clearRecordIfFresh(c.byModel, modelScopeKey(provider, keyID, model), seq) || changed
+	if changed {
+		c.markDirtyLocked()
+	}
 }
 
-func clearRecordIfFresh(m map[string]*cooldownRecord, k string, seq uint64) {
+func clearRecordIfFresh(m map[string]*cooldownRecord, k string, seq uint64) bool {
 	rec := m[k]
-	if rec == nil {
-		return
-	}
-	if seq > 0 && seq < rec.cooledSeq {
-		return
+	if rec == nil || (seq > 0 && seq < rec.cooledSeq) {
+		return false
 	}
 	wasCooling := rec.backoffLevel > 0 || !rec.until.IsZero()
 	rec.until = time.Time{}
 	rec.backoffLevel = 0
 	rec.reason = ""
+	rec.disabled = false
 	if wasCooling && seq > rec.recoveredSeq {
 		rec.recoveredSeq = seq
 	}
+	return wasCooling
 }
 
 // Reset clears active cooldowns matching optional filters (empty means wildcard)
@@ -200,6 +261,9 @@ func (c *CooldownTracker) Reset(provider, keyID, model string) int {
 	cleared += resetScopeMap(c.byModel, now, watermark, func(parts []string) bool {
 		return matchFilter(parts[0], provider) && matchFilter(parts[1], keyID) && matchFilter(parts[2], model)
 	})
+	if cleared > 0 {
+		c.markDirtyLocked()
+	}
 	return cleared
 }
 
@@ -215,6 +279,7 @@ func resetScopeMap(m map[string]*cooldownRecord, now time.Time, watermark uint64
 		rec.until = time.Time{}
 		rec.backoffLevel = 0
 		rec.reason = ""
+		rec.disabled = false
 		rec.recoveredSeq = watermark
 	}
 	return cleared
@@ -224,9 +289,11 @@ func resetScopeMap(m map[string]*cooldownRecord, now time.Time, watermark uint64
 func (c *CooldownTracker) Snapshot() []CooldownStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.nowFn()
+	return c.snapshotLocked(c.nowFn())
+}
 
-	var out []CooldownStatus
+func (c *CooldownTracker) snapshotLocked(now time.Time) []CooldownStatus {
+	out := make([]CooldownStatus, 0)
 	for k, rec := range c.byKey {
 		if !now.Before(rec.until) {
 			continue
@@ -234,7 +301,7 @@ func (c *CooldownTracker) Snapshot() []CooldownStatus {
 		p := strings.Split(k, "\x00")
 		out = append(out, CooldownStatus{
 			Scope: "key", Provider: p[0], KeyID: p[1],
-			Reason: rec.reason, BackoffLevel: rec.backoffLevel, Until: rec.until,
+			Reason: rec.reason, Disabled: rec.disabled, BackoffLevel: rec.backoffLevel, Until: rec.until,
 		})
 	}
 	for k, rec := range c.byModel {
@@ -244,7 +311,7 @@ func (c *CooldownTracker) Snapshot() []CooldownStatus {
 		p := strings.Split(k, "\x00")
 		out = append(out, CooldownStatus{
 			Scope: "model", Provider: p[0], KeyID: p[1], Model: p[2],
-			Reason: rec.reason, BackoffLevel: rec.backoffLevel, Until: rec.until,
+			Reason: rec.reason, Disabled: rec.disabled, BackoffLevel: rec.backoffLevel, Until: rec.until,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -268,22 +335,30 @@ func ensureRecord(m map[string]*cooldownRecord, k string) *cooldownRecord {
 	return rec
 }
 
-func matchFilter(val, want string) bool {
-	return want == "" || val == want
-}
-
-func cooldownCap(kind CooldownKind) time.Duration {
+func cooldownCap(kind CooldownKind, explicitRetryAfter time.Duration) time.Duration {
 	switch kind {
+	case KindDisabled:
+		return disabledAccountCooldown
 	case KindAuthBilling:
 		return maxAuthBillingCooldown
 	case KindRateLimit:
+		if explicitRetryAfter > maxRateLimitCooldown {
+			return minDuration(explicitRetryAfter, maxExplicitResetCooldown)
+		}
 		return maxRateLimitCooldown
+	case KindOverload:
+		return maxOverloadCooldown
+	case KindModelNotFound:
+		return maxModelNotFoundCooldown
 	default:
 		return maxTransientCooldown
 	}
 }
 
 func computeBackoffDelay(decision FailureDecision, level int, rc config.RoutingConfig, maxCap time.Duration) time.Duration {
+	if decision.Kind == KindDisabled {
+		return maxDuration(disabledAccountCooldown, minDuration(decision.RetryAfter, maxExplicitResetCooldown))
+	}
 	base := minDuration(resolveBaseDelay(decision.Kind, rc), maxCap)
 	shift := clampShift(level - 1)
 	delay := base << shift
@@ -297,35 +372,28 @@ func computeBackoffDelay(decision FailureDecision, level int, rc config.RoutingC
 }
 
 func resolveBaseDelay(kind CooldownKind, rc config.RoutingConfig) time.Duration {
-	if kind == KindTransient {
+	switch kind {
+	case KindTransient:
 		if rc.TransientCooldownSeconds > 0 {
 			return time.Duration(rc.TransientCooldownSeconds) * time.Second
 		}
 		return defaultTransientCooldown
+	case KindOverload:
+		return defaultOverloadCooldown
+	case KindModelNotFound:
+		return defaultModelNotFoundCooldown
+	case KindDisabled:
+		return disabledAccountCooldown
+	default:
+		base := defaultCooldownBase
+		if rc.CooldownBaseSeconds > 0 {
+			base = time.Duration(rc.CooldownBaseSeconds) * time.Second
+		}
+		if kind == KindAuthBilling && base < defaultAuthBillingFloor {
+			return defaultAuthBillingFloor
+		}
+		return base
 	}
-	base := defaultCooldownBase
-	if rc.CooldownBaseSeconds > 0 {
-		base = time.Duration(rc.CooldownBaseSeconds) * time.Second
-	}
-	if kind == KindAuthBilling && base < time.Minute {
-		return time.Minute
-	}
-	return base
 }
 
-func clampShift(shift int) int {
-	if shift < 0 {
-		return 0
-	}
-	if shift > maxBackoffShift {
-		return maxBackoffShift
-	}
-	return shift
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
-}
+func clampShift(shift int) int { return min(max(shift, 0), maxBackoffShift) }

@@ -2,14 +2,20 @@ package gateway
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 )
+
+// DefaultResponseHeaderTimeout bounds dead/hung upstreams that never return
+// HTTP response headers while giving slow-thinking models 5 minutes before headers.
+const DefaultResponseHeaderTimeout = 300 * time.Second
 
 // Candidate represents a single concrete (provider, model, key) routing target.
 type Candidate struct {
@@ -22,6 +28,9 @@ type Candidate struct {
 	Priority         int
 	ProxyURL         string
 	DisableCooling   bool
+	MaxConcurrency   int
+	MaxRPM           int
+	AccountsAtOnce   int
 	CostPerMTok      float64
 	UpstreamProtocol protocol.Protocol
 	Provider         config.ProviderConfig
@@ -58,6 +67,31 @@ func (r *Router) Order(
 	stats *RoutingStats,
 	affinityTarget string,
 ) []Candidate {
+	return r.orderCandidates(scope, strategy, candidates, cooldown, stats, affinityTarget, true)
+}
+
+// OrderReadOnly returns the ordered candidate list without mutating rotation or
+// smooth-WRR cursor state (used for auxiliary non-generation calls like count_tokens).
+func (r *Router) OrderReadOnly(
+	scope string,
+	strategy string,
+	candidates []Candidate,
+	cooldown *CooldownTracker,
+	stats *RoutingStats,
+	affinityTarget string,
+) []Candidate {
+	return r.orderCandidates(scope, strategy, candidates, cooldown, stats, affinityTarget, false)
+}
+
+func (r *Router) orderCandidates(
+	scope string,
+	strategy string,
+	candidates []Candidate,
+	cooldown *CooldownTracker,
+	stats *RoutingStats,
+	affinityTarget string,
+	allowMutate bool,
+) []Candidate {
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -75,7 +109,7 @@ func (r *Router) Order(
 	ordered := make([]Candidate, 0, len(healthy))
 	for idx, tier := range tiers {
 		tierScope := fmt.Sprintf("%s#p%d", scope, tier[0].Priority)
-		mutate := !pinnedHealthy && idx == 0
+		mutate := allowMutate && !pinnedHealthy && idx == 0
 		ordered = append(ordered, r.orderTier(tierScope, strat, tier, stats, mutate)...)
 	}
 	if pinnedHealthy {
@@ -106,9 +140,14 @@ func partitionByHealth(candidates []Candidate, cooldown *CooldownTracker) ([]Can
 
 	for i := range candidates {
 		c := candidates[i]
-		cooling, until, _ := cooldown.IsCooling(c.ProviderID, c.KeyID, c.ModelID)
+		cooling, until, _, disabled := cooldown.IsCoolingDetailed(c.ProviderID, c.KeyID, c.ModelID)
 		if !cooling {
 			healthy = append(healthy, c)
+			continue
+		}
+		if disabled {
+			// Hard-quarantined accounts (TOS_VIOLATION / suspended / revoked) are never
+			// last-resort probed so banned credentials are not repeatedly hammered.
 			continue
 		}
 		if earliest == nil || until.Before(earliestUntil) {
@@ -309,4 +348,48 @@ func promoteCandidate(list []Candidate, targetID string) []Candidate {
 	out = append(out, list[:idx]...)
 	out = append(out, list[idx+1:]...)
 	return out
+}
+
+// ProxyPool isolates outbound HTTP clients per (proxy_url, scope) via foundation.OutboundClientPool.
+type ProxyPool = foundation.OutboundClientPool
+
+// NewProxyPool returns a proxy/account-isolated HTTP client pool applying gateway
+// transport limits while preserving any caller-supplied custom base *http.Client Transport.
+func NewProxyPool(base *http.Client) *ProxyPool {
+	return newGatewayProxyPool(base, func() time.Duration { return DefaultResponseHeaderTimeout })
+}
+
+func newGatewayProxyPool(base *http.Client, headerTimeoutFn func() time.Duration) *ProxyPool {
+	if headerTimeoutFn == nil {
+		headerTimeoutFn = func() time.Duration { return DefaultResponseHeaderTimeout }
+	}
+	if base == nil {
+		base = foundation.DefaultOutboundHTTPClient(0)
+	}
+	return foundation.NewOutboundClientPool(base, func(proxyKey string) foundation.HTTPClientOptions {
+		return foundation.HTTPClientOptions{
+			ResponseHeaderTimeout: headerTimeoutFn(),
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   64,
+			ProxyURL:              proxyKey,
+		}
+	})
+}
+
+func resolveResponseHeaderTimeout(cfg *config.Config) time.Duration {
+	if cfg == nil || cfg.Routing.ResponseHeaderTimeoutSeconds == 0 {
+		return DefaultResponseHeaderTimeout
+	}
+	if cfg.Routing.ResponseHeaderTimeoutSeconds < 0 {
+		return 0
+	}
+	return time.Duration(cfg.Routing.ResponseHeaderTimeoutSeconds) * time.Second
+}
+
+func resolveQueueTimeout(cfg *config.Config) time.Duration {
+	if cfg == nil || cfg.Routing.QueueTimeoutSeconds <= 0 {
+		return DefaultQueueTimeout
+	}
+	return time.Duration(cfg.Routing.QueueTimeoutSeconds) * time.Second
 }

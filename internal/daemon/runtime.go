@@ -161,6 +161,7 @@ func mountManagedRuntime(
 		VaultGet:     prep.resolver.VaultGetFunc(context.Background()),
 		Redactor:     prep.redactor,
 		AffinityPath: filepath.Join(prep.homeDir, "affinity.json"),
+		CooldownPath: filepath.Join(prep.homeDir, "cooldowns.json"),
 	})
 	reloader := &managedReloader{srv: s, gw: gw, prep: prep, snap: snap}
 	watcher := StartConfigWatcher(WatcherOptions{

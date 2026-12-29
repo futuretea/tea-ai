@@ -50,9 +50,11 @@ type ServerConfig struct {
 }
 
 type RoutingConfig struct {
-	CooldownBaseSeconds      int               `yaml:"cooldown_base_seconds,omitempty"`
-	TransientCooldownSeconds int               `yaml:"transient_cooldown_seconds,omitempty"`
-	RequestScopedErrors      []ErrorActionRule `yaml:"request_scoped_errors,omitempty"`
+	CooldownBaseSeconds          int               `yaml:"cooldown_base_seconds,omitempty"`
+	TransientCooldownSeconds     int               `yaml:"transient_cooldown_seconds,omitempty"`
+	ResponseHeaderTimeoutSeconds int               `yaml:"response_header_timeout_seconds,omitempty"`
+	QueueTimeoutSeconds          int               `yaml:"queue_timeout_seconds,omitempty"`
+	RequestScopedErrors          []ErrorActionRule `yaml:"request_scoped_errors,omitempty"`
 }
 
 type ErrorActionRule struct {
@@ -110,6 +112,8 @@ type KeyAccountConfig struct {
 	Priority       *int    `yaml:"priority,omitempty"`
 	ProxyURL       *string `yaml:"proxy_url,omitempty"`
 	DisableCooling *bool   `yaml:"disable_cooling,omitempty"`
+	MaxConcurrency *int    `yaml:"max_concurrency,omitempty"`
+	MaxRPM         *int    `yaml:"max_rpm,omitempty"`
 }
 
 func (k KeyAccountConfig) IsEnabled() bool { return k.Enabled == nil || *k.Enabled }
@@ -122,6 +126,8 @@ type EffectiveKey struct {
 	Priority       int    `json:"priority"`
 	ProxyURL       string `json:"proxy_url,omitempty"`
 	DisableCooling bool   `json:"disable_cooling,omitempty"`
+	MaxConcurrency int    `json:"max_concurrency,omitempty"`
+	MaxRPM         int    `json:"max_rpm,omitempty"`
 }
 
 // PayloadRulesConfig defines lightweight final outbound JSON body mutations.
@@ -145,6 +151,9 @@ type ProviderConfig struct {
 	DisableCooling             bool                     `yaml:"disable_cooling,omitempty"`
 	PassthroughOnly            bool                     `yaml:"passthrough_only,omitempty"`
 	AllowUnauthenticatedRemote bool                     `yaml:"allow_unauthenticated_remote,omitempty"`
+	MaxConcurrency             int                      `yaml:"max_concurrency,omitempty"`
+	MaxRPM                     int                      `yaml:"max_rpm,omitempty"`
+	AccountsAtOnce             int                      `yaml:"accounts_at_once,omitempty"`
 	AuthHeader                 string                   `yaml:"auth_header,omitempty"`
 	Endpoints                  EndpointsConfig          `yaml:"endpoints,omitempty"`
 	Headers                    map[string]string        `yaml:"headers,omitempty"`
@@ -153,56 +162,6 @@ type ProviderConfig struct {
 }
 
 func (p ProviderConfig) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
-
-// EffectiveKeys expands a provider into its enabled key slots (inheriting
-// provider defaults when slot-level tri-state pointers are nil).
-func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
-	if !p.IsEnabled() {
-		return nil
-	}
-	var out []EffectiveKey
-	defaultDisableCooling := p.DisableCooling || p.PassthroughOnly
-	if strings.TrimSpace(p.APIKey) != "" {
-		out = append(out, EffectiveKey{
-			ID:             "default",
-			APIKey:         p.APIKey,
-			Weight:         1,
-			Priority:       p.Priority,
-			ProxyURL:       p.ProxyURL,
-			DisableCooling: defaultDisableCooling,
-		})
-	}
-	for _, k := range p.Keys {
-		if !k.IsEnabled() {
-			continue
-		}
-		weight := k.Weight
-		if weight <= 0 {
-			weight = 1
-		}
-		priority := p.Priority
-		if k.Priority != nil {
-			priority = *k.Priority
-		}
-		proxyURL := p.ProxyURL
-		if k.ProxyURL != nil {
-			proxyURL = *k.ProxyURL
-		}
-		disableCooling := defaultDisableCooling
-		if k.DisableCooling != nil {
-			disableCooling = *k.DisableCooling
-		}
-		out = append(out, EffectiveKey{
-			ID:             k.ID,
-			APIKey:         k.APIKey,
-			Weight:         weight,
-			Priority:       priority,
-			ProxyURL:       proxyURL,
-			DisableCooling: disableCooling,
-		})
-	}
-	return out
-}
 
 func DefaultConfig() *Config {
 	return &Config{

@@ -227,3 +227,64 @@ func ResolveAuthHeader(proto, authMode, apiKey string) (string, string) {
 		}
 	}
 }
+
+// EffectiveKeys expands a provider into its enabled key slots (inheriting
+// provider defaults when slot-level tri-state pointers are nil).
+func (p ProviderConfig) EffectiveKeys() []EffectiveKey {
+	if !p.IsEnabled() {
+		return nil
+	}
+	var out []EffectiveKey
+	defaultDisableCooling := p.DisableCooling || p.PassthroughOnly
+	if strings.TrimSpace(p.APIKey) != "" {
+		out = append(out, EffectiveKey{
+			ID:             "default",
+			APIKey:         p.APIKey,
+			Weight:         1,
+			Priority:       p.Priority,
+			ProxyURL:       p.ProxyURL,
+			DisableCooling: defaultDisableCooling,
+			MaxConcurrency: p.MaxConcurrency,
+			MaxRPM:         p.MaxRPM,
+		})
+	}
+	for _, k := range p.Keys {
+		if !k.IsEnabled() {
+			continue
+		}
+		out = append(out, resolveEffectiveKeySlot(p, k, defaultDisableCooling))
+	}
+	return out
+}
+
+func resolveEffectiveKeySlot(p ProviderConfig, k KeyAccountConfig, defaultDisableCooling bool) EffectiveKey {
+	weight := k.Weight
+	if weight <= 0 {
+		weight = 1
+	}
+	proxyURL := p.ProxyURL
+	if k.ProxyURL != nil {
+		proxyURL = *k.ProxyURL
+	}
+	disableCooling := defaultDisableCooling
+	if k.DisableCooling != nil {
+		disableCooling = *k.DisableCooling
+	}
+	return EffectiveKey{
+		ID:             k.ID,
+		APIKey:         k.APIKey,
+		Weight:         weight,
+		Priority:       resolveOptInt(k.Priority, p.Priority),
+		ProxyURL:       proxyURL,
+		DisableCooling: disableCooling,
+		MaxConcurrency: resolveOptInt(k.MaxConcurrency, p.MaxConcurrency),
+		MaxRPM:         resolveOptInt(k.MaxRPM, p.MaxRPM),
+	}
+}
+
+func resolveOptInt(override *int, fallback int) int {
+	if override != nil {
+		return *override
+	}
+	return fallback
+}

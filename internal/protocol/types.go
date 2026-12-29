@@ -1,10 +1,12 @@
 package protocol
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/protocol/ir"
@@ -174,5 +176,195 @@ func (hr *HeldResponse) WriteTo(w http.ResponseWriter) error {
 		return nil
 	}
 	_, err := w.Write(hr.Body)
+	return err
+}
+
+func resolveSSEFlushWait(spec TargetSpec, hold HoldOptions) time.Duration {
+	if !hold.Enabled || hold.DisableBootstrapTimeout || (spec.PassthroughOnly && hold.BootstrapTimeout <= 0) {
+		return 0
+	}
+	if hold.BootstrapTimeout > 0 {
+		return hold.BootstrapTimeout
+	}
+	return DefaultBootstrapWait
+}
+
+// attemptCommitter serializes pre-commit holding, non-aborting bootstrap flush
+// timers, and downstream ResponseWriter writes under a single mutex so late
+// timers never race with ResponseWriter writes or handler return.
+type attemptCommitter struct {
+	mu        sync.Mutex
+	w         http.ResponseWriter
+	resp      *http.Response
+	rc        *http.ResponseController
+	buf       bytes.Buffer
+	frames    int
+	committed bool
+	closed    bool
+	bootTimer *time.Timer
+	flushErr  error
+}
+
+func newAttemptCommitter(w http.ResponseWriter, resp *http.Response) *attemptCommitter {
+	return &attemptCommitter{
+		w: w, resp: resp, rc: http.NewResponseController(w),
+	}
+}
+
+func (c *attemptCommitter) armFlushTimer(spec TargetSpec, hold HoldOptions) {
+	wait := resolveSSEFlushWait(spec, hold)
+	if wait <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed && !c.committed {
+		c.bootTimer = time.AfterFunc(wait, c.flushOnTimeout)
+	}
+	c.mu.Unlock()
+}
+
+func (c *attemptCommitter) flushOnTimeout() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.committed {
+		return
+	}
+	c.flushErr = c.commitSSELocked()
+}
+
+func (c *attemptCommitter) finish() {
+	c.mu.Lock()
+	c.closed = true
+	if c.bootTimer != nil {
+		c.bootTimer.Stop()
+		c.bootTimer = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *attemptCommitter) isCommitted() bool {
+	c.mu.Lock()
+	v := c.committed
+	c.mu.Unlock()
+	return v
+}
+
+func (c *attemptCommitter) flushError() error {
+	c.mu.Lock()
+	err := c.flushErr
+	c.mu.Unlock()
+	return err
+}
+
+func (c *attemptCommitter) commitSSE() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flushErr != nil {
+		return c.flushErr
+	}
+	if c.committed {
+		return nil
+	}
+	return c.commitSSELocked()
+}
+
+func (c *attemptCommitter) commitSSELocked() error {
+	if c.bootTimer != nil {
+		c.bootTimer.Stop()
+		c.bootTimer = nil
+	}
+	copySanitizedResponseHeaders(c.w.Header(), c.resp.Header, true)
+	WriteSSEHeaders(c.w, c.resp.StatusCode)
+	c.committed = true
+	if c.buf.Len() > 0 {
+		_, err := c.w.Write(c.buf.Bytes())
+		// Release the up-to-1 MiB backing array immediately upon commit.
+		c.buf = bytes.Buffer{}
+		if err != nil {
+			return err
+		}
+	}
+	if c.rc != nil {
+		_ = c.rc.Flush()
+	}
+	return nil
+}
+
+func (c *attemptCommitter) emitFrame(f []byte, substantive bool, maxFrames, maxBytes int) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flushErr != nil {
+		return c.flushErr
+	}
+	if c.committed {
+		return c.writeStreamLocked(f)
+	}
+	c.buf.Write(f)
+	if len(bytes.TrimSpace(f)) > 0 {
+		c.frames++
+	}
+	if substantive || c.frames >= maxFrames || c.buf.Len() >= maxBytes {
+		return c.commitSSELocked()
+	}
+	return nil
+}
+
+func (c *attemptCommitter) writeStreamLocked(p []byte) error {
+	if _, err := c.w.Write(p); err != nil {
+		return err
+	}
+	if c.rc != nil {
+		_ = c.rc.Flush()
+	}
+	return nil
+}
+
+// snapshotUncommitted atomically checks whether headers are still uncommitted.
+// If uncommitted, closes the committer (stopping any pending flush timer) and
+// returns a copy of the held bytes plus extraFrames for failover inspection.
+func (c *attemptCommitter) snapshotUncommitted(extraFrames [][]byte) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.committed {
+		return nil, true
+	}
+	c.closed = true
+	if c.bootTimer != nil {
+		c.bootTimer.Stop()
+		c.bootTimer = nil
+	}
+	for _, f := range extraFrames {
+		c.buf.Write(f)
+	}
+	raw := append([]byte(nil), c.buf.Bytes()...)
+	c.buf = bytes.Buffer{}
+	return raw, false
+}
+
+func (c *attemptCommitter) commitBuffered(body []byte, contentType string, dropContentLength bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.committed {
+		return nil
+	}
+	copySanitizedResponseHeaders(c.w.Header(), c.resp.Header, dropContentLength)
+	if contentType != "" {
+		c.w.Header().Set("Content-Type", contentType)
+	}
+	if c.resp.StatusCode == http.StatusNoContent || c.resp.StatusCode == http.StatusNotModified {
+		c.w.Header().Del("Content-Length")
+		c.w.WriteHeader(c.resp.StatusCode)
+		c.committed = true
+		return nil
+	}
+	if dropContentLength {
+		c.w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	c.w.WriteHeader(c.resp.StatusCode)
+	c.committed = true
+	if len(body) == 0 {
+		return nil
+	}
+	_, err := c.w.Write(body)
 	return err
 }

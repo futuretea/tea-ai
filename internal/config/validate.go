@@ -159,6 +159,9 @@ func ValidateProvider(id string, p ProviderConfig) error {
 	if err != nil {
 		return err
 	}
+	if err := validateProviderLimits(id, p); err != nil {
+		return err
+	}
 	if err := validateProxyURL(id, p.ProxyURL); err != nil {
 		return err
 	}
@@ -218,8 +221,8 @@ func validateKeySlot(providerID string, k KeyAccountConfig, seen map[string]stru
 	if err != nil {
 		return false, err
 	}
-	if k.Weight < 0 {
-		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q weight must be non-negative", providerID, k.ID))
+	if err := validateKeyLimits(providerID, k); err != nil {
+		return false, err
 	}
 	if k.ProxyURL != nil {
 		if err := validateProxyURL(providerID+"/"+k.ID, *k.ProxyURL); err != nil {
@@ -227,6 +230,23 @@ func validateKeySlot(providerID string, k KeyAccountConfig, seen map[string]stru
 		}
 	}
 	return ref.Kind == KeyRefNone, nil
+}
+
+func validateProviderLimits(id string, p ProviderConfig) error {
+	if p.MaxConcurrency < 0 || p.MaxRPM < 0 || p.AccountsAtOnce < 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q max_concurrency, max_rpm, and accounts_at_once must be non-negative", id))
+	}
+	return nil
+}
+
+func validateKeyLimits(providerID string, k KeyAccountConfig) error {
+	if k.Weight < 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q weight must be non-negative", providerID, k.ID))
+	}
+	if (k.MaxConcurrency != nil && *k.MaxConcurrency < 0) || (k.MaxRPM != nil && *k.MaxRPM < 0) {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q key %q max_concurrency and max_rpm must be non-negative", providerID, k.ID))
+	}
+	return nil
 }
 
 func validateAuthHeaderMode(id, mode string) error {

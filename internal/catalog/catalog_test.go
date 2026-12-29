@@ -194,7 +194,7 @@ func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/cpa/v1/models":
-			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6"},{"id":"anthropic/claude-sonnet-4-6:thinking"},{"id":"us.anthropic.claude-sonnet-4-6-v1:0"},{"id":"bedrock:claude-3-7-sonnet-v1:0"},{"id":"google/gemini-2.5-pro:free"},{"id":"gemini-2.5-pro"},{"id":"gpt-5.4"},{"id":"gpt-5:latest"},{"id":"grok-4"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-6"},{"id":"fable-5-1"},{"id":"anthropic/claude-sonnet-4-6:thinking"},{"id":"us.anthropic.claude-sonnet-4-6-v1:0"},{"id":"bedrock:claude-3-7-sonnet-v1:0"},{"id":"google/gemini-2.5-pro:free"},{"id":"gemini-2.5-pro"},{"id":"gpt-5.4"},{"id":"gpt-5:latest"},{"id":"chatgpt-4o-latest"},{"id":"grok-4"},{"id":"deepseek-v3"},{"id":"glm-5"},{"id":"qwen3-coder-plus"},{"id":"kimi-k2.5"},{"id":"minimax-m2"}]}`))
 		case "/magpie/v1/models":
 			_, _ = w.Write([]byte(`{"data":[{"id":"anthropic/claude-opus-4-6","context_window":1000000,"reasoning":true,"reasoning_levels":["low","high","max"],"modalities":{"input":["text","image"]},"native_endpoints":["/v1/messages","/v1/chat/completions"]},{"id":"claude-sonnet-4-6","reasoning":false,"native_endpoints":["/v1/chat/completions"]}]}`))
 		default:
@@ -236,6 +236,7 @@ func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.
 
 	for _, claudeID := range []string{
 		"cpa/claude-sonnet-4-6",
+		"cpa/fable-5-1",
 		"cpa/anthropic/claude-sonnet-4-6:thinking",
 		"cpa/us.anthropic.claude-sonnet-4-6-v1:0",
 		"cpa/bedrock:claude-3-7-sonnet-v1:0",
@@ -249,9 +250,14 @@ func TestCatalogAggregatorPerModelNativeEndpointsMetadataAndProxyURL(t *testing.
 			t.Fatalf("%s native_endpoints = %v, want [/v1beta/models]", gemID, got)
 		}
 	}
-	for _, oaID := range []string{"cpa/gpt-5.4", "cpa/gpt-5:latest"} {
+	for _, oaID := range []string{"cpa/gpt-5.4", "cpa/gpt-5:latest", "cpa/chatgpt-4o-latest"} {
 		if got := byID[oaID].NativeEndpoints; !slices.Equal(got, []string{"/v1/responses", "/v1/chat/completions"}) {
 			t.Fatalf("%s native_endpoints = %v, want [/v1/responses /v1/chat/completions]", oaID, got)
+		}
+	}
+	for _, chatID := range []string{"cpa/deepseek-v3", "cpa/glm-5", "cpa/qwen3-coder-plus", "cpa/kimi-k2.5", "cpa/minimax-m2"} {
+		if got := byID[chatID].NativeEndpoints; !slices.Equal(got, []string{"/v1/chat/completions"}) {
+			t.Fatalf("%s native_endpoints = %v, want [/v1/chat/completions]", chatID, got)
 		}
 	}
 	if got := byID["cpa/grok-4"].NativeEndpoints; slices.Contains(got, "/v1/messages") || slices.Contains(got, "/v1beta/models") {
@@ -505,5 +511,69 @@ func TestResolvePricingDistinguishesExplicitFreeFromUnknown(t *testing.T) {
 	})
 	if !known || merged.Input != 3.0 || merged.Output != 20.0 {
 		t.Fatalf("ResolvePricing(merged) = (%+v, %v), want Input=3.0 Output=20.0 known=true", merged, known)
+	}
+}
+
+func TestBuiltinMultiEndpointPresetsPreserveAllNativeEndpoints(t *testing.T) {
+	// P1-4: Single-vendor built-in presets (kimi-code, zhipu-coding, minimax, deepseek)
+	// MUST preserve all configured native endpoints (including /v1/messages) and NOT be
+	// narrowed away by aggregator family heuristics.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/kimi/"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"kimi-for-coding"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/zhipu/"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"glm-5"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/minimax/"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"MiniMax-M2"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/deepseek/"):
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers = map[string]config.ProviderConfig{
+		"kimi-code": {
+			Preset: "kimi-code", APIKey: "none",
+			Endpoints: config.EndpointsConfig{Chat: srv.URL + "/kimi/v1", Anthropic: srv.URL + "/kimi"},
+		},
+		"zhipu-coding": {
+			Preset: "zhipu-coding", APIKey: "none",
+			Endpoints: config.EndpointsConfig{Chat: srv.URL + "/zhipu/v1", Anthropic: srv.URL + "/zhipu"},
+		},
+		"minimax": {
+			Preset: "minimax", APIKey: "none",
+			Endpoints: config.EndpointsConfig{Chat: srv.URL + "/minimax/v1", Anthropic: srv.URL + "/minimax"},
+		},
+		"deepseek": {
+			Preset: "deepseek", APIKey: "none",
+			Endpoints: config.EndpointsConfig{Chat: srv.URL + "/deepseek/v1", Responses: srv.URL + "/deepseek/v1", Anthropic: srv.URL + "/deepseek"},
+		},
+	}
+
+	svc := catalog.NewService(t.TempDir(), srv.Client())
+	defer svc.Reset()
+	models := svc.ListModels(context.Background(), cfg, nil, true)
+	byID := make(map[string]catalog.ModelEntry, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want []string
+	}{
+		{"kimi-code/kimi-for-coding", []string{"/v1/chat/completions", "/v1/messages"}},
+		{"zhipu-coding/glm-5", []string{"/v1/chat/completions", "/v1/messages"}},
+		{"minimax/MiniMax-M2", []string{"/v1/chat/completions", "/v1/messages"}},
+		{"deepseek/deepseek-chat", []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"}},
+	} {
+		if got := byID[tc.id].NativeEndpoints; !slices.Equal(got, tc.want) {
+			t.Fatalf("%s native_endpoints = %v, want %v", tc.id, got, tc.want)
+		}
 	}
 }

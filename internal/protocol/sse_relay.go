@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -35,6 +36,7 @@ func relaySSEAttempt(
 	maxLine int,
 	hold HoldOptions,
 ) (AttemptOutcome, error) {
+	defer committer.finish()
 	adapter, err := newSSELineAdapter(spec)
 	if err != nil {
 		return AttemptOutcome{Result: Result{StatusCode: resp.StatusCode, Duration: time.Since(start)}}, err
@@ -48,9 +50,11 @@ func relaySSEAttempt(
 		start:     start,
 	}
 	if !hold.Enabled {
-		if err := committer.commitSSE(nil); err != nil {
-			return relay.commitErrorOutcome(err)
+		if err := committer.commitSSE(); err != nil {
+			return relay.outcome(err)
 		}
+	} else {
+		committer.armFlushTimer(spec, hold)
 	}
 	return relay.run(maxLine)
 }
@@ -72,41 +76,26 @@ type sseRelay struct {
 	adapter   sseLineAdapter
 	maxFrames int
 	maxBytes  int
-	buf       bytes.Buffer
-	frames    int
 	start     time.Time
 	ttft      time.Duration
 }
 
 func (r *sseRelay) outcome(err error) (AttemptOutcome, error) {
 	inlineErr := r.adapter.inlineError()
+	committed := r.committer.isCommitted()
 	return AttemptOutcome{
 		Result: Result{
 			StatusCode:      r.resp.StatusCode,
-			HeadersWritten:  r.committer.committed,
+			HeadersWritten:  committed,
 			Streamed:        true,
 			InlineErrorSeen: inlineErr,
 			Usage:           r.adapter.usage(),
 			TTFT:            r.ttft,
 			Duration:        time.Since(r.start),
 		},
-		Committed:   r.committer.committed,
+		Committed:   committed,
 		InlineError: inlineErr,
 	}, err
-}
-
-func (r *sseRelay) timedOutOutcome() (AttemptOutcome, error) {
-	return AttemptOutcome{
-		Result:   Result{StatusCode: r.resp.StatusCode, Streamed: true, Duration: time.Since(r.start)},
-		TimedOut: true,
-	}, ErrBootstrapTimeout
-}
-
-func (r *sseRelay) commitErrorOutcome(err error) (AttemptOutcome, error) {
-	if errors.Is(err, ErrBootstrapTimeout) && !r.committer.committed {
-		return r.timedOutOutcome()
-	}
-	return r.outcome(err)
 }
 
 func (r *sseRelay) run(maxLine int) (AttemptOutcome, error) {
@@ -114,9 +103,6 @@ func (r *sseRelay) run(maxLine int) (AttemptOutcome, error) {
 	for {
 		line, eof, err := readBoundedLine(reader, maxLine)
 		if err != nil {
-			if r.committer.timedOut() {
-				return r.timedOutOutcome()
-			}
 			return r.outcome(err)
 		}
 		if len(line) > 0 {
@@ -132,23 +118,22 @@ func (r *sseRelay) run(maxLine int) (AttemptOutcome, error) {
 
 func (r *sseRelay) handleLine(line []byte) (bool, AttemptOutcome, error) {
 	step := r.adapter.processLine(line)
-	if !r.committer.committed && step.inlineError {
-		return true, r.holdPreCommitError(step), nil
+	if step.inlineError {
+		if raw, committed := r.committer.snapshotUncommitted(step.frames); !committed {
+			return true, r.holdPreCommitError(step, raw), nil
+		}
 	}
 	if step.substantive && r.ttft == 0 {
 		r.ttft = time.Since(r.start)
 	}
 	if werr := r.emitFrames(step.frames, step.substantive); werr != nil {
-		out, err := r.commitErrorOutcome(werr)
+		out, err := r.outcome(werr)
 		return true, out, err
 	}
 	return false, AttemptOutcome{}, nil
 }
 
-func (r *sseRelay) holdPreCommitError(step sseLineResult) AttemptOutcome {
-	for _, f := range step.frames {
-		r.buf.Write(f)
-	}
+func (r *sseRelay) holdPreCommitError(step sseLineResult, raw []byte) AttemptOutcome {
 	return AttemptOutcome{
 		Result: Result{
 			StatusCode:      r.resp.StatusCode,
@@ -162,7 +147,7 @@ func (r *sseRelay) holdPreCommitError(step sseLineResult) AttemptOutcome {
 		HeldResponse: &HeldResponse{
 			StatusCode: r.resp.StatusCode,
 			Headers:    r.resp.Header.Clone(),
-			Body:       ensureSSEEventTerminator(r.buf.Bytes()),
+			Body:       ensureSSEEventTerminator(raw),
 			ErrorBody:  append([]byte(nil), step.rawPayload...),
 			IsSSE:      true,
 		},
@@ -170,35 +155,21 @@ func (r *sseRelay) holdPreCommitError(step sseLineResult) AttemptOutcome {
 }
 
 func (r *sseRelay) emitFrames(frames [][]byte, substantive bool) error {
-	if substantive && !r.committer.committed && len(frames) == 0 {
+	if substantive && len(frames) == 0 {
 		// Buffered client encoders (e.g. Gemini tool calls) produce frames only at done,
 		// yet substantive output has started so commit immediately and stop bootTimer.
-		return r.committer.commitSSE(&r.buf)
+		return r.committer.commitSSE()
 	}
 	for _, f := range frames {
-		if err := r.emitOneFrame(f, substantive); err != nil {
+		if err := r.committer.emitFrame(f, substantive, r.maxFrames, r.maxBytes); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *sseRelay) emitOneFrame(f []byte, substantive bool) error {
-	if r.committer.committed {
-		return r.committer.writeStream(f)
-	}
-	r.buf.Write(f)
-	if len(bytes.TrimSpace(f)) > 0 {
-		r.frames++
-	}
-	if substantive || r.frames >= r.maxFrames || r.buf.Len() >= r.maxBytes {
-		return r.committer.commitSSE(&r.buf)
-	}
-	return nil
-}
-
 func (r *sseRelay) handleEOF() (AttemptOutcome, error) {
-	if !r.committer.committed {
+	if raw, committed := r.committer.snapshotUncommitted(nil); !committed {
 		return AttemptOutcome{
 			Result: Result{
 				StatusCode: r.resp.StatusCode,
@@ -211,10 +182,13 @@ func (r *sseRelay) handleEOF() (AttemptOutcome, error) {
 			HeldResponse: &HeldResponse{
 				StatusCode: r.resp.StatusCode,
 				Headers:    r.resp.Header.Clone(),
-				Body:       append([]byte(nil), r.buf.Bytes()...),
+				Body:       raw,
 				IsSSE:      true,
 			},
 		}, ErrEmptyStream
+	}
+	if err := r.committer.flushError(); err != nil {
+		return r.outcome(err)
 	}
 	if err := r.emitFrames(r.adapter.flush(), true); err != nil {
 		return r.outcome(err)
@@ -382,4 +356,43 @@ func isSubstantiveGeminiEvent(obj map[string]any) bool {
 	}
 	parts, ok := content["parts"].([]any)
 	return ok && len(parts) > 0
+}
+
+func splitSSEDataLine(line []byte) (prefix, payload, ending []byte, ok bool) {
+	body := line
+	switch {
+	case bytes.HasSuffix(body, []byte("\r\n")):
+		ending, body = []byte("\r\n"), body[:len(body)-2]
+	case bytes.HasSuffix(body, []byte("\n")):
+		ending, body = []byte("\n"), body[:len(body)-1]
+	}
+	switch {
+	case bytes.HasPrefix(body, []byte("data: ")):
+		return []byte("data: "), body[6:], ending, true
+	case bytes.HasPrefix(body, []byte("data:")):
+		return []byte("data:"), body[5:], ending, true
+	default:
+		return nil, nil, nil, false
+	}
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(line)+len(frag) > maxBytes {
+			return nil, false, ErrSSELineTooLarge
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return line, true, nil
+		}
+		return nil, false, err
+	}
 }

@@ -20,9 +20,11 @@ type HTTPClientOptions struct {
 	MaxIdleConnsPerHost   int
 	ProxyURL              string
 	BaseTransport         http.RoundTripper
+	IsolateTransport      bool
 }
 
-// NormalizeProxyKey canonicalizes an optional proxy_url ("direct" / "none" -> "direct").
+// NormalizeProxyKey canonicalizes an optional proxy_url ("direct" / "none" ->
+// "direct", lowercasing scheme/host and trimming trailing slashes on valid URLs).
 func NormalizeProxyKey(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -30,6 +32,14 @@ func NormalizeProxyKey(raw string) string {
 	}
 	if strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
 		return "direct"
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" && u.User == nil {
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		if u.Path == "/" {
+			u.Path = ""
+		}
+		return u.String()
 	}
 	return trimmed
 }
@@ -88,7 +98,7 @@ func DefaultOutboundHTTPClient(timeout time.Duration) *http.Client {
 
 func buildOutboundTransport(opts HTTPClientOptions) (http.RoundTripper, error) {
 	key := NormalizeProxyKey(opts.ProxyURL)
-	if key == "" && !hasCustomTransportLimits(opts) {
+	if key == "" && !opts.IsolateTransport && !hasCustomTransportLimits(opts) {
 		// Nil returns http.DefaultTransport singleton so repeated callers reuse pools
 		// without leaking per-call idle transports or persistConn goroutines.
 		return opts.BaseTransport, nil
@@ -97,7 +107,7 @@ func buildOutboundTransport(opts HTTPClientOptions) (http.RoundTripper, error) {
 	if err != nil {
 		return nil, err
 	}
-	applyTransportLimits(tr, opts)
+	applyTransportLimits(tr, opts, opts.BaseTransport != nil)
 	if err := applyProxySetting(tr, key); err != nil {
 		return nil, err
 	}
@@ -108,19 +118,25 @@ func hasCustomTransportLimits(opts HTTPClientOptions) bool {
 	return opts.ResponseHeaderTimeout > 0 || opts.IdleConnTimeout > 0 || opts.MaxIdleConns > 0 || opts.MaxIdleConnsPerHost > 0
 }
 
-func applyTransportLimits(tr *http.Transport, opts HTTPClientOptions) {
-	if opts.ResponseHeaderTimeout > 0 {
-		tr.ResponseHeaderTimeout = opts.ResponseHeaderTimeout
+func applyTransportLimits(tr *http.Transport, opts HTTPClientOptions, preserveBase bool) {
+	tr.ResponseHeaderTimeout = pickDurationLimit(tr.ResponseHeaderTimeout, opts.ResponseHeaderTimeout, preserveBase)
+	tr.IdleConnTimeout = pickDurationLimit(tr.IdleConnTimeout, opts.IdleConnTimeout, preserveBase)
+	tr.MaxIdleConns = pickIntLimit(tr.MaxIdleConns, opts.MaxIdleConns, preserveBase)
+	tr.MaxIdleConnsPerHost = pickIntLimit(tr.MaxIdleConnsPerHost, opts.MaxIdleConnsPerHost, preserveBase)
+}
+
+func pickDurationLimit(cur, override time.Duration, preserveBase bool) time.Duration {
+	if override > 0 && (!preserveBase || cur == 0) {
+		return override
 	}
-	if opts.IdleConnTimeout > 0 {
-		tr.IdleConnTimeout = opts.IdleConnTimeout
+	return cur
+}
+
+func pickIntLimit(cur, override int, preserveBase bool) int {
+	if override > 0 && (!preserveBase || cur == 0) {
+		return override
 	}
-	if opts.MaxIdleConns > 0 {
-		tr.MaxIdleConns = opts.MaxIdleConns
-	}
-	if opts.MaxIdleConnsPerHost > 0 {
-		tr.MaxIdleConnsPerHost = opts.MaxIdleConnsPerHost
-	}
+	return cur
 }
 
 func cloneTransport(base http.RoundTripper) (*http.Transport, error) {
@@ -185,17 +201,44 @@ func NewOutboundClientPool(base *http.Client, optsFn func(proxyKey string) HTTPC
 // ClientFor returns base when proxyURL is empty, or a cached redirect-refusing
 // outbound client configured for the normalized proxy key.
 func (p *OutboundClientPool) ClientFor(proxyURL string) (*http.Client, error) {
-	key := NormalizeProxyKey(proxyURL)
+	return p.ClientForScope(proxyURL, "")
+}
+
+// ClientForScope returns a cached redirect-refusing outbound client isolated
+// per (proxyURL, scope) so distinct upstream accounts/keys never share TCP,
+// TLS session tickets, or HTTP/2 connections even on the same proxy or direct egress.
+func (p *OutboundClientPool) ClientForScope(proxyURL, scope string) (*http.Client, error) {
+	proxyKey := NormalizeProxyKey(proxyURL)
+	scopeKey := strings.TrimSpace(scope)
 	if p == nil {
-		return nilPoolClient(key)
+		return nilPoolClient(proxyKey)
 	}
-	if key == "" {
+	if proxyKey == "" && scopeKey == "" {
 		return p.base, nil
 	}
-	if c := p.cached(key); c != nil {
+	if proxyKey == "" && !canCloneBaseTransport(p.base) {
+		return p.base, nil
+	}
+	cacheKey := poolCacheKey(proxyKey, scopeKey)
+	if c := p.cached(cacheKey); c != nil {
 		return c, nil
 	}
-	return p.getOrCreate(key)
+	return p.getOrCreate(cacheKey, proxyKey, scopeKey != "")
+}
+
+func canCloneBaseTransport(base *http.Client) bool {
+	if base == nil || base.Transport == nil {
+		return true
+	}
+	tr, ok := base.Transport.(*http.Transport)
+	return ok && tr != nil
+}
+
+func poolCacheKey(proxyKey, scopeKey string) string {
+	if scopeKey == "" {
+		return proxyKey
+	}
+	return proxyKey + "\x00" + scopeKey
 }
 
 func nilPoolClient(key string) (*http.Client, error) {
@@ -205,24 +248,26 @@ func nilPoolClient(key string) (*http.Client, error) {
 	return NewOutboundHTTPClient(HTTPClientOptions{ProxyURL: key})
 }
 
-func (p *OutboundClientPool) cached(key string) *http.Client {
+func (p *OutboundClientPool) cached(cacheKey string) *http.Client {
 	p.mu.RLock()
-	c := p.clients[key]
+	c := p.clients[cacheKey]
 	p.mu.RUnlock()
 	return c
 }
 
-func (p *OutboundClientPool) getOrCreate(key string) (*http.Client, error) {
+func (p *OutboundClientPool) getOrCreate(cacheKey, proxyKey string, isolate bool) (*http.Client, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if c, ok := p.clients[key]; ok {
+	if c, ok := p.clients[cacheKey]; ok {
 		return c, nil
 	}
-	c, err := NewOutboundHTTPClient(p.optionsFor(key))
+	opts := p.optionsFor(proxyKey)
+	opts.IsolateTransport = isolate
+	c, err := NewOutboundHTTPClient(opts)
 	if err != nil {
 		return nil, err
 	}
-	p.clients[key] = c
+	p.clients[cacheKey] = c
 	return c, nil
 }
 
@@ -257,6 +302,27 @@ func (p *OutboundClientPool) CloseIdleConnections() {
 		clients = append(clients, p.base)
 	}
 	p.mu.RUnlock()
+	for _, c := range clients {
+		c.CloseIdleConnections()
+	}
+}
+
+// Reset drops all cached scoped/proxy clients after releasing their idle
+// connections so key rotations and config reloads start with fresh TLS sessions.
+func (p *OutboundClientPool) Reset() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	clients := make([]*http.Client, 0, len(p.clients)+1)
+	for _, c := range p.clients {
+		clients = append(clients, c)
+	}
+	clear(p.clients)
+	if p.base != nil {
+		clients = append(clients, p.base)
+	}
+	p.mu.Unlock()
 	for _, c := range clients {
 		c.CloseIdleConnections()
 	}

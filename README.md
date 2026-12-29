@@ -5,8 +5,8 @@
 ## 核心特性
 
 - **纯 Go 零 CGO 单二进制**：`CGO_ENABLED=0` 原生交叉编译 macOS / Linux / Windows 静态可执行文件，无外部运行时或原生插件依赖。
-- **四协议原生直通 + 中心 Star-IR 互转**：原生支持 OpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`)、Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) 与 Gemini (`/v1beta/models/...`)；同协议零开销字节级直通（保未知字段与 `cache_control`），跨协议经零依赖中心 Star-IR (`internal/protocol/ir`) 双向流式/非流式互转（含思考链规范化、`model(high)` 后缀、可逆 Tool ID 编码与历史对齐、Anthropic `cache_control` 规则与 `1h→5m` 自动降级重试、轻量 `payload` 规则）。
-- **多 Key 池与 7 策略路由组**：Provider 支持多 Key 池化、三态继承与按 Key 独立的 `proxy_url`；路由组支持 `order` / `rotate` / `weight` / `usage` / `cheapest` / `fastest` / `drain` 七种策略、`HoldWriter` 首帧前零字节静默故障转移、`ExecutionSeq` 双层冷却防雪崩与 Prompt Cache 会话亲和。
+- **四协议原生直通 + 中心 Star-IR 互转**：原生支持 OpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`POST /v1/responses` 与 `GET /v1/responses` 原生 WebSocket 透传，兼容 Codex CLI `zstd` 压缩与 `responses_websockets`)、Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) 与 Gemini (`/v1beta/models/...`)；同协议零开销字节级直通（保未知字段与 `cache_control`），跨协议经零依赖中心 Star-IR (`internal/protocol/ir`) 双向流式/非流式互转（含思考链规范化、`model(high)` 后缀、可逆 Tool ID 编码与历史对齐、Anthropic `cache_control` 规则与 `1h→5m` 自动降级重试、轻量 `payload` 规则）。
+- **多 Key 池、防封限流与 7 策略路由组**：Provider 支持多 Key 池化、按 Key 独立 TCP/TLS 连接池与 `proxy_url`、按 Key `max_concurrency`/`max_rpm` 与同出口 `accounts_at_once` FIFO 排队限流；路由组支持 `order` / `rotate` / `weight` / `usage` / `cheapest` / `fastest` / `drain` 七种策略、两段式不中断 `HoldWriter`（响应头默认 5 分钟超时可配，SSE 首帧暂扣超时仅刷出不中断健康慢思考连接）、`ExecutionSeq` 双层冷却与 `cooldowns.json` 跨重启持久化以及 Prompt Cache 会话亲和。
 - **声明式 YAML + 零明文密钥落盘**：默认 `~/.tea-ai/config.yaml`（或 `$TEA_AI_HOME/config.yaml`），`KeyRef` 强白名单仅允许 `vault:<id>`、`${ENV_VAR}` 或显式 `none`；默认使用 OS Keychain 存 256-bit 主密钥 + `0600` XChaCha20-Poly1305 密文库，无头环境支持显式 `encrypted-file`（Argon2id + XChaCha20-Poly1305），绝不静默回退明文；修改 `config.yaml` 自动无停机热重载并保注释写入。
 - **零 CGO SQLite WAL 账本与多租户预算**：采用纯 Go `modernc.org/sqlite` WAL 异步批量落盘，热路径零阻塞；支持签发仅存 SHA-256 哈希的 `tea_sk_*` 客户端密钥，按日/周/月/总 Token & USD 上限与最大并发执行 Fail-Closed 原子预占扣费。
 - **远端共享安全与可观测性**：默认仅监听本机 loopback；远端共享需显式 `server.allow_remote: true`，支持 `management_secret`、Safe Mode、5 次失败/30 分钟 IP Ban、`/v1/tea-ai/{status,events,usage,me}`、带 `ETag`/`If-Match` CAS 的 `/_internal/config`、内嵌零外部 CDN 单页 Web UI (`/ui/`) 以及实时终端看板 `tea-ai top`。
@@ -117,7 +117,7 @@ tea-ai doctor
 | --- | --- |
 | `GET /v1/models` | 聚合已启用 Provider 与路由组的模型列表（含 `native_endpoints`、定价与推理能力） |
 | `POST /v1/chat/completions` | OpenAI Chat Completions（同协议原生直通，跨协议 Star-IR 互转） |
-| `POST /v1/responses` | OpenAI Responses |
+| `POST /v1/responses`, `GET /v1/responses` (WS) | OpenAI Responses（HTTP + 原生 WebSocket 透传，兼容 `zstd` 入站压缩） |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages 与 Token 计数 |
 | `POST /v1beta/models/{provider}/{model}:{action}` | Gemini `generateContent` / `streamGenerateContent` / `countTokens` |
 | `GET /v1/tea-ai/status` | 运行态快照（版本、模式、冷却、在途请求、24h 用量） |

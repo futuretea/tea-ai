@@ -97,15 +97,27 @@ var knownNativeEndpointPaths = map[string]struct{}{
 	"/v1beta/models":       {},
 }
 
+// isMultiVendorAggregator reports whether p may serve models from multiple
+// model families over heterogeneous endpoints (custom proxies like CPA/magpie
+// or OpenRouter), unlike single-vendor built-in presets where every configured
+// endpoint is native for the vendor's models.
+func isMultiVendorAggregator(p config.ProviderConfig) bool {
+	preset := strings.ToLower(strings.TrimSpace(p.Preset))
+	return preset == "" || preset == "openrouter"
+}
+
 // resolveModelNativeEndpoints preserves per-model native_endpoints advertised
 // by aggregator upstreams (intersected with configured provider endpoints) and
 // narrows multi-endpoint aggregators by model family when omitted upstream.
-func resolveModelNativeEndpoints(modelID string, rawNative, providerNative []string) []string {
+func resolveModelNativeEndpoints(modelID string, rawNative, providerNative []string, narrowByFamily bool) []string {
 	if len(providerNative) <= 1 {
 		return append([]string(nil), providerNative...)
 	}
 	if matched, hadExplicit := filterRecognizedEndpoints(rawNative, providerNative); hadExplicit {
 		return matched
+	}
+	if !narrowByFamily {
+		return append([]string(nil), providerNative...)
 	}
 	return narrowNativeEndpointsByFamily(modelID, providerNative)
 }
@@ -153,7 +165,7 @@ func normalizeFamilySegment(seg string) string {
 
 func matchFamilyEndpoints(seg string, providerNative []string) ([]string, bool) {
 	switch {
-	case hasAnyPrefix(seg, "claude-", "opus-", "sonnet-", "haiku-", "mythos-"):
+	case hasAnyPrefix(seg, "claude-", "opus-", "sonnet-", "haiku-", "mythos-", "fable-"):
 		if slices.Contains(providerNative, "/v1/messages") {
 			return []string{"/v1/messages"}, true
 		}
@@ -164,6 +176,10 @@ func matchFamilyEndpoints(seg string, providerNative []string) ([]string, bool) 
 	case isOpenAINativeFamily(seg):
 		if out := pickOpenAIEndpoints(providerNative); len(out) > 0 {
 			return out, true
+		}
+	case isChatNativeFamily(seg):
+		if slices.Contains(providerNative, "/v1/chat/completions") {
+			return []string{"/v1/chat/completions"}, true
 		}
 	}
 	return nil, false
@@ -183,7 +199,7 @@ func narrowNativeEndpointsByFamily(modelID string, providerNative []string) []st
 }
 
 func isOpenAINativeFamily(leaf string) bool {
-	if leaf == "grok" || hasAnyPrefix(leaf, "gpt-", "codex", "grok-") {
+	if leaf == "grok" || hasAnyPrefix(leaf, "gpt-", "chatgpt-", "codex", "grok-") {
 		return true
 	}
 	for _, p := range []string{"o1", "o3", "o4"} {
@@ -192,6 +208,10 @@ func isOpenAINativeFamily(leaf string) bool {
 		}
 	}
 	return false
+}
+
+func isChatNativeFamily(leaf string) bool {
+	return hasAnyPrefix(leaf, "deepseek-", "qwen", "glm-", "kimi-", "moonshot-", "minimax-", "doubao-", "llama-", "mistral-", "devstral-")
 }
 
 func pickOpenAIEndpoints(providerNative []string) []string {

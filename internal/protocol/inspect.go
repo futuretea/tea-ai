@@ -18,10 +18,20 @@ type InboundSignals struct {
 
 var sessionHeaderPriority = []string{
 	SessionHeaderName,
-	"X-Session-Id",
 	"X-Claude-Code-Session-Id",
+	"X-Session-Id",
+	"X-Session-Affinity",
+	"X-Opencode-Session-Id",
+	"X-Opencode-Session",
 	"Session-Id",
+	"Session_id",
+	"Thread-Id",
+	"X-Thread-Id",
 	"Conversation-Id",
+	"X-Conversation-Id",
+	"X-Deepseek-Harness-Session-Id",
+	"Agent-Session-Id",
+	"CommandCode-Session-Id",
 }
 
 // InspectInboundRequest parses the inbound JSON body at most once to extract
@@ -81,10 +91,30 @@ func extractBodySessionField(parsed map[string]any) string {
 	}
 	if meta, ok := parsed["metadata"].(map[string]any); ok {
 		if uid, ok := meta["user_id"].(string); ok && strings.TrimSpace(uid) != "" {
-			return strings.TrimSpace(uid)
+			return normalizeMetadataUserSession(strings.TrimSpace(uid))
+		}
+	}
+	for _, key := range []string{"conversation_id", "thread_id"} {
+		if v, ok := parsed[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
 		}
 	}
 	return ""
+}
+
+// normalizeMetadataUserSession extracts session_id when Anthropic metadata.user_id
+// carries a Claude Code 2.x JSON object string so it aligns with X-Claude-Code-Session-Id.
+func normalizeMetadataUserSession(raw string) string {
+	if !strings.HasPrefix(raw, "{") {
+		return raw
+	}
+	var obj struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal([]byte(raw), &obj) == nil && strings.TrimSpace(obj.SessionID) != "" {
+		return strings.TrimSpace(obj.SessionID)
+	}
+	return raw
 }
 
 func detectWithinTurn(parsed map[string]any, proto Protocol) bool {

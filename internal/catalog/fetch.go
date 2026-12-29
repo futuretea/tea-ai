@@ -17,7 +17,7 @@ func (s *Service) fetchUpstreamModels(ctx context.Context, id string, p config.P
 	if err != nil {
 		return nil, err
 	}
-	client, err := s.clientPool.ClientFor(effectiveCatalogProxyURL(p))
+	client, err := s.clientPool.ClientForScope(effectiveCatalogProxyURL(p), effectiveCatalogTransportScope(id, p))
 	if err != nil {
 		return nil, err
 	}
@@ -155,12 +155,28 @@ func effectiveCatalogProxyURL(p config.ProviderConfig) string {
 	return strings.TrimSpace(p.ProxyURL)
 }
 
+func effectiveCatalogTransportScope(providerID string, p config.ProviderConfig) string {
+	if keys := p.EffectiveKeys(); len(keys) > 0 {
+		return providerID + "/" + keys[0].ID
+	}
+	return providerID + "/default"
+}
+
 // CloseIdleConnections releases idle upstream sockets across default and proxy clients.
 func (s *Service) CloseIdleConnections() {
 	if s == nil {
 		return
 	}
 	s.clientPool.CloseIdleConnections()
+}
+
+// Reset drops cached scoped/proxy HTTP clients after closing idle connections
+// so key rotations and config reloads establish fresh TLS sessions.
+func (s *Service) Reset() {
+	if s == nil {
+		return
+	}
+	s.clientPool.Reset()
 }
 
 func extractUpstreamReasoningLevels(raw upstreamModel) []string {

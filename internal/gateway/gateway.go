@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,19 +27,13 @@ type channelTrustKey struct{}
 
 // WithLocalDaemonChannel marks a request as arriving on the dedicated local
 // loopback control listener so daemon.json bearer auth is permitted.
-func WithLocalDaemonChannel(ctx context.Context) context.Context {
-	return context.WithValue(ctx, channelTrustKey{}, true)
-}
+func WithLocalDaemonChannel(ctx context.Context) context.Context { return context.WithValue(ctx, channelTrustKey{}, true) }
 
 // WithRemoteChannel marks a request as arriving on a remote-enabled public
 // listener (including reverse-proxied loopback), forbidding daemon.json auth.
-func WithRemoteChannel(ctx context.Context) context.Context {
-	return context.WithValue(ctx, channelTrustKey{}, false)
-}
+func WithRemoteChannel(ctx context.Context) context.Context { return context.WithValue(ctx, channelTrustKey{}, false) }
 
-func withCaller(ctx context.Context, c *CallerIdentity) context.Context {
-	return context.WithValue(ctx, callerCtxKey{}, c)
-}
+func withCaller(ctx context.Context, c *CallerIdentity) context.Context { return context.WithValue(ctx, callerCtxKey{}, c) }
 
 func callerFromContext(ctx context.Context) *CallerIdentity {
 	c, _ := ctx.Value(callerCtxKey{}).(*CallerIdentity)
@@ -57,6 +53,7 @@ type Options struct {
 	HTTPClient    *http.Client
 	Redactor      *redact.Registry
 	AffinityPath  string
+	CooldownPath  string
 	Now           func() time.Time
 	FlushInterval time.Duration
 	OnResult      func(providerID, modelID string, res protocol.Result)
@@ -71,12 +68,18 @@ type Handler struct {
 	nowFn     func() time.Time
 	proxyPool *ProxyPool
 	cooldown  *CooldownTracker
+	limiter   *UpstreamLimiter
 	router    *Router
 	stats     *RoutingStats
 	affinity  *AffinityStore
 	budgets   *BudgetManager
 	events    *EventHub
 	inFlight  *InFlightTracker
+	wsMu      sync.Mutex
+	wsClosed  bool
+	wsCtx     context.Context
+	wsCancel  context.CancelFunc
+	wsWG      sync.WaitGroup
 	mux       *http.ServeMux
 }
 
@@ -85,20 +88,26 @@ func NewHandler(opts Options) *Handler {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	wsCtx, wsCancel := context.WithCancel(context.Background())
 	h := &Handler{
 		opts:      opts,
 		startedAt: nowFn(),
 		nowFn:     nowFn,
-		proxyPool: NewProxyPool(opts.HTTPClient),
-		cooldown:  NewCooldownTracker(nowFn),
+		cooldown:  NewCooldownTrackerWithPersistence(opts.CooldownPath, opts.Now, opts.FlushInterval),
+		limiter:   NewUpstreamLimiter(nowFn),
 		router:    NewRouter(),
 		stats:     NewRoutingStats(nowFn),
 		affinity:  NewAffinityStore(opts.AffinityPath, nowFn, opts.FlushInterval),
 		budgets:   NewBudgetManager(opts.Store, nowFn),
 		events:    NewEventHub(),
 		inFlight:  NewInFlightTracker(),
+		wsCtx:     wsCtx,
+		wsCancel:  wsCancel,
 		mux:       http.NewServeMux(),
 	}
+	h.proxyPool = newGatewayProxyPool(opts.HTTPClient, func() time.Duration {
+		return resolveResponseHeaderTimeout(h.currentConfig())
+	})
 	h.safeMode.Store(opts.SafeMode)
 	if trimmed := strings.TrimSpace(opts.AuthToken); trimmed != "" {
 		h.tokenHash = sha256.Sum256([]byte(trimmed))
@@ -108,16 +117,11 @@ func NewHandler(opts Options) *Handler {
 	return h
 }
 
-// ResetCooldown clears active cooldowns matching the optional provider, keyID,
-// and model filters, returning the number of cleared entries.
-func (h *Handler) ResetCooldown(provider, keyID, model string) int {
-	return h.cooldown.Reset(provider, keyID, model)
-}
+// ResetCooldown clears active cooldowns matching the optional filters.
+func (h *Handler) ResetCooldown(provider, keyID, model string) int { return h.cooldown.Reset(provider, keyID, model) }
 
 // CooldownSnapshot returns a read-only snapshot of active cooldown windows.
-func (h *Handler) CooldownSnapshot() []CooldownStatus {
-	return h.cooldown.Snapshot()
-}
+func (h *Handler) CooldownSnapshot() []CooldownStatus { return h.cooldown.Snapshot() }
 
 // SetSafeMode updates the reported safe_mode flag atomically after config reload.
 func (h *Handler) SetSafeMode(v bool) { h.safeMode.Store(v) }
@@ -129,29 +133,49 @@ func (h *Handler) isSafeMode() bool {
 	return h.safeMode.Load()
 }
 
-// CloseEvents closes active /v1/tea-ai/events SSE streams before HTTP drain.
-func (h *Handler) CloseEvents() { h.events.Close() }
+// CloseEvents closes active /v1/tea-ai/events SSE streams and atomically marks
+// the WebSocket gate closed before canceling hijacked WS connections.
+func (h *Handler) CloseEvents() {
+	h.events.Close()
+	h.wsMu.Lock()
+	h.wsClosed = true
+	cancel := h.wsCancel
+	h.wsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
 
-// OnConfigReload drops idle connections and publishes a reload event.
+func (h *Handler) enterWS() bool {
+	h.wsMu.Lock()
+	defer h.wsMu.Unlock()
+	if h.wsClosed {
+		return false
+	}
+	h.wsWG.Add(1)
+	return true
+}
+
+// OnConfigReload drops idle connections, resets per-key transport pools so
+// rotated credentials and timeout changes take effect, and publishes an event.
 func (h *Handler) OnConfigReload() {
-	h.proxyPool.CloseIdleConnections()
+	h.proxyPool.Reset()
 	if h.opts.Catalog != nil {
-		h.opts.Catalog.CloseIdleConnections()
+		h.opts.Catalog.Reset()
 	}
 	h.events.Publish(TelemetryEvent{Type: "config_reloaded"})
 }
 
-// Close flushes pending affinity state, closes SSE subscribers, and releases sockets.
+// Close drains active WebSocket sessions, closes SSE subscribers, flushes
+// affinity and cooldown state to disk, and releases idle sockets.
 func (h *Handler) Close() error {
-	h.events.Close()
+	h.CloseEvents()
+	h.wsWG.Wait()
 	h.proxyPool.CloseIdleConnections()
 	if h.opts.Catalog != nil {
 		h.opts.Catalog.CloseIdleConnections()
 	}
-	if h.affinity != nil {
-		return h.affinity.Close()
-	}
-	return nil
+	return errors.Join(h.affinity.Close(), h.cooldown.Close())
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +201,8 @@ func (h *Handler) registerRoutes() {
 
 	h.mux.HandleFunc("POST /v1/responses", h.proxyJSON(protocol.ProtoOpenAIResponses, "/responses"))
 	h.mux.HandleFunc("POST /responses", h.proxyJSON(protocol.ProtoOpenAIResponses, "/responses"))
+	h.mux.HandleFunc("GET /v1/responses", h.handleResponsesWebSocket)
+	h.mux.HandleFunc("GET /responses", h.handleResponsesWebSocket)
 
 	h.mux.HandleFunc("POST /v1/messages", h.proxyJSON(protocol.ProtoAnthropicMessages, "/messages"))
 	h.mux.HandleFunc("POST /messages", h.proxyJSON(protocol.ProtoAnthropicMessages, "/messages"))
@@ -220,10 +246,7 @@ func isLocalDaemonChannel(r *http.Request, allowRemote bool) bool {
 
 func isRequestLoopback(r *http.Request) bool {
 	raw := strings.TrimSpace(r.RemoteAddr)
-	if raw == "" {
-		return false
-	}
-	return foundation.IsLoopbackAddr(raw) || foundation.IsLoopbackHost(raw)
+	return raw != "" && (foundation.IsLoopbackAddr(raw) || foundation.IsLoopbackHost(raw))
 }
 
 func extractInboundTokens(r *http.Request) []string {
@@ -233,11 +256,10 @@ func extractInboundTokens(r *http.Request) []string {
 			out = append(out, tok)
 		}
 	}
-	if tok := strings.TrimSpace(r.Header.Get("x-api-key")); tok != "" {
-		out = append(out, tok)
-	}
-	if tok := strings.TrimSpace(r.Header.Get("x-goog-api-key")); tok != "" {
-		out = append(out, tok)
+	for _, hdr := range []string{"x-api-key", "x-goog-api-key"} {
+		if tok := strings.TrimSpace(r.Header.Get(hdr)); tok != "" {
+			out = append(out, tok)
+		}
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("key")); q != "" {
 		out = append(out, q)
@@ -254,10 +276,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("refresh") == "1"
 	models := h.opts.Catalog.ListModels(r.Context(), cfg, h.keyResolver(), force)
 	models = filterModelsForCaller(callerFromContext(r.Context()), models)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "list",
-		"data":   models,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": models})
 }
 
 func (h *Handler) handleInboundProxy(
@@ -372,10 +391,5 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, errType, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"type":    errType,
-			"message": message,
-		},
-	})
+	writeJSON(w, status, map[string]any{"error": map[string]any{"type": errType, "message": message}})
 }

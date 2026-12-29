@@ -786,3 +786,71 @@ func TestConfigVaultSecretIDsEnvRefsGroupMemberAndHelpers(t *testing.T) {
 		t.Fatalf("ResolveAuthHeader(empty key) = (%q, %q)", name, val)
 	}
 }
+
+func TestConfigRateLimitInheritanceAndTimeoutValidation(t *testing.T) {
+	raw := []byte(`
+version: 1
+routing:
+  response_header_timeout_seconds: 180
+  queue_timeout_seconds: 10
+providers:
+  sub:
+    preset: openai
+    max_concurrency: 2
+    max_rpm: 12
+    accounts_at_once: 1
+    keys:
+      - id: inherit
+        api_key: ${K1}
+      - id: unlimited
+        api_key: ${K2}
+        max_concurrency: 0
+        max_rpm: 0
+      - id: custom
+        api_key: ${K3}
+        max_concurrency: 4
+        max_rpm: 20
+`)
+	cfg, err := config.DecodeBytes(raw)
+	if err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if cfg.Routing.ResponseHeaderTimeoutSeconds != 180 || cfg.Routing.QueueTimeoutSeconds != 10 {
+		t.Fatalf("routing timeouts = %+v", cfg.Routing)
+	}
+	keys := cfg.Providers["sub"].EffectiveKeys()
+	if len(keys) != 3 {
+		t.Fatalf("EffectiveKeys count = %d, want 3", len(keys))
+	}
+	if keys[0].MaxConcurrency != 2 || keys[0].MaxRPM != 12 {
+		t.Fatalf("inherit slot = %+v, want conc=2 rpm=12", keys[0])
+	}
+	if keys[1].MaxConcurrency != 0 || keys[1].MaxRPM != 0 {
+		t.Fatalf("unlimited override slot = %+v, want conc=0 rpm=0", keys[1])
+	}
+	if keys[2].MaxConcurrency != 4 || keys[2].MaxRPM != 20 {
+		t.Fatalf("custom override slot = %+v, want conc=4 rpm=20", keys[2])
+	}
+
+	// Disable response_header_timeout_seconds explicitly via -1.
+	disableRaw := []byte("version: 1\nrouting:\n  response_header_timeout_seconds: -1\n")
+	if _, err := config.DecodeBytes(disableRaw); err != nil {
+		t.Fatalf("response_header_timeout_seconds=-1 rejected: %v", err)
+	}
+
+	// Invalid negative values must fail validation.
+	invalids := []string{
+		"version: 1\nrouting:\n  response_header_timeout_seconds: -2\n",
+		"version: 1\nrouting:\n  queue_timeout_seconds: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    max_concurrency: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    max_rpm: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    api_key: ${K}\n    accounts_at_once: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    keys:\n      - id: k1\n        api_key: ${K}\n        max_concurrency: -1\n",
+		"version: 1\nproviders:\n  p:\n    preset: openai\n    keys:\n      - id: k1\n        api_key: ${K}\n        max_rpm: -1\n",
+	}
+	for i, bad := range invalids {
+		if _, err := config.DecodeBytes([]byte(bad)); err == nil {
+			t.Fatalf("invalid config case %d was unexpectedly accepted:\n%s", i, bad)
+		}
+	}
+}

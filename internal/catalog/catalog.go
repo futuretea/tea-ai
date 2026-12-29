@@ -176,7 +176,7 @@ func (s *Service) providerModels(ctx context.Context, id string, p config.Provid
 		}
 		seen[key] = struct{}{}
 		ov, _ := config.LookupModelOverride(p.Models, modelID)
-		out = append(out, decorateModel(id, raw, native, ov))
+		out = append(out, decorateModel(id, raw, native, isMultiVendorAggregator(p), ov))
 	}
 	return out
 }
@@ -265,7 +265,7 @@ func (s *Service) writeCache(providerID string, models []upstreamModel) {
 	_ = paths.AtomicWriteFile(s.cachePath(providerID), append(payload, '\n'), 0o600)
 }
 
-func decorateModel(providerID string, raw upstreamModel, native []string, ov config.ModelOverride) ModelEntry {
+func decorateModel(providerID string, raw upstreamModel, native []string, narrowByFamily bool, ov config.ModelOverride) ModelEntry {
 	meta, _ := LookupMetadata(raw.ID)
 	rawLevels := extractUpstreamReasoningLevels(raw)
 	reasoning := meta.Reasoning
@@ -290,7 +290,7 @@ func decorateModel(providerID string, raw upstreamModel, native []string, ov con
 		MaxOutputTokens: firstPositive(ov.MaxOutputTokens, raw.MaxOutputTokens, meta.MaxOutputTokens, defaultMaxOutput),
 		Reasoning:       reasoning,
 		ReasoningLevels: append([]string(nil), levels...),
-		NativeEndpoints: resolveModelNativeEndpoints(raw.ID, raw.NativeEndpoints, native),
+		NativeEndpoints: resolveModelNativeEndpoints(raw.ID, raw.NativeEndpoints, native, narrowByFamily),
 	}
 	entry.ContextWindow = entry.ContextLength
 	entry.MaxInputTokens = entry.ContextLength

@@ -3,11 +3,12 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/futuretea/tea-ai/internal/config"
-	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 	"github.com/futuretea/tea-ai/internal/store"
 )
@@ -22,23 +23,29 @@ type inboundRequest struct {
 }
 
 type attemptSession struct {
-	h             *Handler
-	w             http.ResponseWriter
-	r             *http.Request
-	in            inboundRequest
-	cfg           *config.Config
-	route         resolvedRoute
-	caller        *CallerIdentity
-	sessionID     string
-	resv          *BudgetReservation
-	estTokens     int64
-	estUSD        float64
-	actualTokens  int64
-	actualUSD     float64
-	hadFailover   bool
-	failoverQuota bool
-	failoverCount int
+	h                *Handler
+	w                http.ResponseWriter
+	r                *http.Request
+	in               inboundRequest
+	cfg              *config.Config
+	route            resolvedRoute
+	caller           *CallerIdentity
+	sessionID        string
+	resv             *BudgetReservation
+	estTokens        int64
+	estUSD           float64
+	actualTokens     int64
+	actualUSD        float64
+	hadFailover      bool
+	failoverQuota    bool
+	failoverCount    int
+	isTokenCount     bool
+	skippedProviders map[string]struct{}
 }
+
+func isTokenCountSuffix(suffix string) bool { return suffix == "/messages/count_tokens" || suffix == ":countTokens" }
+func (s *attemptSession) settle()           { s.h.budgets.Settle(s.resv, s.actualTokens, s.actualUSD) }
+func usageTokens(u protocol.Usage) int64    { return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens }
 
 func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboundRequest, cfg *config.Config, route resolvedRoute) {
 	caller := callerFromContext(r.Context())
@@ -47,23 +54,33 @@ func (h *Handler) executeRoute(w http.ResponseWriter, r *http.Request, in inboun
 		return
 	}
 	sessionID, withinTurn := sessionSignalFromSignals(in.Signals)
+	isAux := isTokenCountSuffix(in.Suffix)
 	sess := &attemptSession{
-		h:         h,
-		w:         w,
-		r:         r,
-		in:        in,
-		cfg:       cfg,
-		route:     route,
-		caller:    caller,
-		sessionID: sessionID,
-		resv:      resv,
-		estTokens: estTokens,
-		estUSD:    estUSD,
+		h:            h,
+		w:            w,
+		r:            r,
+		in:           in,
+		cfg:          cfg,
+		route:        route,
+		caller:       caller,
+		sessionID:    sessionID,
+		resv:         resv,
+		estTokens:    estTokens,
+		estUSD:       estUSD,
+		isTokenCount: isAux,
 	}
 	defer sess.settle()
 
 	affTarget, _ := h.affinity.Lookup(route.Scope, sessionID, route.Affinity, withinTurn)
-	ordered := h.router.Order(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
+	var ordered []Candidate
+	if isAux {
+		ordered = h.router.OrderReadOnly(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
+		if len(ordered) > 1 {
+			ordered = ordered[:1]
+		}
+	} else {
+		ordered = h.router.Order(route.Scope, route.Strategy, route.Candidates, h.cooldown, h.stats, affTarget)
+	}
 	if len(ordered) == 0 {
 		writeJSONError(w, http.StatusServiceUnavailable, "routing_error", "no available upstream candidates")
 		return
@@ -97,25 +114,85 @@ func (h *Handler) reserveCallerBudget(w http.ResponseWriter, caller *CallerIdent
 	return nil, 0, 0, false
 }
 
-func (s *attemptSession) settle() {
-	s.h.budgets.Settle(s.resv, s.actualTokens, s.actualUSD)
-}
-
 func (s *attemptSession) run(ordered []Candidate) {
-	for idx, cand := range ordered {
-		s.failoverCount = idx
-		hasNext := idx < len(ordered)-1
-		done, dec, outcome, err := s.tryCandidate(cand, hasNext)
+	if s.isTokenCount {
+		done, dec, outcome, err := s.tryCandidate(ordered[0], false)
+		if !done {
+			s.finishFinalFailure(ordered[0], outcome, dec, err)
+		}
+		return
+	}
+	attempted := make(map[string]struct{}, len(ordered))
+	queueTimeout := resolveQueueTimeout(s.cfg)
+	for attempts := 0; ; attempts++ {
+		remaining := filterViableCandidates(ordered, attempted, s.skippedProviders)
+		if len(remaining) == 0 {
+			return
+		}
+		cand, lease, retryAfter, capErr := s.h.limiter.Acquire(s.r.Context(), remaining, queueTimeout)
+		if capErr != nil {
+			s.handleCapacityError(remaining[0], retryAfter, capErr)
+			return
+		}
+		attempted[cand.ID] = struct{}{}
+		s.failoverCount = attempts
+		done, dec, outcome, err := s.tryCandidateWithLease(cand, lease, len(remaining) > 1)
 		if done {
 			return
 		}
-		s.hadFailover = true
-		s.failoverQuota = s.failoverQuota || dec.IsQuotaOrAuth
-		if !dec.ShouldContinue() || !hasNext {
+		if !s.shouldContinueAfterFailure(cand, dec, ordered, attempted) {
 			s.finishFinalFailure(cand, outcome, dec, err)
 			return
 		}
 	}
+}
+
+func (s *attemptSession) shouldContinueAfterFailure(cand Candidate, dec FailureDecision, ordered []Candidate, attempted map[string]struct{}) bool {
+	if dec.SkipSameProvider {
+		s.markProviderSkipped(cand.ProviderID)
+	}
+	s.hadFailover = true
+	s.failoverQuota = s.failoverQuota || dec.IsQuotaOrAuth
+	return dec.ShouldContinue() && len(filterViableCandidates(ordered, attempted, s.skippedProviders)) > 0
+}
+
+func (s *attemptSession) tryCandidateWithLease(cand Candidate, lease *CapacityLease, hasNext bool) (bool, FailureDecision, protocol.AttemptOutcome, error) {
+	defer lease.Release()
+	return s.tryCandidate(cand, hasNext)
+}
+
+func filterViableCandidates(ordered []Candidate, attempted, skippedProviders map[string]struct{}) []Candidate {
+	out := make([]Candidate, 0, len(ordered))
+	for _, c := range ordered {
+		if _, tried := attempted[c.ID]; tried {
+			continue
+		}
+		if _, skip := skippedProviders[c.ProviderID]; skip {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *attemptSession) handleCapacityError(fallbackCand Candidate, retryAfter time.Duration, err error) {
+	if errors.Is(err, ErrUpstreamCapacity) {
+		s.w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(retryAfter.Seconds())), 1)))
+		s.h.recordFailedUsage(s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{
+			Result: protocol.Result{StatusCode: http.StatusTooManyRequests},
+		}, FailureDecision{Reason: "upstream_capacity_limit"}, s.failoverCount)
+		writeJSONError(s.w, http.StatusTooManyRequests, "upstream_capacity_limit", ErrUpstreamCapacity.Error())
+		return
+	}
+	s.settleObservedOrEstimated(fallbackCand, protocol.Usage{})
+	s.h.recordFailedUsage(s.caller, fallbackCand, s.in.Proto, protocol.AttemptOutcome{}, FailureDecision{Reason: "client_canceled"}, s.failoverCount)
+}
+
+func (s *attemptSession) markProviderSkipped(providerID string) {
+	if s.skippedProviders == nil {
+		s.skippedProviders = make(map[string]struct{})
+	}
+	s.skippedProviders[providerID] = struct{}{}
 }
 
 func (s *attemptSession) tryCandidate(cand Candidate, hasNext bool) (bool, FailureDecision, protocol.AttemptOutcome, error) {
@@ -125,11 +202,15 @@ func (s *attemptSession) tryCandidate(cand Candidate, hasNext bool) (bool, Failu
 		return false, s.failSpecBuild(cand, seq, err), protocol.AttemptOutcome{}, err
 	}
 
-	s.h.stats.MarkProbed(cand.ID)
-	client, clientErr := s.h.proxyPool.ClientFor(cand.ProxyURL)
+	if !s.isTokenCount {
+		s.h.stats.MarkProbed(cand.ID)
+	}
+	client, clientErr := s.h.proxyPool.ClientForScope(cand.ProxyURL, cand.ProviderID+"/"+cand.KeyID)
 	if clientErr != nil {
 		dec := ClassifyTransportError("invalid_proxy_url")
-		s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+		if !s.isTokenCount {
+			s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+		}
 		return false, dec, protocol.AttemptOutcome{}, clientErr
 	}
 	hold := protocol.HoldOptions{
@@ -148,7 +229,9 @@ func (s *attemptSession) tryCandidate(cand Candidate, hasNext bool) (bool, Failu
 		return true, FailureDecision{}, outcome, ctxErr
 	}
 	dec := s.h.classifyOutcome(outcome, err, s.cfg.Routing)
-	s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+	if !s.isTokenCount {
+		s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+	}
 	return false, dec, outcome, err
 }
 
@@ -160,7 +243,9 @@ func (s *attemptSession) failSpecBuild(cand Candidate, seq uint64, err error) Fa
 		Action: ActionContinueAndCooldown, Scope: ScopeKey, Kind: KindAuthBilling,
 		Reason: "key_resolve_error", IsQuotaOrAuth: true, NoClientRetry: true,
 	}
-	s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+	if !s.isTokenCount {
+		s.h.recordCandidateCooldown(cand, seq, dec, s.cfg.Routing)
+	}
 	return dec
 }
 
@@ -171,8 +256,7 @@ func (s *attemptSession) settleObservedOrEstimated(cand Candidate, u protocol.Us
 
 func (s *attemptSession) finishFinalFailure(cand Candidate, outcome protocol.AttemptOutcome, dec FailureDecision, err error) {
 	if obsTok := usageTokens(outcome.Result.Usage); obsTok > 0 {
-		s.actualTokens = obsTok
-		s.actualUSD = ComputeActualCostUSD(cand.ModelID, cand.Provider, outcome.Result.Usage)
+		s.actualTokens, s.actualUSD = obsTok, ComputeActualCostUSD(cand.ModelID, cand.Provider, outcome.Result.Usage)
 	}
 	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, outcome, dec, s.failoverCount)
 	s.h.writeFinalFailure(s.w, cand, outcome, dec, err)
@@ -189,11 +273,12 @@ func (s *attemptSession) finishCommitted(cand Candidate, seq uint64, res protoco
 		s.finishCommittedNonOK(cand, seq, res, totalTokens, costUSD)
 		return
 	}
-	s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, seq)
-	s.actualTokens = totalTokens
-	s.actualUSD = costUSD
-	s.h.stats.RecordObservation(cand.ID, totalTokens, effectiveLatency(res))
-	s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, res.Usage, s.hadFailover, s.failoverQuota)
+	if !s.isTokenCount {
+		s.h.cooldown.RecordSuccess(cand.ProviderID, cand.KeyID, cand.ModelID, seq)
+		s.h.stats.RecordObservation(cand.ID, totalTokens, effectiveLatency(res))
+		s.h.affinity.Record(s.route.Scope, s.sessionID, cand.ID, s.route.Affinity, res.Usage, s.hadFailover, s.failoverQuota)
+	}
+	s.actualTokens, s.actualUSD = totalTokens, costUSD
 	s.h.recordSuccessUsage(s.caller, cand, s.in.Proto, res, costUSD, s.failoverCount)
 	if s.h.opts.OnResult != nil {
 		s.h.opts.OnResult(cand.ProviderID, cand.ModelID, res)
@@ -221,7 +306,9 @@ func (s *attemptSession) finishCommittedNonOK(cand Candidate, seq uint64, res pr
 	reason := "upstream_error"
 	if res.InlineErrorSeen {
 		reason = "inline_stream_error"
-		s.h.recordCandidateCooldown(cand, seq, ClassifyTransportError(reason), s.cfg.Routing)
+		if !s.isTokenCount {
+			s.h.recordCandidateCooldown(cand, seq, ClassifyTransportError(reason), s.cfg.Routing)
+		}
 	}
 	s.h.recordFailedUsage(s.caller, cand, s.in.Proto, protocol.AttemptOutcome{Result: res}, FailureDecision{Reason: reason}, s.failoverCount)
 }
@@ -243,10 +330,6 @@ func effectiveLatency(res protocol.Result) time.Duration {
 		return res.Duration
 	}
 	return 0
-}
-
-func usageTokens(u protocol.Usage) int64 {
-	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheWriteTokens
 }
 
 func (h *Handler) recordSuccessUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, res protocol.Result, costUSD float64, failovers int) {
@@ -271,24 +354,21 @@ func (h *Handler) recordSuccessUsage(caller *CallerIdentity, cand Candidate, pro
 
 func (h *Handler) recordFailedUsage(caller *CallerIdentity, cand Candidate, proto protocol.Protocol, outcome protocol.AttemptOutcome, dec FailureDecision, failovers int) {
 	u := outcome.Result.Usage
-	totalTokens := usageTokens(u)
 	costUSD := ComputeActualCostUSD(cand.ModelID, cand.Provider, u)
-	status := outcome.Result.StatusCode
 	if h.opts.Store != nil {
 		h.opts.Store.RecordUsageAsync(store.UsageRecord{
 			Timestamp: h.nowFn().UTC().Unix(), ClientKeyID: caller.ID(),
 			Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID, Protocol: string(proto),
-			StatusCode: status, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+			StatusCode: outcome.Result.StatusCode, InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
 			CacheReadTokens: u.CacheReadTokens, CacheWriteTokens: u.CacheWriteTokens,
-			ReasoningTokens: u.ReasoningTokens, CostUSD: costUSD,
-			DurationMs: outcome.Result.Duration.Milliseconds(),
-			Streamed:   outcome.Result.Streamed, FailoverCount: failovers, ErrorReason: dec.Reason,
+			ReasoningTokens: u.ReasoningTokens, CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(),
+			Streamed: outcome.Result.Streamed, FailoverCount: failovers, ErrorReason: dec.Reason,
 		})
 	}
 	h.events.Publish(TelemetryEvent{
 		Type: "request_done", Provider: cand.ProviderID, KeyID: cand.KeyID, Model: cand.ModelID,
-		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: status,
-		Tokens: totalTokens, CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(), Reason: dec.Reason,
+		Protocol: string(proto), ClientKeyID: caller.ID(), StatusCode: outcome.Result.StatusCode,
+		Tokens: usageTokens(u), CostUSD: costUSD, DurationMs: outcome.Result.Duration.Milliseconds(), Reason: dec.Reason,
 	})
 }
 
@@ -317,34 +397,4 @@ func (h *Handler) writeFinalFailure(w http.ResponseWriter, cand Candidate, outco
 		msg = fmt.Sprintf("upstream request failed: %s", h.cleanError(err))
 	}
 	writeJSONError(w, code, "upstream_error", msg)
-}
-
-// ProxyPool reuses per-proxy_url outbound HTTP clients via foundation.OutboundClientPool.
-type ProxyPool = foundation.OutboundClientPool
-
-// NewProxyPool returns a proxy-keyed HTTP client pool applying gateway transport
-// limits while preserving any caller-supplied custom base *http.Client Transport.
-func NewProxyPool(base *http.Client) *ProxyPool {
-	if base == nil {
-		base = newDefaultGatewayHTTPClient()
-	}
-	return foundation.NewOutboundClientPool(base, gatewayHTTPClientOptions)
-}
-
-func newDefaultGatewayHTTPClient() *http.Client {
-	c, err := foundation.NewOutboundHTTPClient(gatewayHTTPClientOptions(""))
-	if err != nil {
-		return foundation.DefaultOutboundHTTPClient(0)
-	}
-	return c
-}
-
-func gatewayHTTPClientOptions(proxyKey string) foundation.HTTPClientOptions {
-	return foundation.HTTPClientOptions{
-		ResponseHeaderTimeout: 120 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
-		ProxyURL:              proxyKey,
-	}
 }

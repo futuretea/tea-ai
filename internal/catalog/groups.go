@@ -128,7 +128,7 @@ func decorateGroupModel(gid string, g config.RouteGroupConfig, providers map[str
 			acc.mergeEndpoints(m.NativeEndpoints)
 			acc.mergeEntry(m)
 		} else {
-			acc.mergeEndpoints(resolveModelNativeEndpoints(gm.ModelID, nil, NativeEndpointsFor(p.Endpoints)))
+			acc.mergeEndpoints(resolveModelNativeEndpoints(gm.ModelID, nil, NativeEndpointsFor(p.Endpoints), isMultiVendorAggregator(p)))
 			acc.mergeStatic(gm.ModelID)
 		}
 	}
