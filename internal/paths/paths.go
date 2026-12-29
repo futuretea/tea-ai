@@ -20,6 +20,7 @@ var SensitiveEnvVars = []string{
 	"TEA_AI_VAULT_PASSPHRASE",
 	"TEA_AI_VAULT_PASSPHRASE_FILE",
 	"TEA_AI_API_KEY",
+	"TEA_AI_MANAGEMENT_SECRET",
 }
 
 // ResolveHome returns the effective tea-ai home directory ($TEA_AI_HOME or ~/.tea-ai).

@@ -50,9 +50,9 @@ func TestWebUIHeadersNoExternalCDNAndSafeDOM(t *testing.T) {
 			}
 		}
 		if path == "/app.js" {
-			for _, token := range []string{`authToken.startsWith("tea_sk_")`, "connGen", "connAbort", "scheduleSSEReconnect", "MAX_SSE_BUFFER_CHARS", "health.safe_mode"} {
+			for _, token := range []string{"sessionMode", "can_mutate", "connGen", "connAbort", "scheduleSSEReconnect", "MAX_SSE_BUFFER_CHARS", "Retry-After"} {
 				if !strings.Contains(body, token) {
-					t.Fatalf("app.js missing expected Batch 3 hardening symbol %q", token)
+					t.Fatalf("app.js missing expected hardening symbol %q", token)
 				}
 			}
 		}
@@ -68,5 +68,33 @@ func TestWebUIHeadersNoExternalCDNAndSafeDOM(t *testing.T) {
 	h.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/", nil))
 	if post.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST / = %d, want 405", post.Code)
+	}
+}
+
+func TestWebUIExplicitAuthModeAndControlObservabilityAssets(t *testing.T) {
+	h := webui.NewHandler()
+
+	htmlRec := httptest.NewRecorder()
+	h.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/index.html", nil))
+	if htmlRec.Code != http.StatusOK {
+		t.Fatalf("GET /index.html = %d, want 200", htmlRec.Code)
+	}
+	htmlBody := htmlRec.Body.String()
+	for _, token := range []string{`id="auth-mode"`, `id="panel-events"`, `id="panel-config"`} {
+		if !strings.Contains(htmlBody, token) {
+			t.Errorf("index.html missing expected control/mode element %s", token)
+		}
+	}
+
+	appRec := httptest.NewRecorder()
+	h.ServeHTTP(appRec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js = %d, want 200", appRec.Code)
+	}
+	appBody := appRec.Body.String()
+	for _, token := range []string{"can_mutate", "/_internal/status", "/_internal/usage", "/_internal/events", "Retry-After"} {
+		if !strings.Contains(appBody, token) {
+			t.Errorf("app.js missing expected control observability / preflight symbol %q", token)
+		}
 	}
 }

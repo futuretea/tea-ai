@@ -301,32 +301,37 @@ func (s *Server) managementAuthState(r *http.Request) (tracker *IPBanTracker, ba
 }
 
 func (s *Server) authorizeManagement(w http.ResponseWriter, r *http.Request, isMutation bool) bool {
+	ok, _ := s.authorizeManagementWithCaps(w, r, isMutation)
+	return ok
+}
+
+func (s *Server) authorizeManagementWithCaps(w http.ResponseWriter, r *http.Request, isMutation bool) (bool, bool) {
 	tracker, banKey, allowLocalToken, hasMgmt, effectiveSafe, mgmtHash := s.managementAuthState(r)
 	if banned, rem := tracker.IsBanned(banKey); banned {
 		w.Header().Set("Retry-After", strconv.Itoa(max(int(rem.Seconds()), 1)))
 		writeStatusJSON(w, http.StatusTooManyRequests, map[string]string{"error": "management auth temporarily banned due to repeated failures"})
-		return false
+		return false, false
 	}
 	tok := extractBearerToken(r)
 	if tok == "" {
 		s.rejectMgmtAuth(w, tracker, banKey)
-		return false
+		return false, false
 	}
 	sum := sha256.Sum256([]byte(tok))
 	if allowLocalToken && subtle.ConstantTimeCompare(sum[:], s.tokenHash[:]) == 1 {
 		tracker.RecordSuccess(banKey)
-		return true
+		return true, true
 	}
 	if hasMgmt && subtle.ConstantTimeCompare(sum[:], mgmtHash[:]) == 1 {
 		tracker.RecordSuccess(banKey)
 		if isMutation && effectiveSafe {
 			writeStatusJSON(w, http.StatusForbidden, map[string]string{"error": "safe_mode_active: remote management mutations are disabled"})
-			return false
+			return false, false
 		}
-		return true
+		return true, !effectiveSafe
 	}
 	s.rejectMgmtAuth(w, tracker, banKey)
-	return false
+	return false, false
 }
 
 func (s *Server) rejectMgmtAuth(w http.ResponseWriter, tracker *IPBanTracker, ip string) {

@@ -3,7 +3,9 @@ package daemon_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -116,8 +118,34 @@ func TestDaemonRemoteOptInIPBanAndSafeMode(t *testing.T) {
 		t.Fatalf("IP still blocked after ban expiry: status=%d, want 200", r.StatusCode)
 	}
 
-	// P1-6: UpdateManagementConfig rotates secret and disables safe mode live.
-	srv.UpdateManagementConfig("rotated-secret-2026", false)
+	// P1-6: UpdateManagementConfig rejects weak/whitespace/client-prefixed secrets
+	// without mutating active secret or safe_mode, then rotates cleanly on valid secret.
+	for _, invalid := range []string{"short-15-chars!", "   ", "tea_sk_aaaaaaaaaaaaaaaa"} {
+		safe, err := srv.UpdateManagementConfig(invalid, false)
+		if err == nil || foundation.ExitCode(err) != foundation.ExitSecurity {
+			t.Fatalf("UpdateManagementConfig(%q) = (safe=%v, err=%v), want ExitSecurity", invalid, safe, err)
+		}
+		if strings.Contains(err.Error(), invalid) {
+			t.Fatalf("UpdateManagementConfig error echoed secret %q: %q", invalid, err.Error())
+		}
+		if !safe || !srv.EffectiveSafeMode() {
+			t.Fatalf("UpdateManagementConfig(%q) mutated safe_mode: safe=%v effective=%v, want true", invalid, safe, srv.EffectiveSafeMode())
+		}
+	}
+	stillValidReq, _ := http.NewRequest(http.MethodGet, "http://"+srv.Meta().Addr+"/_internal/health", nil)
+	stillValidReq.Header.Set("Authorization", "Bearer mgmt-remote-secret-999")
+	r, err = http.DefaultClient.Do(stillValidReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("previous management secret stopped working after rejected UpdateManagementConfig: status=%d, want 200", r.StatusCode)
+	}
+
+	if safe, err := srv.UpdateManagementConfig("rotated-secret-2026", false); err != nil || safe {
+		t.Fatalf("UpdateManagementConfig valid rotation = (safe=%v, err=%v), want (false, nil)", safe, err)
+	}
 	rotReq, _ := http.NewRequest(http.MethodPost, "http://"+srv.Meta().Addr+"/_internal/reload", nil)
 	rotReq.Header.Set("Authorization", "Bearer rotated-secret-2026")
 	r, err = http.DefaultClient.Do(rotReq)
@@ -230,7 +258,7 @@ func TestDaemonConfigETagCASAndWebUIRouting(t *testing.T) {
 		HomeDir:          home,
 		ListenAddr:       "127.0.0.1:0",
 		Version:          "0.6.0-test",
-		ManagementSecret: "mgmt-cas-secret",
+		ManagementSecret: "mgmt-cas-secret-1",
 		SafeMode:         true,
 		WebUIHandler:     webui.NewHandler(),
 		OnConfigRead:     func(context.Context) ([]byte, string, error) { return config.ReadRawWithETag(cfgPath) },
@@ -304,7 +332,7 @@ func TestDaemonConfigETagCASAndWebUIRouting(t *testing.T) {
 	}
 
 	putSafe, _ := http.NewRequest(http.MethodPut, base+"/_internal/config", strings.NewReader(validYAML))
-	putSafe.Header.Set("Authorization", "Bearer mgmt-cas-secret")
+	putSafe.Header.Set("Authorization", "Bearer mgmt-cas-secret-1")
 	putSafe.Header.Set("If-Match", etag)
 	resp, err = http.DefaultClient.Do(putSafe)
 	if err != nil {
@@ -479,8 +507,8 @@ func TestDaemonReverseProxyLoopbackIsolationAndTrustedProxiesIPBan(t *testing.T)
 
 	// 3. Even if trusted_proxies is cleared and 127.0.0.1 is banned on the public listener,
 	//    local CLI on the dedicated ctrlListener stays unbanned and safe_mode auto-enables when secret is removed.
-	if safe := srv.UpdateManagementConfig("", false, []string{}); !safe {
-		t.Fatalf("allow_remote loopback with empty management_secret must auto-enable safe_mode")
+	if safe, err := srv.UpdateManagementConfig("", false, []string{}); err != nil || !safe {
+		t.Fatalf("allow_remote loopback with empty management_secret must auto-enable safe_mode: safe=%v err=%v", safe, err)
 	}
 	for i := range 5 {
 		badReq, _ := http.NewRequest(http.MethodGet, "http://"+publicAddr+"/_internal/health", nil)
@@ -569,4 +597,109 @@ func TestIsLoopbackListenAddrUnmapsIPv4MappedIPv6(t *testing.T) {
 	if !config.IsLoopbackHost("::ffff:127.0.0.1") {
 		t.Fatalf("expected ::ffff:127.0.0.1 to be loopback host")
 	}
+}
+
+func TestStartRejectsWeakWhitespaceAndClientPrefixedManagementSecret(t *testing.T) {
+	cases := []struct {
+		name   string
+		secret string
+	}{
+		{name: "15-byte weak secret", secret: "short-15-chars!"},
+		{name: "whitespace-only secret", secret: "   "},
+		{name: "client key prefixed secret", secret: "tea_sk_aaaaaaaaaaaaaaaa"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+				HomeDir:          t.TempDir(),
+				ListenAddr:       "127.0.0.1:0",
+				Version:          "test",
+				ManagementSecret: tc.secret,
+			})
+			if srv != nil {
+				_ = srv.Shutdown(context.Background())
+			}
+			if err == nil {
+				t.Fatalf("daemon.Start accepted invalid management_secret (%s), want ExitSecurity error", tc.name)
+			}
+			if code := foundation.ExitCode(err); code != foundation.ExitSecurity {
+				t.Fatalf("daemon.Start exit code = %d (err=%v), want ExitSecurity (%d)", code, err, foundation.ExitSecurity)
+			}
+			if strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("error message echoed management_secret: %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestHealthReportsCanMutateByCallerChannel(t *testing.T) {
+	const mgmtSecret = "valid-remote-mgmt-secret-16"
+	srv, err := daemon.Start(context.Background(), daemon.StartOptions{
+		HomeDir:          t.TempDir(),
+		ListenAddr:       "127.0.0.1:0",
+		AllowRemote:      true,
+		SafeMode:         true,
+		ManagementSecret: mgmtSecret,
+		Version:          "test",
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start failed: %v", err)
+	}
+	client := &http.Client{Transport: &http.Transport{}}
+	defer func() {
+		client.CloseIdleConnections()
+		_ = srv.Shutdown(context.Background())
+	}()
+
+	if srv.Meta().Addr == srv.ListenAddr() {
+		t.Fatalf("expected distinct loopback control channel and public listener, both %q", srv.ListenAddr())
+	}
+
+	assertHealthCaps := func(t *testing.T, addr, bearer string, wantCanMutate, wantSafeMode bool) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/_internal/health", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read /_internal/health body: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /_internal/health status = %d, want 200 (body=%s)", resp.StatusCode, string(raw))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal /_internal/health JSON: %v (raw=%s)", err, string(raw))
+		}
+		gotCanMutateRaw, ok := payload["can_mutate"]
+		if !ok {
+			t.Fatalf("/_internal/health JSON missing explicit key %q: %s", "can_mutate", string(raw))
+		}
+		gotCanMutate, ok := gotCanMutateRaw.(bool)
+		if !ok || gotCanMutate != wantCanMutate {
+			t.Fatalf("/_internal/health can_mutate = %#v, want %v (raw=%s)", gotCanMutateRaw, wantCanMutate, string(raw))
+		}
+		gotSafeModeRaw, ok := payload["safe_mode"]
+		if !ok {
+			t.Fatalf("/_internal/health JSON missing key %q: %s", "safe_mode", string(raw))
+		}
+		gotSafeMode, ok := gotSafeModeRaw.(bool)
+		if !ok || gotSafeMode != wantSafeMode {
+			t.Fatalf("/_internal/health safe_mode = %#v, want %v (raw=%s)", gotSafeModeRaw, wantSafeMode, string(raw))
+		}
+	}
+
+	t.Run("loopback control channel allows mutation despite safe_mode", func(t *testing.T) {
+		assertHealthCaps(t, srv.Meta().Addr, srv.Meta().Token, true, true)
+	})
+	t.Run("public management secret disables mutation in safe_mode", func(t *testing.T) {
+		assertHealthCaps(t, srv.ListenAddr(), mgmtSecret, false, true)
+	})
 }

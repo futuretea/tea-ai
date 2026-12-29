@@ -11,7 +11,7 @@ Guide AI coding agents to set up, configure, monitor, and troubleshoot `tea-ai` 
 
 1. **Zero plaintext secrets anywhere**: Never write raw API keys, client secrets (`tea_sk_*`), or bearer tokens into `config.yaml`, `models.json`, logs, stdout, stderr, or CLI flags (`argv`). Always store credentials via `tea-ai provider add <id> --api-key-stdin`, `vault:<id>`, or `${ENV_VAR}` references.
 2. **Diagnose read-only before mutating**: Run `tea-ai doctor --json` and `tea-ai daemon status --json` (both strictly read-only and never acquire `daemon.lock`) before modifying `config.yaml`, resetting cooldowns, or restarting the daemon.
-3. **Preserve loopback-by-default security**: Keep `server.listen` on `127.0.0.1` / `[::1]` unless the user explicitly opts into remote sharing (`server.allow_remote: true`). For remote mode, always configure `server.management_secret` (as `vault:<id>` or `${ENV_VAR}`), mint scoped `tea_sk_*` keys via `tea-ai key create`, and keep `server.safe_mode: true` unless remote management writes are explicitly required.
+3. **Preserve loopback-by-default and two-plane security**: Keep `server.listen` on `127.0.0.1` / `[::1]` unless the user explicitly opts into remote sharing (`server.allow_remote: true`). For remote mode, always configure `server.management_secret` (`>= 16` non-whitespace characters, MUST NOT start with `tea_sk_`) via a dedicated server env var such as `${TEA_AI_SERVER_MANAGEMENT_SECRET}` or `vault:<id>` — **never** reference the client-side `${TEA_AI_MANAGEMENT_SECRET}` in `config.yaml` because `tea-ai daemon start` scrubs it when spawning detached daemons. Enforce strict two-plane separation: `management_secret` is for `/_internal/*` only (never `/v1/*`), while `tea_sk_*` client keys (including `--role admin`) grant `/v1/*` observability + inference ONLY and **never** `/_internal/*` management/config access. Prefer revocable `--role readonly` keys for routine monitoring dashboards, and keep `server.safe_mode: true` unless remote management writes are explicitly required.
 4. **Stay within standard API boundaries**: `tea-ai` serves standard API keys, Coding Plans, compatible relays, and local endpoints (such as Ollama). Do not suggest OAuth/CLI subscription reverse-engineering workarounds or external plugin runtimes.
 
 ## Workflows
@@ -46,7 +46,7 @@ tea-ai cooldown reset --json
 
 ### 3. Client API Keys, Budgets & Usage Inspection
 
-Mint scoped `tea_sk_*` keys (only SHA-256 hashes are stored in `0600` `usage.db`; raw keys are shown once):
+Mint scoped `tea_sk_*` keys (only SHA-256 hashes are stored in `0600` `usage.db`; raw keys are shown once). Roles are strictly `/v1/*`-only (`user`: scoped inference + self `/v1/tea-ai/{usage,me}`; `readonly`: global read-only observability, no inference; `admin`: global read-only observability + inference ONLY, **never** `/_internal/*` management/config access):
 
 ```bash
 tea-ai key create teammate --role user \
@@ -62,7 +62,8 @@ tea-ai key revoke <key_id> --json
 
 When the `@futuretea/tea-ai` extension is loaded in `@futuretea/tea`:
 - Use `/ai status`, `/ai models`, `/ai sync`, `/ai reload`, `/ai cooldown reset`, `/ai usage 24h`, `/ai me`, and `/ai footer compact|full|off`.
-- For remote gateways, run `/login tea-ai` to store credentials in `0600` `auth.json` (never written into `models.json`).
+- For scoped `user`-role `tea_sk_*` keys, `/ai` and `/ai status` automatically fall back to `/v1/tea-ai/me` on HTTP 403 (and the footer caches 403 per credential so subsequent polls query `/v1/tea-ai/me` directly).
+- For remote gateways, run `/login tea-ai` to store `tea_sk_*` credentials in `0600` `auth.json` (never written into `models.json`). Remote `/ai reload` and `/ai cooldown reset` require the client-side `TEA_AI_MANAGEMENT_SECRET` env var — **caution**: do not keep `TEA_AI_MANAGEMENT_SECRET` permanently exported in everyday coding-agent shells (inject only for ad-hoc remote maintenance, and never reference it in server `config.yaml`).
 - Models route directly to their native gateway endpoint (`/v1/responses`, `/v1/messages`, `/v1/chat/completions`, or `/v1beta/models`) with exact decimal pricing and `tea/<id>` virtual-route footer support.
 
 ## Anti-Patterns
@@ -70,6 +71,8 @@ When the `@futuretea/tea-ai` extension is loaded in `@futuretea/tea`:
 | Anti-Pattern | What to Do Instead |
 |---|---|
 | Passing API keys on the command line or pasting them into `config.yaml` | Use `--api-key-stdin` (`vault:<id>`) or `${ENV_VAR}` references |
-| Binding `0.0.0.0` without `allow_remote: true` and scoped `tea_sk_*` keys | Keep `127.0.0.1:3435` locally, or configure `allow_remote: true`, `management_secret`, and `tea-ai key create` |
+| Binding `0.0.0.0` without `allow_remote: true` and scoped `tea_sk_*` keys | Keep `127.0.0.1:3435` locally, or configure `allow_remote: true`, `management_secret` (`>= 16` chars, non-`tea_sk_`), and `tea-ai key create` |
+| Referencing `${TEA_AI_MANAGEMENT_SECRET}` in `config.yaml` or exporting it permanently in coding-agent shells | Use a distinct server var (`${TEA_AI_SERVER_MANAGEMENT_SECRET}`) or `vault:<id>` in `config.yaml`; supply `TEA_AI_MANAGEMENT_SECRET` only on demand for remote maintenance |
+| Expecting `tea_sk_* --role admin` to access `/_internal/*` or sharing `management_secret` for routine read-only dashboards | Keep planes separate: use `management_secret` only for `/_internal/*` administration and revocable `tea_sk_* --role readonly` keys for routine monitoring |
 | Restarting the daemon manually after editing `config.yaml` | Rely on automatic hot-reload or run `tea-ai daemon reload --json` |
 | Writing bearer tokens into `@futuretea/tea`'s `models.json` | Let the extension resolve tokens dynamically from `0600` `daemon.json` or `0600` `auth.json` |

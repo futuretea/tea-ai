@@ -14,6 +14,7 @@ import {
   triggerReload,
   type FetchImpl,
   type GatewayAuthContext,
+  type TeaAIMePayload,
   type TeaAIStatusPayload,
 } from "./daemon-client.ts";
 import { formatCompactTokens, formatUSD, type ExtensionContextLike, type FooterMode } from "./footer.ts";
@@ -89,6 +90,17 @@ function formatErr(err: unknown): string {
   return sanitizeInline(err instanceof Error ? err.message : String(err));
 }
 
+function isHttp403(err: unknown): boolean {
+  return err instanceof Error && /^tea-ai HTTP 403\b/.test(err.message);
+}
+
+function formatMeLines(me: TeaAIMePayload): string[] {
+  return [
+    `tea-ai caller: ${sanitizeInline(me.name ?? me.key_id ?? "local")} (role=${sanitizeInline(me.role ?? "admin")})`,
+    `Today: ${formatCompactTokens(me.used?.day?.tokens)} tok · ${formatUSD(me.used?.day?.usd)} · in-flight=${me.in_flight ?? 0}`,
+  ];
+}
+
 async function requireAuth(ctx: ExtensionContextLike, rt: AICommandRuntime): Promise<GatewayAuthContext | null> {
   const auth = await rt.resolveContextAuth(ctx, true);
   if (!auth) {
@@ -126,6 +138,23 @@ async function handleStatusCmd(ctx: ExtensionContextLike, rt: AICommandRuntime):
     const st = await fetchStatus(auth.root, auth.token, { fetchImpl: rt.fetchImpl });
     notify(ctx, formatStatusLines(auth.root, st));
   } catch (err) {
+    if (isHttp403(err)) {
+      try {
+        const me = await fetchMe(auth.root, auth.token, { fetchImpl: rt.fetchImpl });
+        notify(ctx, [
+          ...formatMeLines(me),
+          "Note: Global status requires admin/readonly role or local daemon.",
+        ]);
+        return;
+      } catch (meErr) {
+        notify(
+          ctx,
+          [`Failed to query tea-ai status (${formatErr(err)}); fallback /v1/tea-ai/me failed: ${formatErr(meErr)}`],
+          "warning",
+        );
+        return;
+      }
+    }
     notify(ctx, [`Failed to query tea-ai status: ${formatErr(err)}`], "warning");
   }
 }
@@ -248,10 +277,7 @@ async function handleMeCmd(ctx: ExtensionContextLike, rt: AICommandRuntime): Pro
   if (!auth) return;
   try {
     const me = await fetchMe(auth.root, auth.token, { fetchImpl: rt.fetchImpl });
-    notify(ctx, [
-      `tea-ai caller: ${sanitizeInline(me.name ?? me.key_id ?? "local")} (role=${sanitizeInline(me.role ?? "admin")})`,
-      `Today: ${formatCompactTokens(me.used?.day?.tokens)} tok · ${formatUSD(me.used?.day?.usd)} · in-flight=${me.in_flight ?? 0}`,
-    ]);
+    notify(ctx, formatMeLines(me));
   } catch (err) {
     notify(ctx, [`Failed to query /v1/tea-ai/me: ${formatErr(err)}`], "warning");
   }

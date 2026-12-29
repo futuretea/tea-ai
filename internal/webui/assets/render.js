@@ -34,11 +34,48 @@ function cooldownRemainingSeconds(item) {
 }
 
 function setManagementControlsEnabled(enabled, safeMode) {
-  const canMutate = Boolean(enabled) && !safeMode;
+  const canManage = Boolean(enabled);
+  const canMutate = canManage && !Boolean(safeMode);
   el("btn-reload").disabled = !canMutate;
   el("btn-reset-cd").disabled = !canMutate;
-  el("btn-config-load").disabled = !enabled;
+  el("btn-config-load").disabled = !canManage;
   el("btn-config-save").disabled = !canMutate;
+}
+
+function setPanelVisibility(showEvents, showConfig) {
+  const ev = el("panel-events");
+  if (ev) ev.classList.toggle("hidden", !showEvents);
+  const cfg = el("panel-config");
+  if (cfg) cfg.classList.toggle("hidden", !showConfig);
+}
+
+function syncTokenPlaceholder() {
+  const modeEl = el("auth-mode");
+  const inputEl = el("token-input");
+  if (!modeEl || !inputEl) return;
+  inputEl.placeholder = modeEl.value === "client" ? "Client API key (tea_sk_...)" : "Daemon token or management secret";
+}
+
+function resetDashboardView() {
+  el("token-input").value = "";
+  el("badge-version").textContent = "disconnected";
+  el("badge-mode").textContent = "-";
+  el("badge-safe").classList.add("hidden");
+  for (const id of ["stat-pg", "stat-req", "stat-tok", "stat-usd", "stat-live"]) el(id).textContent = "-";
+  el("cooldown-list").textContent = "Connect to view active cooldowns.";
+  el("usage-rows").textContent = "";
+  el("event-list").textContent = "";
+  el("config-editor").value = "";
+  el("config-etag").textContent = "etag: -";
+}
+
+function renderHealthHeader(health, canMutate) {
+  const safe = Boolean(health.safe_mode);
+  el("badge-version").textContent = "v" + (health.version || "?");
+  el("badge-mode").textContent = "management";
+  el("badge-safe").classList.toggle("hidden", !safe);
+  setPanelVisibility(true, true);
+  setManagementControlsEnabled(true, !Boolean(canMutate));
 }
 
 function renderUsageSummary(u) {
@@ -48,13 +85,16 @@ function renderUsageSummary(u) {
   el("stat-usd").textContent = fmtUSD(u.cost_usd);
 }
 
-function renderStatus(st, token) {
+function renderUserUsageSummary(summary) {
+  renderUsageSummary(summary || {});
+}
+
+function renderStatus(st, canManage, canMutate) {
   const safe = Boolean(st.safe_mode);
-  const isClientKey = typeof token === "string" && token.startsWith("tea_sk_");
   el("badge-version").textContent = "v" + (st.version || "?");
   el("badge-mode").textContent = st.mode || "local";
   el("badge-safe").classList.toggle("hidden", !safe);
-  setManagementControlsEnabled(!isClientKey, safe);
+  setManagementControlsEnabled(Boolean(canManage), !Boolean(canMutate));
   el("stat-pg").textContent = String(st.providers_count || 0) + " / " + String(st.groups_count || 0);
   renderUsageSummary(st.usage_24h || {});
   const cd = Array.isArray(st.cooldowns) ? st.cooldowns : [];
@@ -64,14 +104,10 @@ function renderStatus(st, token) {
 }
 
 function renderUserSummary(me) {
-  const day = (me.used && me.used.day) || {};
   el("badge-version").textContent = me.name || me.key_id || "client";
   el("badge-mode").textContent = "role=" + (me.role || "user");
   el("badge-safe").classList.add("hidden");
   el("stat-pg").textContent = "scoped key";
-  el("stat-req").textContent = "-";
-  el("stat-tok").textContent = fmtTokens(day.tokens);
-  el("stat-usd").textContent = fmtUSD(day.usd);
   el("stat-live").textContent = String(me.in_flight || 0) + " / -";
   el("cooldown-list").textContent = "Global cooldowns require admin or readonly role.";
 }

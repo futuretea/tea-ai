@@ -15,7 +15,11 @@
       <span id="badge-safe" class="badge warn hidden">safe_mode</span>
     </div>
     <form id="auth-form" class="auth-bar" autocomplete="off">
-      <input id="token-input" type="password" placeholder="Bearer token (daemon / management / tea_sk_...)" autocomplete="off" />
+      <select id="auth-mode" aria-label="Auth mode">
+        <option value="management" selected>Local / Management</option>
+        <option value="client">Client Key (tea_sk_)</option>
+      </select>
+      <input id="token-input" type="password" placeholder="Daemon token or management secret" autocomplete="off" />
       <button type="submit">Connect</button>
       <button id="btn-disconnect" type="button" class="secondary">Disconnect</button>
     </form>
@@ -44,7 +48,7 @@
         <div id="cooldown-list" class="list muted">Connect to view active cooldowns.</div>
       </div>
 
-      <div class="panel">
+      <div id="panel-events" class="panel">
         <div class="panel-head">
           <h2>Live Telemetry Stream</h2>
           <span id="sse-state" class="badge muted">idle</span>
@@ -68,7 +72,7 @@
       </table>
     </section>
 
-    <section class="panel">
+    <section id="panel-config" class="panel">
       <div class="panel-head">
         <h2>config.yaml (ETag CAS)</h2>
         <div class="actions">

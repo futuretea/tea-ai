@@ -44,8 +44,11 @@ server:
   listen: 127.0.0.1:3435
   allow_remote: false
   safe_mode: false
-  # 远端共享时启用（严禁明文）：
-  # management_secret: vault:mgmt/admin
+  # 远端共享时启用（严禁明文；须 >= 16 字符、非纯空白且不得以 tea_sk_ 开头）：
+  # 注意：在 `tea-ai daemon start` 托管下切勿引用 `${TEA_AI_MANAGEMENT_SECRET}`
+  # （该变量是 @futuretea/tea 客户端环境变量，后台派生守护进程时会被自动剥离）；
+  # 请使用独立服务端环境变量（如 `${TEA_AI_SERVER_MANAGEMENT_SECRET}`）或 `vault:<id>`。
+  # management_secret: ${TEA_AI_SERVER_MANAGEMENT_SECRET}
 
 providers:
   deepseek:
@@ -119,14 +122,32 @@ tea-ai doctor
 | `GET /v1/tea-ai/events` | 仅白名单元数据的实时 SSE 事件流（支持 `Last-Event-ID` 断点续传） |
 | `GET /v1/tea-ai/usage` | 分页用量查询与按模型汇总（普通 `user` 密钥自动隔离为自身数据） |
 | `GET /v1/tea-ai/me` | 当前调用方身份、角色与多窗口预算消耗 |
+| `GET /_internal/health` | 控制面零 SQLite 健康与能力探测（返回 `safe_mode` 与 `can_mutate`：本机控制通道恒为 `true`，远端 `management_secret` 为 `!safe_mode`） |
+| `GET /_internal/{status,usage,events}` | 控制面只读观测（供本机 `daemon.json` token 与远端 `management_secret` 使用；受管理鉴权与 IP Ban 保护，且在 `safe_mode: true` 下放行只读） |
 | `GET/PUT /_internal/config` | 强 `ETag`/`If-Match` CAS 读写 `config.yaml`（受管理鉴权、IP Ban 与 Safe Mode 保护） |
-| `GET /ui/` | 内嵌单页 Web UI（零外部 CDN、严格 CSP、Bearer token 仅驻留浏览器内存） |
+| `GET /ui/` | 内嵌单页 Web UI（零外部 CDN、严格 CSP、Bearer token 仅驻留浏览器内存、显式模式选择与串行预检） |
+
+### 双平面凭据与权限矩阵
+
+`tea-ai` 严格隔离**控制面**（`/_internal/*`）与**网关数据/观测面**（`/v1/*`）：
+
+| 凭据类型 | `/_internal/health` (`can_mutate`) & 只读观测 (`status`/`usage`/`events`/`config`) | `/_internal/*` 写操作 (`PUT config` / `reload` / `cooldown/reset` / `shutdown`) | `/v1/tea-ai/{status,events}` | `/v1/tea-ai/{usage,me}` | `/v1/*` 推理与 `/v1/models` |
+| --- | --- | --- | --- | --- | --- |
+| 本机 `daemon.json` token（仅 loopback 控制通道） | 允许（`can_mutate: true`） | 允许（无视 `safe_mode`） | 允许 | 允许（全局） | 允许 |
+| 远端 `management_secret`（`>= 16` 字符且非 `tea_sk_`） | 允许（`can_mutate: !safe_mode`） | 仅 `safe_mode: false` 允许（`safe_mode: true` 返回 403） | 401 | 401 | 401 |
+| `tea_sk_*`（`--role admin`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 允许 | 允许（全局） | 允许 |
+| `tea_sk_*`（`--role readonly`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 允许 | 允许（全局） | 403（不可推理） |
+| `tea_sk_*`（`--role user`） | 401（计入 IP Ban） | 401（计入 IP Ban） | 403 | 允许（仅自身） | 允许（受模型/限额约束） |
+
+- **本机 `/ui/` 登录**：在 Web UI 选择 `Local / Management` 模式，凭据取自 `0600` 权限的 `~/.tea-ai/daemon.json`（或 `$TEA_AI_HOME/daemon.json`）中的 `token` 字段；该 token 仅接受专用本机 loopback 控制通道。
+- **远端 `management_secret`**：须 `>= 16` 字符、非纯空白且严禁以 `tea_sk_` 开头；仅限 `/_internal/*` 控制面，**绝不可**用于 `/v1/*` 推理或 `/v1/tea-ai/*`；日常只读监控与看板应优先签发可随时吊销的 `readonly` `tea_sk_*` 密钥，避免共享静态高权密钥。
+- **客户端密钥 `tea_sk_*`**：`--role admin` 仅授予全局只读观测 + 推理能力，**绝不赋予** `/_internal/*` 管理或配置写权限；`--role readonly` 仅授予全局只读观测；`--role user` 仅授予受限推理与自身用量/身份。
 
 ## 远端共享安全清单
 
 1. 显式配置 `server.allow_remote: true`：若直连监听非 loopback 地址（如 `0.0.0.0:3435`），未开启时启动直接以安全退出码 `4` 拒绝；若置于同机 Nginx/Caddy TLS 反代后监听 `127.0.0.1:3435`，同样应配置 `server.allow_remote: true` 与 `server.trusted_proxies: ["127.0.0.1/32", "::1/128"]`，此时 `tea-ai` 会自动分离独立本机控制端口、在主监听端口禁用 `daemon.json` token，并按反代真实客户端 IP 执行 IP Ban（不误锁本机 CLI）。
-2. 通过 `vault:<id>` 或 `${ENV_VAR}` 配置 `server.management_secret`；远端模式下未配置管理密钥时自动强制进入 `safe_mode`（禁止远端管理写操作）。
-3. 通过 `tea-ai key create` 为成员或客户端签发最小权限的 `tea_sk_*` 密钥（本机 `daemon.json` bearer token 仅接受专用本机控制通道，绝不接受主远端监听来源）。
+2. 通过 `${TEA_AI_SERVER_MANAGEMENT_SECRET}`（独立服务端环境变量，切勿在 `tea-ai daemon start` 托管的 `config.yaml` 中引用客户端变量 `${TEA_AI_MANAGEMENT_SECRET}`）或 `vault:<id>` 配置 `server.management_secret`（须 `>= 16` 字符、非纯空白且不得以 `tea_sk_` 开头）；远端模式下未配置管理密钥时自动强制进入 `safe_mode`（允许控制面只读观测，禁止远端管理写操作）。
+3. 通过 `tea-ai key create` 为成员或客户端签发最小权限的 `tea_sk_*` 密钥（日常只读巡检优先 `--role readonly`；注意 `--role admin` 仅含全局观测与推理、无 `/_internal/*` 控制权限；本机 `daemon.json` bearer token 仅接受专用本机控制通道，绝不接受主远端监听来源）。
 4. 对接同机聚合代理上游（自带账号池与限流退避）时，建议在对应 Provider 上启用 `passthrough_only: true`：严禁静默跨协议翻译与 Anthropic `1h→5m` 静默重放、默认关闭 `tea-ai` 侧冷却与 20s 提前断流，并透传原始 `Retry-After` 与 `X-Should-Retry: false` 防止客户端重试放大。
 5. 建议置于 TLS 反向代理之后使用（`tea-ai` 对所有 SSE 流自动输出 `X-Accel-Buffering: no`，并在转发上游前剥离 `X-Forwarded-*`、`Cookie`、`Origin` 等边界头）。
 
@@ -136,8 +157,9 @@ tea-ai doctor
 
 - 逐模型自动选择原生协议端点（`/v1/responses`、`/v1/messages`、`/v1/chat/completions`、`/v1beta/models`），精确十进制定价、`forceAdaptiveThinking` 与 `thinkingLevelMap`。
 - `proper-lockfile` 兼容的原子 `models.json` 同步（保留兄弟 Provider，永不向 `models.json` 写入明文密钥或本机 token）。
-- 感知 `tea/<id>` 虚拟路由的紧凑状态栏与 `/ai status|models|sync|reload|cooldown reset|usage|me|footer` 命令族。
+- 感知 `tea/<id>` 虚拟路由的紧凑状态栏与 `/ai status|models|sync|reload|cooldown reset|usage|me|footer` 命令族：当远端使用普通 `user` 角色 `tea_sk_*` 密钥时，`/ai` 与 `/ai status` 在遇到 `403` 后会自动降级展示 `/v1/tea-ai/me`（自身角色、当日用量与在途数），且状态栏会按当前 `(root, token)` 缓存 403 状态避免重复探测。
 - 本机模式按需自动拉起并平滑升级守护进程；远端模式通过 `/login tea-ai` 将 `tea_sk_*` 写入 `0600 auth.json`。
+- 远端模式下执行 `/ai reload` 或 `/ai cooldown reset` 需要通过客户端环境变量 `TEA_AI_MANAGEMENT_SECRET` 提供控制面密钥（不会把客户端 `tea_sk_*` 发往 `/_internal/*`）。**安全提示**：请仅在临时执行远端运维时按需注入 `TEA_AI_MANAGEMENT_SECRET`，切勿将其长期 `export` 在日常编码 Agent 的 shell 环境中（且切勿在服务端 `config.yaml` 中引用 `${TEA_AI_MANAGEMENT_SECRET}`，该变量在 `tea-ai daemon start` 派生后台进程时会被自动剥离）。
 
 在宿主中接入示例：
 

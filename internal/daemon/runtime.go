@@ -175,6 +175,9 @@ func mountManagedRuntime(
 	s.onConfigWrite = func(reqCtx context.Context, ifMatch string, rawYAML []byte) (string, error) {
 		return reloader.saveRawCAS(reqCtx, watcher, ifMatch, rawYAML)
 	}
+	s.onControlStatus = gw.ServeControlStatus
+	s.onControlUsage = gw.ServeControlUsage
+	s.onControlEvents = gw.ServeControlEvents
 	s.onBeforeShutdown = gw.CloseEvents
 	s.onShutdown = func() error {
 		return errors.Join(watcher.Close(), gw.Close(), st.Close())
@@ -198,10 +201,13 @@ func (r *managedReloader) validate(ctx context.Context, candidate *config.Config
 	return resolveOptionalManagementSecret(ctx, candidate, r.prep.resolver)
 }
 
-func (r *managedReloader) apply(next *config.Config, nextMgmt string) {
+func (r *managedReloader) apply(next *config.Config, nextMgmt string) error {
+	if _, err := r.srv.UpdateManagementConfig(nextMgmt, next.Server.SafeMode, next.Server.TrustedProxies); err != nil {
+		return err
+	}
 	r.snap.Store(next)
-	r.srv.UpdateManagementConfig(nextMgmt, next.Server.SafeMode, next.Server.TrustedProxies)
 	r.gw.OnConfigReload()
+	return nil
 }
 
 func (r *managedReloader) applyWatched(next *config.Config) error {
@@ -209,19 +215,26 @@ func (r *managedReloader) applyWatched(next *config.Config) error {
 	if err != nil {
 		return err
 	}
-	r.apply(next, nextMgmt)
-	return nil
+	return r.apply(next, nextMgmt)
 }
 
 func (r *managedReloader) saveRawCAS(ctx context.Context, watcher *ConfigWatcher, ifMatch string, rawYAML []byte) (string, error) {
 	var nextMgmt string
-	return watcher.SaveRawCAS(ifMatch, rawYAML, func(candidate *config.Config) error {
+	var applyErr error
+	etag, err := watcher.SaveRawCAS(ifMatch, rawYAML, func(candidate *config.Config) error {
 		var err error
 		nextMgmt, err = r.validate(ctx, candidate)
 		return err
 	}, func(next *config.Config) {
-		r.apply(next, nextMgmt)
+		applyErr = r.apply(next, nextMgmt)
 	})
+	if err != nil {
+		return "", err
+	}
+	if applyErr != nil {
+		return "", applyErr
+	}
+	return etag, nil
 }
 
 func validateReloadTopology(next *config.Config, bootListen string, bootAllowRemote bool) error {
@@ -238,7 +251,14 @@ func resolveOptionalManagementSecret(ctx context.Context, cfg *config.Config, re
 	if cfg == nil || cfg.Server.ManagementSecret == "" {
 		return "", nil
 	}
-	return resolver.ResolveKeyRef(ctx, cfg.Server.ManagementSecret)
+	secret, err := resolver.ResolveKeyRef(ctx, cfg.Server.ManagementSecret)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateManagementSecret(secret); err != nil {
+		return "", err
+	}
+	return secret, nil
 }
 
 func loadOrDefaultConfig(cfgPath string) (*config.Config, error) {

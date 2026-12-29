@@ -89,18 +89,8 @@ function formatFooterForms(
   return { compact: `ai ${usd}`, wide: `tea-ai${routeTag} ${usd}` };
 }
 
-async function queryTelemetry(
-  auth: GatewayAuthContext,
-  fetchImpl: FetchImpl | undefined,
-  signal: AbortSignal | undefined,
-): Promise<{ readonly st: TeaAIStatusPayload | null; readonly me: TeaAIMePayload | null }> {
-  try {
-    const st = await fetchStatus(auth.root, auth.token, { fetchImpl, signal });
-    return { st, me: null };
-  } catch {
-    const me = await fetchMe(auth.root, auth.token, { fetchImpl, signal }).catch(() => null);
-    return { st: null, me };
-  }
+function isHttp403(err: unknown): boolean {
+  return err instanceof Error && /^tea-ai HTTP 403\b/.test(err.message);
 }
 
 export class TeaAIFooterController {
@@ -110,6 +100,7 @@ export class TeaAIFooterController {
   private ctx: ExtensionContextLike | undefined;
   private cache: FooterCache | undefined;
   private lastWritten: string | undefined;
+  private statusForbiddenCred: { readonly root: string; readonly token: string } | undefined;
 
   private readonly onResize = (): void => {
     if (this.ctx && this.cache) this.apply(this.ctx, this.render(this.cache));
@@ -125,6 +116,7 @@ export class TeaAIFooterController {
     this.generation += 1;
     this.ctx = ctx;
     this.cache = undefined;
+    this.statusForbiddenCred = undefined;
     this.apply(ctx, undefined, true);
     this.deps.stdout.off?.("resize", this.onResize);
     this.deps.stdout.on?.("resize", this.onResize);
@@ -139,6 +131,7 @@ export class TeaAIFooterController {
     this.ctx = undefined;
     this.cache = undefined;
     this.lastWritten = undefined;
+    this.statusForbiddenCred = undefined;
     this.deps.stdout.off?.("resize", this.onResize);
   }
 
@@ -167,6 +160,34 @@ export class TeaAIFooterController {
     return gen !== this.generation || Boolean(signal?.aborted);
   }
 
+  private isStatusForbidden(auth: GatewayAuthContext): boolean {
+    return this.statusForbiddenCred?.root === auth.root && this.statusForbiddenCred?.token === auth.token;
+  }
+
+  private async queryTelemetry(
+    auth: GatewayAuthContext,
+    gen: number,
+    signal: AbortSignal | undefined,
+  ): Promise<{ readonly st: TeaAIStatusPayload | null; readonly me: TeaAIMePayload | null }> {
+    const opts = { fetchImpl: this.deps.fetchImpl, signal };
+    if (this.isStatusForbidden(auth)) {
+      const me = await fetchMe(auth.root, auth.token, opts).catch(() => null);
+      return { st: null, me };
+    }
+    try {
+      const st = await fetchStatus(auth.root, auth.token, opts);
+      if (!this.isStale(gen, signal)) this.statusForbiddenCred = undefined;
+      return { st, me: null };
+    } catch (err) {
+      if (!this.isStale(gen, signal)) {
+        this.statusForbiddenCred = isHttp403(err) ? { root: auth.root, token: auth.token } : undefined;
+      }
+      if (this.isStale(gen, signal)) return { st: null, me: null };
+      const me = await fetchMe(auth.root, auth.token, opts).catch(() => null);
+      return { st: null, me };
+    }
+  }
+
   private async fetchAndApply(
     ctx: ExtensionContextLike,
     active: { readonly modelId: string; readonly viaRoute?: string },
@@ -179,7 +200,7 @@ export class TeaAIFooterController {
       this.apply(ctx, undefined);
       return;
     }
-    const { st, me } = await queryTelemetry(auth, this.deps.fetchImpl, signal);
+    const { st, me } = await this.queryTelemetry(auth, gen, signal);
     if (this.isStale(gen, signal)) return;
     const forms = st || me ? formatFooterForms(st, me, active.viaRoute) : { compact: "ai off", wide: "tea-ai unreachable" };
     this.cache = { modelId: active.modelId, fetchedAt: this.deps.now(), ...forms };

@@ -215,6 +215,11 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "status endpoint requires admin or readonly role")
 		return
 	}
+	h.ServeControlStatus(w, r)
+}
+
+// ServeControlStatus serves the read-only status snapshot for the daemon control plane.
+func (h *Handler) ServeControlStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, h.buildStatusSnapshot())
 }
 
@@ -268,6 +273,11 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "events endpoint requires admin or readonly role")
 		return
 	}
+	h.ServeControlEvents(w, r)
+}
+
+// ServeControlEvents streams allowlisted telemetry SSE events for the daemon control plane.
+func (h *Handler) ServeControlEvents(w http.ResponseWriter, r *http.Request) {
 	var lastID uint64
 	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
 		lastID, _ = strconv.ParseUint(raw, 10, 64)
@@ -329,14 +339,23 @@ func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, id uint64
 }
 
 func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
-	if h.opts.Store == nil {
-		writeJSON(w, http.StatusOK, store.UsageReport{Range: "24h", ByModel: []store.ModelUsageBreakdown{}, Records: []store.UsageRecord{}})
-		return
-	}
 	caller := callerFromContext(r.Context())
 	clientKeyID := strings.TrimSpace(r.URL.Query().Get("client_key_id"))
 	if !caller.CanObserveAll() {
 		clientKeyID = caller.ID()
+	}
+	h.serveUsage(w, r, clientKeyID)
+}
+
+// ServeControlUsage serves usage metrics for the daemon control plane.
+func (h *Handler) ServeControlUsage(w http.ResponseWriter, r *http.Request) {
+	h.serveUsage(w, r, strings.TrimSpace(r.URL.Query().Get("client_key_id")))
+}
+
+func (h *Handler) serveUsage(w http.ResponseWriter, r *http.Request, clientKeyID string) {
+	if h.opts.Store == nil {
+		writeJSON(w, http.StatusOK, store.UsageReport{Range: "24h", ByModel: []store.ModelUsageBreakdown{}, Records: []store.UsageRecord{}})
+		return
 	}
 	cursor, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("cursor")), 10, 64)
 	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))

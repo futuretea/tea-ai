@@ -44,6 +44,7 @@ type HealthStatus struct {
 	Addr      string    `json:"addr"`
 	Version   string    `json:"version"`
 	SafeMode  bool      `json:"safe_mode,omitempty"`
+	CanMutate bool      `json:"can_mutate"`
 	StartedAt time.Time `json:"started_at"`
 }
 

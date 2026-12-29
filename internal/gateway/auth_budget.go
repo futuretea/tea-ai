@@ -50,7 +50,16 @@ func (c *CallerIdentity) CanObserveAll() bool {
 }
 
 func (c *CallerIdentity) CanGenerate() bool {
-	return c.Role() != "readonly"
+	if c == nil {
+		return false
+	}
+	if c.IsLocalDaemon {
+		return true
+	}
+	if c.Key == nil {
+		return false
+	}
+	return c.Key.Role == "user" || c.Key.Role == "admin"
 }
 
 // ResolveModelForCaller applies per-key model aliases and verifies AllowedModels.

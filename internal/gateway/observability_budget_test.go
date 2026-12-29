@@ -593,3 +593,26 @@ func TestBudgetSettleOnCommittedInlineErrorAndPreCommitCancel(t *testing.T) {
 		t.Fatalf("pre-commit client cancel settled to %d tokens, want >= 275", got)
 	}
 }
+
+func TestCanGenerateStrictWhitelist(t *testing.T) {
+	cases := []struct {
+		name   string
+		caller *gateway.CallerIdentity
+		want   bool
+	}{
+		{name: "nil caller", caller: nil, want: false},
+		{name: "empty caller", caller: &gateway.CallerIdentity{}, want: false},
+		{name: "unknown role", caller: &gateway.CallerIdentity{Key: &store.ClientKey{Role: "unknown"}}, want: false},
+		{name: "readonly role", caller: &gateway.CallerIdentity{Key: &store.ClientKey{Role: "readonly"}}, want: false},
+		{name: "local daemon", caller: &gateway.CallerIdentity{IsLocalDaemon: true}, want: true},
+		{name: "user role", caller: &gateway.CallerIdentity{Key: &store.ClientKey{Role: "user"}}, want: true},
+		{name: "admin role", caller: &gateway.CallerIdentity{Key: &store.ClientKey{Role: "admin"}}, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.caller.CanGenerate(); got != tc.want {
+				t.Fatalf("CanGenerate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

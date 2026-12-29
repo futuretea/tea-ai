@@ -29,7 +29,7 @@ body {
 }
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand h1 { margin: 0; font-size: 1.1rem; font-weight: 600; }
-.auth-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+.auth-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 input, select, textarea {
   background: var(--bg);
   color: var(--text);
@@ -38,7 +38,7 @@ input, select, textarea {
   padding: 7px 10px;
   font: inherit;
 }
-input[type="password"] { min-width: 280px; }
+input[type="password"] { min-width: 240px; flex: 1 1 240px; }
 button {
   background: var(--accent);
   color: #fff;

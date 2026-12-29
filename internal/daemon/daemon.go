@@ -42,6 +42,9 @@ type StartOptions struct {
 	OnCooldownReset  func(provider, keyID, model string) int
 	OnConfigRead     func(ctx context.Context) ([]byte, string, error)
 	OnConfigWrite    func(ctx context.Context, ifMatch string, rawYAML []byte) (string, error)
+	OnControlStatus  http.HandlerFunc
+	OnControlUsage   http.HandlerFunc
+	OnControlEvents  http.HandlerFunc
 	OnBeforeShutdown func()
 	OnShutdown       func() error
 	ShutdownTimeout  time.Duration
@@ -73,6 +76,9 @@ type Server struct {
 	onCooldownReset  func(provider, keyID, model string) int
 	onConfigRead     func(ctx context.Context) ([]byte, string, error)
 	onConfigWrite    func(ctx context.Context, ifMatch string, rawYAML []byte) (string, error)
+	onControlStatus  http.HandlerFunc
+	onControlUsage   http.HandlerFunc
+	onControlEvents  http.HandlerFunc
 	onBeforeShutdown func()
 	onShutdown       func() error
 
@@ -96,6 +102,9 @@ func startWithHook(ctx context.Context, opts StartOptions, afterInit func(*Serve
 			foundation.CategorySecurity,
 			fmt.Sprintf("refusing non-loopback listen address %q without allow_remote: true", opts.ListenAddr),
 		)
+	}
+	if err := ValidateManagementSecret(opts.ManagementSecret); err != nil {
+		return nil, err
 	}
 	if err := paths.EnsurePrivateDir(opts.HomeDir); err != nil {
 		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategoryDaemon, err.Error()).WithCause(err)
@@ -190,6 +199,9 @@ func newRunningServer(ctx context.Context, opts StartOptions, lock *paths.FileLo
 		onCooldownReset:  opts.OnCooldownReset,
 		onConfigRead:     opts.OnConfigRead,
 		onConfigWrite:    opts.OnConfigWrite,
+		onControlStatus:  opts.OnControlStatus,
+		onControlUsage:   opts.OnControlUsage,
+		onControlEvents:  opts.OnControlEvents,
 		onBeforeShutdown: opts.OnBeforeShutdown,
 		onShutdown:       opts.OnShutdown,
 		rootCancel:       cancel,
@@ -235,9 +247,12 @@ func (s *Server) EffectiveSafeMode() bool {
 
 // UpdateManagementConfig atomically rotates management secret, safe mode,
 // and optional trusted_proxies CIDRs on config reload.
-func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool, trustedProxies ...[]string) bool {
+func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool, trustedProxies ...[]string) (bool, error) {
 	s.mgmtMu.Lock()
 	defer s.mgmtMu.Unlock()
+	if err := ValidateManagementSecret(mgmtSecret); err != nil {
+		return s.effectiveSafe, err
+	}
 	trimmed := strings.TrimSpace(mgmtSecret)
 	if trimmed != "" {
 		s.mgmtHash = sha256.Sum256([]byte(trimmed))
@@ -253,7 +268,7 @@ func (s *Server) UpdateManagementConfig(mgmtSecret string, safeMode bool, truste
 		s.trustedProxies = parseTrustedProxies(trustedProxies[0])
 	}
 	s.effectiveSafe = safeMode || (s.isRemoteMode && !s.hasMgmtSecret)
-	return s.effectiveSafe
+	return s.effectiveSafe, nil
 }
 
 // Done closes only AFTER Shutdown has finished draining active requests,
@@ -313,6 +328,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) buildRootHandler(gw, ui http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_internal/health", s.handleHealth)
+	mux.HandleFunc("GET /_internal/status", s.handleControlStatus)
+	mux.HandleFunc("GET /_internal/usage", s.handleControlUsage)
+	mux.HandleFunc("GET /_internal/events", s.handleControlEvents)
 	mux.HandleFunc("POST /_internal/shutdown", s.handleShutdown)
 	mux.HandleFunc("POST /_internal/reload", s.handleReload)
 	mux.HandleFunc("POST /_internal/cooldown/reset", s.handleCooldownReset)

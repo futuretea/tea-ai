@@ -746,7 +746,8 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
     const children = [];
     return {
       id,
-      value: id === "usage-range" ? "24h" : "",
+      value: id === "usage-range" ? "24h" : id === "auth-mode" ? "management" : "",
+      placeholder: "",
       textContent: "",
       disabled: false,
       className: "",
@@ -775,6 +776,7 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   for (const id of [
     "banner", "badge-version", "badge-mode", "badge-safe", "stat-pg", "stat-req", "stat-tok", "stat-usd", "stat-live",
     "cooldown-list", "usage-rows", "event-list", "sse-state", "usage-range", "config-etag", "config-editor",
+    "auth-mode", "panel-events", "panel-config",
     "token-input", "auth-form", "btn-disconnect", "btn-reload", "btn-reset-cd", "btn-config-load", "btn-config-save",
   ]) {
     dom.set(id, makeEl(id));
@@ -782,16 +784,16 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
 
   const fetchCalls = [];
   const timers = [];
-  let sseAttempt = 0;
   let pendingUsageResolve = null;
 
   const mockFetch = async (url, init = {}) => {
     fetchCalls.push({ url: String(url), method: init.method ?? "GET", headers: init.headers ?? {}, signal: init.signal });
-    if (String(url) === "/v1/tea-ai/status" && init.headers?.Authorization === "Bearer mgmt-safe-secret") {
-      return new Response("", { status: 401 });
-    }
+    const isSafeMgmt = init.headers?.Authorization === "Bearer mgmt-safe-secret";
     if (String(url) === "/_internal/health") {
-      return new Response(JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: true }), { status: 200 });
+      return new Response(
+        JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: isSafeMgmt, can_mutate: !isSafeMgmt }),
+        { status: 200 },
+      );
     }
     if (String(url) === "/_internal/config" && (init.method ?? "GET") === "PUT") {
       return new Response(JSON.stringify({ reloaded: true }), { status: 200, headers: { ETag: '"etag-2"' } });
@@ -799,12 +801,12 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
     if (String(url) === "/_internal/config" && (init.method ?? "GET") === "GET") {
       return new Response("version: 1\n", { status: 200, headers: { ETag: '"etag-1"' } });
     }
-    if (String(url) === "/v1/tea-ai/status") {
+    if (String(url) === "/_internal/status") {
       return new Response(
         JSON.stringify({
           version: "0.9.0",
-          mode: "local",
-          safe_mode: false,
+          mode: isSafeMgmt ? "remote" : "local",
+          safe_mode: isSafeMgmt,
           providers_count: 1,
           groups_count: 1,
           cooldowns: [{ provider: "oa", key_id: "k1", model: "gpt-5", reason: "rate_limited", until: new Date(Date.now() + 45_000).toISOString() }],
@@ -814,18 +816,21 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
         { status: 200 },
       );
     }
-    if (String(url).startsWith("/v1/tea-ai/usage")) {
+    if (String(url).startsWith("/_internal/usage")) {
+      if (isSafeMgmt) {
+        return new Response(JSON.stringify({ by_model: [] }), { status: 200 });
+      }
       return await new Promise((resolve) => {
         pendingUsageResolve = () =>
           resolve(new Response(JSON.stringify({ by_model: [{ provider: "oa", model: "gpt-5", requests: 3, total_tokens: 4000, cost_usd: 0.1234 }] }), { status: 200 }));
       });
     }
-    if (String(url) === "/v1/tea-ai/events") {
-      sseAttempt += 1;
+    if (String(url) === "/_internal/events") {
       const enc = new TextEncoder();
+      const sendFrame = !init.headers?.["Last-Event-ID"];
       const body = new ReadableStream({
         start(controller) {
-          if (sseAttempt === 1) {
+          if (sendFrame) {
             // Deliberately split \r\n\r\n across two chunks to test cross-chunk CRLF boundary normalization.
             controller.enqueue(enc.encode("id: 42\r\nevent: request_done\r\ndata: {\"provider\":\"oa\",\"model\":\"gpt-5\",\"status_code\":200}\r\n\r"));
             controller.enqueue(enc.encode("\n"));
@@ -864,6 +869,7 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   vm.runInContext(code, sandbox);
 
   // 1. Connect local token: verifies cooldown until (>0s), 24h cache token sum (4.0k), CRLF SSE parsing, and reconnect with Last-Event-ID.
+  dom.get("auth-mode").value = "management";
   dom.get("token-input").value = "local-admin-tok";
   dom.get("auth-form")._fire("submit");
   await new Promise((r) => setTimeout(r, 20));
@@ -871,7 +877,7 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   assert.equal(dom.get("stat-tok").textContent, "4.0k", "24h usage must include cache_read + cache_write tokens");
 
   // Pending usage fetch must be ignored after disconnect() (connGen + AbortController).
-  const usageCall = fetchCalls.find((c) => c.url.startsWith("/v1/tea-ai/usage"));
+  const usageCall = fetchCalls.find((c) => c.url.startsWith("/_internal/usage"));
   assert.ok(usageCall?.signal, "apiFetch must bind session AbortSignal");
   dom.get("btn-disconnect")._fire("click");
   assert.equal(usageCall.signal.aborted, true, "disconnect() must abort in-flight session fetches");
@@ -891,7 +897,7 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   assert.ok(retryTimer, "closed SSE stream must schedule exponential backoff reconnect");
   retryTimer.fn();
   await new Promise((r) => setTimeout(r, 20));
-  const reconnectCall = fetchCalls.filter((c) => c.url === "/v1/tea-ai/events").at(-1);
+  const reconnectCall = fetchCalls.filter((c) => c.url === "/_internal/events").at(-1);
   assert.equal(reconnectCall?.headers["Last-Event-ID"], "42", "SSE reconnect must send Last-Event-ID");
 
   // 3. saveConfig() must refuse tea_sk_* without sending PUT /_internal/config.
@@ -901,14 +907,14 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   assert.equal(fetchCalls.filter((c) => c.method === "PUT").length, putCountBefore, "saveConfig must never PUT /_internal/config with tea_sk_*");
 
   // 3b. Successful PUT /_internal/config updates ETag, keeps banner, and calls refreshAll({ keepBanner: true }).
-  const statusCountBeforeSave = fetchCalls.filter((c) => c.url === "/v1/tea-ai/status").length;
+  const statusCountBeforeSave = fetchCalls.filter((c) => c.url === "/_internal/status").length;
   vm.runInContext(`authToken = "local-admin-tok"; currentETag = '"etag-1"'; saveConfig();`, sandbox);
   await new Promise((r) => setTimeout(r, 10));
   pendingUsageResolve?.();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(dom.get("config-etag").textContent, 'etag: "etag-1"', "refreshAll reloads canonical config ETag");
   assert.equal(dom.get("banner").textContent, "config.yaml saved and reloaded.", "refreshAll({ keepBanner: true }) must preserve save banner");
-  assert.ok(fetchCalls.filter((c) => c.url === "/v1/tea-ai/status").length > statusCountBeforeSave, "saveConfig must refresh status after PUT");
+  assert.ok(fetchCalls.filter((c) => c.url === "/_internal/status").length > statusCountBeforeSave, "saveConfig must refresh status after PUT");
 
   // 4. Management secret in safe_mode shows #badge-safe and disables mutations while keeping load enabled.
   dom.get("token-input").value = "mgmt-safe-secret";
@@ -917,6 +923,7 @@ test("Batch 3 Web UI app.js runtime behavior: cooldown until, connGen abort, sav
   assert.equal(dom.get("badge-safe").classList.has("hidden"), false, "management safe_mode must show #badge-safe");
   assert.equal(dom.get("btn-config-save").disabled, true, "safe_mode must disable save button");
   assert.equal(dom.get("btn-reload").disabled, true, "safe_mode must disable reload button");
+  assert.equal(dom.get("btn-reset-cd").disabled, true, "safe_mode must disable cooldown reset button");
   assert.equal(dom.get("btn-config-load").disabled, false, "safe_mode must keep read-only config load enabled");
 });
 
@@ -939,4 +946,707 @@ test("isGatewayInitialized recognizes external TEA_AI_CONFIG path outside empty 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("Web UI explicit auth mode, serial preflight, secret rotation disconnect, 429 Retry-After, and scoped user 24h KPIs", async (t) => {
+  const renderPath = path.resolve(import.meta.dirname, "../../internal/webui/assets/render.js");
+  const appPath = path.resolve(import.meta.dirname, "../../internal/webui/assets/app.js");
+  const renderCode = fs.readFileSync(renderPath, "utf8");
+  const appCode = fs.readFileSync(appPath, "utf8");
+  const flush = () => new Promise((r) => setTimeout(r, 25));
+
+  const createWebUISandbox = (onFetch) => {
+    const makeEl = (id, initialClasses = "") => {
+      const classes = new Set(initialClasses.split(/\s+/).filter(Boolean));
+      const listeners = {};
+      const children = [];
+      let text = "";
+      return {
+        id,
+        value: id === "usage-range" ? "24h" : id === "auth-mode" ? "management" : "",
+        placeholder: "",
+        disabled: false,
+        children,
+        get textContent() {
+          return children.length > 0 ? children.map((c) => c.textContent).join("") : text;
+        },
+        set textContent(v) {
+          children.length = 0;
+          text = String(v ?? "");
+        },
+        get className() {
+          return [...classes].join(" ");
+        },
+        set className(v) {
+          classes.clear();
+          for (const cls of String(v ?? "").split(/\s+/).filter(Boolean)) classes.add(cls);
+        },
+        classList: {
+          toggle: (c, force) => {
+            if (force === undefined) {
+              if (classes.has(c)) {
+                classes.delete(c);
+                return false;
+              }
+              classes.add(c);
+              return true;
+            }
+            if (force) {
+              classes.add(c);
+              return true;
+            }
+            classes.delete(c);
+            return false;
+          },
+          add: (c) => classes.add(c),
+          remove: (c) => classes.delete(c),
+          contains: (c) => classes.has(c),
+          has: (c) => classes.has(c),
+        },
+        appendChild: (child) => children.push(child),
+        prepend: (child) => children.unshift(child),
+        removeChild: (child) => {
+          const i = children.indexOf(child);
+          if (i >= 0) children.splice(i, 1);
+        },
+        get lastChild() {
+          return children[children.length - 1];
+        },
+        focus() {},
+        setAttribute() {},
+        getAttribute() { return null; },
+        removeAttribute() {},
+        addEventListener: (ev, fn) => {
+          (listeners[ev] ??= []).push(fn);
+        },
+        _fire: (ev, arg) => {
+          for (const fn of listeners[ev] ?? []) fn(arg ?? { preventDefault() {} });
+        },
+      };
+    };
+
+    const dom = new Map();
+    const initialClassById = {
+      banner: "banner hidden",
+      "badge-safe": "badge warn hidden",
+      "panel-events": "panel",
+      "panel-config": "panel",
+    };
+    for (const id of [
+      "banner", "badge-version", "badge-mode", "badge-safe", "stat-pg", "stat-req", "stat-tok", "stat-usd", "stat-live",
+      "cooldown-list", "usage-rows", "event-list", "sse-state", "usage-range", "config-etag", "config-editor",
+      "auth-mode", "panel-events", "panel-config",
+      "token-input", "auth-form", "btn-disconnect", "btn-reload", "btn-reset-cd", "btn-config-load", "btn-config-save",
+    ]) {
+      dom.set(id, makeEl(id, initialClassById[id] ?? ""));
+    }
+
+    const fetchCalls = [];
+    const timers = [];
+    const mockFetch = async (url, init = {}) => {
+      const call = { url: String(url), method: init.method ?? "GET", headers: init.headers ?? {}, signal: init.signal };
+      fetchCalls.push(call);
+      return await onFetch(call, init);
+    };
+
+    const sandbox = {
+      document: { getElementById: (id) => dom.get(id), createElement: (tag) => makeEl(tag) },
+      fetch: mockFetch,
+      AbortController,
+      AbortSignal,
+      TextDecoder,
+      Date,
+      Number,
+      Math,
+      Boolean,
+      String,
+      Array,
+      Object,
+      JSON,
+      RegExp,
+      Error,
+      Promise,
+      URLSearchParams,
+      encodeURIComponent,
+      decodeURIComponent,
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timers.push(entry);
+        return entry;
+      },
+      clearTimeout: (entry) => { if (entry) entry.cleared = true; },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(renderCode, sandbox);
+    vm.runInContext(appCode, sandbox);
+    return { dom, fetchCalls, timers, sandbox };
+  };
+
+  await t.test("empty submit in management mode sends 0 requests and shows guidance banner", async () => {
+    const { dom, fetchCalls } = createWebUISandbox(async () => new Response("{}", { status: 200 }));
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+    assert.equal(fetchCalls.length, 0, "empty submit in management mode must send 0 fetch calls");
+    assert.equal(dom.get("banner").classList.contains("hidden"), false, "empty submit must show error/guidance banner");
+    assert.ok(dom.get("banner").textContent.trim().length > 0, "empty submit banner must be non-empty");
+  });
+
+  await t.test("accidental tea_sk_* paste in management mode sends 0 requests and guides user to Client Key mode", async () => {
+    const { dom, fetchCalls } = createWebUISandbox(async () => new Response("{}", { status: 200 }));
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "tea_sk_abc";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+    assert.equal(fetchCalls.length, 0, "tea_sk_* pasted in management mode must send 0 fetch calls");
+    assert.equal(dom.get("banner").classList.contains("hidden"), false, "tea_sk_* paste in management mode must show guidance banner");
+    assert.match(dom.get("banner").textContent, /client\s*key/i, "guidance banner must tell user to switch to Client Key mode");
+  });
+
+  await t.test("wrong secret returning 429 with Retry-After stops after 1 serial /_internal/health preflight", async () => {
+    const { dom, fetchCalls } = createWebUISandbox(async (call) => {
+      if (call.url === "/_internal/health") {
+        return new Response(JSON.stringify({ error: "rate limited" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1800" },
+        });
+      }
+      return new Response("{}", { status: 429 });
+    });
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "wrong-mgmt-secret-123456";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+    assert.equal(fetchCalls.length, 1, "429 on /_internal/health must stop after 1 serial preflight call");
+    assert.equal(fetchCalls[0].url, "/_internal/health", "preflight must call GET /_internal/health first");
+    assert.equal(dom.get("banner").classList.contains("hidden"), false, "429 preflight must show banner");
+    assert.match(dom.get("banner").textContent, /429/, "429 banner must include HTTP status 429");
+    assert.match(dom.get("banner").textContent, /1800/, "429 banner must include Retry-After duration 1800");
+  });
+
+  await t.test("local daemon token serial preflight keeps mutation buttons enabled when can_mutate is true despite safe_mode: true", async () => {
+    let releaseHealth;
+    const healthGate = new Promise((r) => { releaseHealth = r; });
+    const enc = new TextEncoder();
+
+    const { dom, fetchCalls } = createWebUISandbox(async (call, init) => {
+      if (call.url === "/_internal/health") {
+        await healthGate;
+        return new Response(JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: true, can_mutate: true }), { status: 200 });
+      }
+      if (call.url === "/_internal/status") {
+        return new Response(
+          JSON.stringify({
+            version: "0.9.0",
+            mode: "local",
+            safe_mode: true,
+            providers_count: 2,
+            groups_count: 1,
+            cooldowns: [],
+            in_flight: [],
+            usage_24h: { requests: 5, input_tokens: 1000, output_tokens: 500, cost_usd: 0.1 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url.startsWith("/_internal/usage")) {
+        return new Response(
+          JSON.stringify({
+            range: "24h",
+            summary: { requests: 5, input_tokens: 1000, output_tokens: 500, cost_usd: 0.1 },
+            by_model: [{ provider: "oa", model: "gpt-5", requests: 5, total_tokens: 1500, cost_usd: 0.1 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === "/_internal/config") {
+        return new Response("version: 1\n", { status: 200, headers: { ETag: '"etag-1"' } });
+      }
+      if (call.url === "/_internal/events") {
+        let closed = false;
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              enc.encode(
+                'id: 1\nevent: snapshot\ndata: {"version":"0.9.0","mode":"local","safe_mode":true,"providers_count":3,"groups_count":1,"cooldowns":[],"in_flight":[],"usage_24h":{"requests":5,"input_tokens":1000,"output_tokens":500,"cost_usd":0.1}}\n\n',
+              ),
+            );
+            init.signal?.addEventListener("abort", () => {
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            });
+          },
+          cancel() {
+            closed = true;
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "local-daemon-token-123456";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+    assert.deepEqual(
+      fetchCalls.map((c) => c.url),
+      ["/_internal/health"],
+      "status/usage/config/events must NOT be requested before /_internal/health succeeds",
+    );
+
+    releaseHealth();
+    await flush();
+    const urls = fetchCalls.map((c) => c.url);
+    assert.ok(urls.includes("/_internal/status"), "management mode must fetch /_internal/status after health succeeds");
+    assert.ok(urls.some((u) => u.startsWith("/_internal/usage")), "management mode must fetch /_internal/usage after health succeeds");
+    assert.ok(urls.includes("/_internal/config"), "management mode must fetch /_internal/config after health succeeds");
+    assert.ok(urls.includes("/_internal/events"), "management mode must fetch /_internal/events after health succeeds");
+    assert.equal(urls.some((u) => u.startsWith("/v1/")), false, "management mode must not call /v1/* endpoints");
+
+    assert.equal(dom.get("stat-pg").textContent, "3 / 1", "SSE event: snapshot must render into status cards");
+    assert.equal(dom.get("badge-safe").classList.contains("hidden"), false, "safe_mode: true must display #badge-safe");
+    assert.equal(dom.get("btn-config-save").disabled, false, "can_mutate: true must keep btn-config-save enabled even under safe_mode: true");
+    assert.equal(dom.get("btn-reload").disabled, false, "can_mutate: true must keep btn-reload enabled even under safe_mode: true");
+    assert.equal(dom.get("btn-reset-cd").disabled, false, "can_mutate: true must keep btn-reset-cd enabled even under safe_mode: true");
+
+    dom.get("btn-disconnect")._fire("click");
+  });
+
+  await t.test("loadUsage returning HTTP 500 surfaces an error banner instead of swallowing the failure", async () => {
+    let failUsageWith500 = false;
+    const enc = new TextEncoder();
+
+    const { dom, fetchCalls } = createWebUISandbox(async (call, init) => {
+      if (call.url === "/_internal/health") {
+        return new Response(JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: false, can_mutate: true }), { status: 200 });
+      }
+      if (call.url === "/_internal/status") {
+        return new Response(
+          JSON.stringify({
+            version: "0.9.0",
+            mode: "local",
+            safe_mode: false,
+            providers_count: 1,
+            groups_count: 1,
+            cooldowns: [],
+            in_flight: [],
+            usage_24h: { requests: 1, input_tokens: 100, output_tokens: 50, cost_usd: 0.01 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url.startsWith("/_internal/usage")) {
+        if (failUsageWith500) {
+          return new Response(JSON.stringify({ error: "usage store failed" }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ range: "24h", summary: { requests: 1 }, by_model: [] }), { status: 200 });
+      }
+      if (call.url === "/_internal/config") {
+        return new Response("version: 1\n", { status: 200, headers: { ETag: '"etag-1"' } });
+      }
+      if (call.url === "/_internal/events") {
+        let closed = false;
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode('id: 1\nevent: ping\ndata: {}\n\n'));
+            init.signal?.addEventListener("abort", () => {
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            });
+          },
+          cancel() {
+            closed = true;
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "local-daemon-token-123456";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+
+    failUsageWith500 = true;
+    dom.get("usage-range").value = "7d";
+    dom.get("usage-range")._fire("change");
+    await flush();
+
+    assert.ok(fetchCalls.some((c) => c.url === "/_internal/usage?range=7d"), "changing usage range must query /_internal/usage?range=7d");
+    assert.equal(dom.get("banner").classList.contains("hidden"), false, "loadUsage HTTP 500 must surface an error banner");
+    assert.equal(dom.get("banner").classList.contains("error"), true, "loadUsage HTTP 500 banner must have error style");
+    assert.match(dom.get("banner").textContent, /500|usage/i, "loadUsage HTTP 500 banner must describe the usage/500 failure");
+
+    dom.get("btn-disconnect")._fire("click");
+  });
+
+  await t.test("secret rotation on PUT /_internal/config disconnects cleanly after 1 failing /_internal/health preflight", async () => {
+    let rotated = false;
+    let sseSignal = null;
+    const enc = new TextEncoder();
+
+    const { dom, fetchCalls, sandbox } = createWebUISandbox(async (call, init) => {
+      if (call.url === "/_internal/config" && call.method === "PUT") {
+        return new Response(JSON.stringify({ reloaded: true }), { status: 200, headers: { ETag: '"etag-2"' } });
+      }
+      if (rotated) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (call.url === "/_internal/health") {
+        return new Response(JSON.stringify({ status: "ok", version: "0.9.0", safe_mode: false, can_mutate: true }), { status: 200 });
+      }
+      if (call.url === "/_internal/status") {
+        return new Response(
+          JSON.stringify({
+            version: "0.9.0",
+            mode: "remote",
+            safe_mode: false,
+            providers_count: 1,
+            groups_count: 1,
+            cooldowns: [],
+            in_flight: [],
+            usage_24h: { requests: 1, input_tokens: 100, output_tokens: 50, cost_usd: 0.01 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url.startsWith("/_internal/usage")) {
+        return new Response(JSON.stringify({ range: "24h", summary: { requests: 1 }, by_model: [] }), { status: 200 });
+      }
+      if (call.url === "/_internal/config" && call.method === "GET") {
+        return new Response("version: 1\n", { status: 200, headers: { ETag: '"etag-1"' } });
+      }
+      if (call.url === "/_internal/events") {
+        sseSignal = init.signal;
+        let closed = false;
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode('id: 1\nevent: ping\ndata: {}\n\n'));
+            init.signal?.addEventListener("abort", () => {
+              if (!closed) {
+                closed = true;
+                controller.close();
+              }
+            });
+          },
+          cancel() {
+            closed = true;
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    dom.get("auth-mode").value = "management";
+    dom.get("token-input").value = "old-management-secret-12345";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+    assert.ok(sseSignal && !sseSignal.aborted, "SSE stream must be active before secret rotation");
+
+    rotated = true;
+    const callsBeforeSave = fetchCalls.length;
+    dom.get("btn-config-save")._fire("click");
+    await flush();
+
+    const postSaveCalls = fetchCalls.slice(callsBeforeSave);
+    assert.equal(postSaveCalls.length, 2, "secret rotation after PUT must send ONLY PUT + 1 serial /_internal/health preflight");
+    assert.equal(postSaveCalls[0].method, "PUT");
+    assert.equal(postSaveCalls[0].url, "/_internal/config");
+    assert.equal(postSaveCalls[1].method, "GET");
+    assert.equal(postSaveCalls[1].url, "/_internal/health");
+    assert.equal(vm.runInContext("authToken", sandbox), "", "authToken must be cleared after secret rotation 401");
+    assert.equal(sseSignal.aborted, true, "SSE stream must be stopped after secret rotation 401");
+    assert.equal(dom.get("sse-state").textContent, "idle", "SSE state must reset to idle after disconnect");
+    assert.equal(dom.get("badge-version").textContent, "disconnected", "UI must transition to disconnected state");
+    assert.equal(dom.get("banner").classList.contains("hidden"), false, "rotation banner must stay visible after disconnect");
+    assert.match(dom.get("banner").textContent, /401|rotat|reconn|secret|auth/i, "rotation banner must explain reconnect/auth reason");
+  });
+
+  await t.test("client mode user role hides config/events panels, isolates 24h KPIs from 7d table, and never leaks tea_sk_* to /_internal/*", async () => {
+    const { dom, fetchCalls } = createWebUISandbox(async (call) => {
+      if (call.url === "/v1/tea-ai/me") {
+        return new Response(
+          JSON.stringify({ role: "user", key_id: "k_u", name: "dev", in_flight: 2, used: { day: { tokens: 100, usd: 0.01 } } }),
+          { status: 200 },
+        );
+      }
+      if (call.url === "/v1/tea-ai/usage?range=24h") {
+        return new Response(
+          JSON.stringify({
+            range: "24h",
+            summary: { requests: 9, input_tokens: 1000, output_tokens: 500, cost_usd: 0.25 },
+            by_model: [{ provider: "openai", model: "gpt-5", requests: 9, total_tokens: 1500, cost_usd: 0.25 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === "/v1/tea-ai/usage?range=7d") {
+        return new Response(
+          JSON.stringify({
+            range: "7d",
+            summary: { requests: 99, input_tokens: 50000, output_tokens: 5000, cost_usd: 5.0 },
+            by_model: [{ provider: "anthropic", model: "claude-sonnet-4-6", requests: 99, total_tokens: 55000, cost_usd: 5.0 }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === "/v1/tea-ai/usage?range=30d") {
+        return new Response(
+          JSON.stringify({
+            range: "30d",
+            summary: { requests: 200, input_tokens: 100000, output_tokens: 10000, cost_usd: 10.0 },
+            by_model: [{ provider: "anthropic", model: "claude-sonnet-4-6", requests: 200, total_tokens: 110000, cost_usd: 10.0 }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    dom.get("auth-mode").value = "client";
+    dom.get("token-input").value = "tea_sk_user_scoped_123";
+    dom.get("auth-form")._fire("submit");
+    await flush();
+
+    assert.equal(
+      fetchCalls.filter((c) => c.url.startsWith("/_internal/")).length,
+      0,
+      "client mode must never call /_internal/*",
+    );
+    assert.equal(dom.get("panel-config").classList.contains("hidden"), true, "client user role must hide #panel-config");
+    assert.equal(dom.get("panel-events").classList.contains("hidden"), true, "client user role must hide #panel-events");
+    assert.equal(dom.get("stat-req").textContent, "9", "user 24h KPI stat-req must come from /v1/tea-ai/usage?range=24h");
+    assert.equal(dom.get("stat-tok").textContent, "1.5k", "user 24h KPI stat-tok must come from /v1/tea-ai/usage?range=24h");
+    assert.equal(dom.get("stat-usd").textContent, "$0.2500", "user 24h KPI stat-usd must come from /v1/tea-ai/usage?range=24h");
+
+    dom.get("usage-range").value = "7d";
+    dom.get("usage-range")._fire("change");
+    await flush();
+
+    assert.match(dom.get("usage-rows").textContent, /anthropic\/claude-sonnet-4-6/, "switching to 7d must update #usage-rows");
+    assert.match(dom.get("usage-rows").textContent, /99/, "7d table rows must render 7d request count");
+    assert.equal(dom.get("stat-req").textContent, "9", "switching #usage-range to 7d must NOT overwrite 24h stat-req");
+    assert.equal(dom.get("stat-tok").textContent, "1.5k", "switching #usage-range to 7d must NOT overwrite 24h stat-tok");
+    assert.equal(dom.get("stat-usd").textContent, "$0.2500", "switching #usage-range to 7d must NOT overwrite 24h stat-usd");
+
+    dom.get("auth-mode").value = "management";
+    dom.get("auth-mode")._fire("change");
+    dom.get("usage-range").value = "30d";
+    dom.get("usage-range")._fire("change");
+    await flush();
+
+    assert.equal(
+      fetchCalls.filter((c) => c.url.startsWith("/_internal/")).length,
+      0,
+      "toggling #auth-mode while connected in client mode must never send tea_sk_* to /_internal/*",
+    );
+  });
+});
+
+test("extension /ai status gracefully falls back to /v1/tea-ai/me on 403 and footer caches 403 per credential", async (t) => {
+  await t.test("/ai and /ai status fall back to /v1/tea-ai/me on 403 without emitting status error", async () => {
+    const commands = new Map();
+    const cmdFetchImpl = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/v1/tea-ai/status")) {
+        return new Response(JSON.stringify({ error: "forbidden: requires admin or readonly role" }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.endsWith("/v1/tea-ai/me")) {
+        return new Response(
+          JSON.stringify({
+            key_id: "k_user_1",
+            name: "alice",
+            role: "user",
+            in_flight: 2,
+            used: { day: { tokens: 2500, usd: 0.035 } },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+    registerTeaAIExtension(
+      {
+        on() {},
+        registerCommand(name, opts) { commands.set(name, opts); },
+        registerProvider() {},
+      },
+      {
+        env: { TEA_AI_URL: "https://gw.example.com", TEA_AI_API_KEY: "tea_sk_scoped_user" },
+        fetchImpl: cmdFetchImpl,
+      },
+    );
+    const aiCmd = commands.get("ai");
+    const notes = [];
+    const cmdCtx = { ui: { notify: (msg, level) => notes.push({ msg, level }) } };
+
+    for (const arg of ["", "status"]) {
+      const before = notes.length;
+      await aiCmd.handler(arg, cmdCtx);
+      assert.equal(notes.length, before + 1, `/ai ${arg || "(default)"} must notify user`);
+      const note = notes.at(-1);
+      assert.equal(note.level, "info", `/ai ${arg || "(default)"} fallback must be informational, not a warning/error`);
+      assert.doesNotMatch(note.msg, /Failed to query tea-ai status/, "must not emit status failure prefix on 403 fallback");
+      assert.doesNotMatch(note.msg, /HTTP 403/i, "must not expose raw HTTP 403 error on fallback");
+      assert.match(note.msg, /alice/, "fallback notification must include caller name");
+      assert.match(note.msg, /user/, "fallback notification must include caller role");
+      assert.match(note.msg, /2\.5k/, "fallback notification must include today token usage");
+      assert.match(note.msg, /\$0\.0350/, "fallback notification must include today USD usage");
+      assert.match(note.msg, /in[- ]?flight\D*2/i, "fallback notification must include in-flight count");
+    }
+  });
+
+  await t.test("TeaAIFooterController caches 403 per (root, token) and re-probes cleanly after beginSession()", async () => {
+    let statusCalls = 0;
+    let meCalls = 0;
+    let activeAuth = {
+      root: "https://gw.example.com",
+      token: "tea_sk_scoped_user_a",
+      local: false,
+      stored: false,
+      authMode: { kind: "env", envVar: "TEA_AI_API_KEY" },
+    };
+    const footerStatuses = [];
+    const footerCtx = {
+      hasUI: true,
+      model: { provider: "tea-ai", id: "deepseek/deepseek-chat" },
+      ui: { setStatus: (_k, text) => footerStatuses.push(text) },
+    };
+    const fc = new TeaAIFooterController({
+      stdout: { columns: 120, on() {}, off() {} },
+      now: () => 10_000,
+      getFooterMode: () => "full",
+      resolveContextAuth: async () => activeAuth,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith("/v1/tea-ai/status")) {
+          statusCalls += 1;
+          return new Response(JSON.stringify({ error: "forbidden" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u.endsWith("/v1/tea-ai/me")) {
+          meCalls += 1;
+          return new Response(
+            JSON.stringify({
+              key_id: "k_user_1",
+              name: "alice",
+              role: "user",
+              in_flight: 1,
+              used: { day: { tokens: 1200, usd: 0.035 } },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    fc.beginSession(footerCtx);
+    await fc.refreshFooter(footerCtx, { force: true });
+    await fc.refreshFooter(footerCtx, { force: true });
+    await fc.refreshFooter(footerCtx, { force: true });
+
+    assert.equal(statusCalls, 1, "TeaAIFooterController must probe /v1/tea-ai/status ONLY ONCE across 3 refreshes for same (root, token)");
+    assert.equal(meCalls, 3, "TeaAIFooterController must hit /v1/tea-ai/me directly on cached 403 refreshes");
+    assert.match(footerStatuses.at(-1) ?? "", /\$0\.0350/, "footer must render /v1/tea-ai/me daily USD");
+
+    activeAuth = { ...activeAuth, token: "tea_sk_scoped_user_b" };
+    await fc.refreshFooter(footerCtx, { force: true });
+    await fc.refreshFooter(footerCtx, { force: true });
+    assert.equal(statusCalls, 2, "switching credential must re-probe /v1/tea-ai/status once for new (root, token)");
+    assert.equal(meCalls, 5);
+
+    fc.beginSession(footerCtx);
+    await fc.refreshFooter(footerCtx, { force: true });
+    assert.equal(statusCalls, 3, "beginSession() must clear cached 403 state so /v1/tea-ai/status is probed again");
+    assert.equal(meCalls, 6);
+    fc.shutdown();
+  });
+
+  await t.test("/ai status preserves warning on non-403 failure or when /v1/tea-ai/me fallback fails", async () => {
+    const runStatusWith = async (fetchImpl) => {
+      const commands = new Map();
+      registerTeaAIExtension(
+        { on() {}, registerCommand(n, o) { commands.set(n, o); }, registerProvider() {} },
+        { env: { TEA_AI_URL: "https://gw.example.com", TEA_AI_API_KEY: "tea_sk_scoped_user" }, fetchImpl },
+      );
+      const notes = [];
+      await commands.get("ai").handler("status", { ui: { notify: (msg, level) => notes.push({ msg, level }) } });
+      return notes;
+    };
+
+    let meCalledOn500 = false;
+    const notes500 = await runStatusWith(async (url) => {
+      if (String(url).endsWith("/v1/tea-ai/me")) meCalledOn500 = true;
+      return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+    });
+    assert.equal(meCalledOn500, false, "non-403 error must not fall back to /v1/tea-ai/me");
+    assert.equal(notes500.at(-1)?.level, "warning");
+    assert.match(notes500.at(-1)?.msg ?? "", /Failed to query tea-ai status.*HTTP 500/);
+
+    const notesMeFail = await runStatusWith(async (url) => {
+      if (String(url).endsWith("/v1/tea-ai/status")) return new Response("forbidden", { status: 403 });
+      return new Response("me failed", { status: 503 });
+    });
+    assert.equal(notesMeFail.at(-1)?.level, "warning");
+    assert.match(notesMeFail.at(-1)?.msg ?? "", /Failed to query tea-ai status/);
+  });
+
+  await t.test("TeaAIFooterController does not cache non-403 status failures and clears cache on shutdown()", async () => {
+    let statusCalls = 0;
+    let statusCode = 500;
+    const auth = {
+      root: "https://gw.example.com",
+      token: "tea_sk_scoped_user_c",
+      local: false,
+      stored: false,
+      authMode: { kind: "env", envVar: "TEA_AI_API_KEY" },
+    };
+    const footerCtx = {
+      hasUI: true,
+      model: { provider: "tea-ai", id: "deepseek/deepseek-chat" },
+      ui: { setStatus() {} },
+    };
+    const fc = new TeaAIFooterController({
+      stdout: { columns: 120, on() {}, off() {} },
+      now: () => 20_000,
+      getFooterMode: () => "compact",
+      resolveContextAuth: async () => auth,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/tea-ai/status")) {
+          statusCalls += 1;
+          return new Response("err", { status: statusCode });
+        }
+        return new Response(JSON.stringify({ role: "user", used: { day: { usd: 0.01 } } }), { status: 200 });
+      },
+    });
+
+    fc.beginSession(footerCtx);
+    await fc.refreshFooter(footerCtx, { force: true });
+    await fc.refreshFooter(footerCtx, { force: true });
+    assert.equal(statusCalls, 2, "non-403 status errors must not be cached");
+
+    statusCode = 403;
+    await fc.refreshFooter(footerCtx, { force: true });
+    await fc.refreshFooter(footerCtx, { force: true });
+    assert.equal(statusCalls, 3, "403 status error must be cached across subsequent refreshes");
+
+    fc.shutdown();
+    await fc.refreshFooter(footerCtx, { force: true });
+    assert.equal(statusCalls, 4, "shutdown() must clear cached 403 credential");
+    fc.shutdown();
+  });
 });

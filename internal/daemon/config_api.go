@@ -9,10 +9,39 @@ import (
 	"strings"
 
 	"github.com/futuretea/tea-ai/internal/config"
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/redact"
+	"github.com/futuretea/tea-ai/internal/store"
 )
 
-const maxConfigPutBytes = 1 << 20 // 1 MiB
+const (
+	maxConfigPutBytes      = 1 << 20 // 1 MiB
+	minManagementSecretLen = 16
+)
+
+// ValidateManagementSecret enforces minimum strength and plane-separation rules
+// on server.management_secret without ever echoing the secret value in errors.
+func ValidateManagementSecret(secret string) error {
+	if secret == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(secret)
+	if strings.HasPrefix(trimmed, store.ClientKeyPrefix) {
+		return foundation.NewError(
+			foundation.ExitSecurity,
+			foundation.CategorySecurity,
+			"server.management_secret must not start with client key prefix tea_sk_",
+		)
+	}
+	if len(trimmed) < minManagementSecretLen {
+		return foundation.NewError(
+			foundation.ExitSecurity,
+			foundation.CategorySecurity,
+			"server.management_secret must be at least 16 characters",
+		)
+	}
+	return nil
+}
 
 func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeManagement(w, r, false) {
@@ -72,7 +101,8 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeManagement(w, r, false) {
+	ok, canMutate := s.authorizeManagementWithCaps(w, r, false)
+	if !ok {
 		return
 	}
 	writeStatusJSON(w, http.StatusOK, HealthStatus{
@@ -81,8 +111,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Addr:      s.meta.Addr,
 		Version:   s.meta.Version,
 		SafeMode:  s.EffectiveSafeMode(),
+		CanMutate: canMutate,
 		StartedAt: s.meta.StartedAt,
 	})
+}
+
+func (s *Server) handleControlStatus(w http.ResponseWriter, r *http.Request) {
+	s.serveControlReadOnly(w, r, s.onControlStatus, "control status API not configured")
+}
+
+func (s *Server) handleControlUsage(w http.ResponseWriter, r *http.Request) {
+	s.serveControlReadOnly(w, r, s.onControlUsage, "control usage API not configured")
+}
+
+func (s *Server) handleControlEvents(w http.ResponseWriter, r *http.Request) {
+	s.serveControlReadOnly(w, r, s.onControlEvents, "control events API not configured")
+}
+
+func (s *Server) serveControlReadOnly(w http.ResponseWriter, r *http.Request, fn http.HandlerFunc, unconfiguredMsg string) {
+	if !s.authorizeManagement(w, r, false) {
+		return
+	}
+	if fn == nil {
+		writeStatusJSON(w, http.StatusNotImplemented, map[string]string{"error": unconfiguredMsg})
+		return
+	}
+	fn(w, r)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {

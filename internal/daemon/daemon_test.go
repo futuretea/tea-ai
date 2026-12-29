@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
 	"github.com/futuretea/tea-ai/internal/redact"
+	"github.com/futuretea/tea-ai/internal/store"
 )
 
 func TestDaemonRefusesNonLoopbackBind(t *testing.T) {
@@ -421,6 +423,377 @@ func TestStartManagedRejectsReloadTopologyChangeAndRedactsSecrets(t *testing.T) 
 	}
 	_ = evResp.Body.Close()
 	http.DefaultClient.CloseIdleConnections()
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControlObservabilityPlaneIsolationAndIPBan(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(store.DBPath(home))
+	if err != nil {
+		t.Fatalf("store.Open failed: %v", err)
+	}
+	_, clientKeySecret, err := st.CreateClientKey(store.CreateKeyInput{
+		Name: "admin-key",
+		Role: "admin",
+	})
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("CreateClientKey failed: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+
+	const mgmtSecret = "valid-managed-secret-2026"
+	cfgPath := filepath.Join(home, "config.yaml")
+	cfgYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  safe_mode: true\n  management_secret: ${TEST_SERVER_MGMT}\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "0.7.0-test",
+		Getenv: func(k string) string {
+			if k == "TEST_SERVER_MGMT" {
+				return mgmtSecret
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+	client := &http.Client{Transport: &http.Transport{}}
+	defer func() {
+		client.CloseIdleConnections()
+		_ = srv.Shutdown(context.Background())
+	}()
+
+	pubBase := "http://" + srv.ListenAddr()
+
+	doReq := func(method, url, bearer string, body io.Reader) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, url, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read %s %s body: %v", method, url, readErr)
+		}
+		return resp, raw
+	}
+
+	t.Run("management secret accesses control observability endpoints", func(t *testing.T) {
+		resp, raw := doReq(http.MethodGet, pubBase+"/_internal/status", mgmtSecret, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /_internal/status status = %d, want 200 (body=%s)", resp.StatusCode, string(raw))
+		}
+		var snap struct {
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &snap); err != nil || snap.Status != "ok" {
+			t.Fatalf("GET /_internal/status payload = %q (err=%v), want status=ok", string(raw), err)
+		}
+
+		usageResp, usageRaw := doReq(http.MethodGet, pubBase+"/_internal/usage?range=24h", mgmtSecret, nil)
+		if usageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /_internal/usage status = %d, want 200 (body=%s)", usageResp.StatusCode, string(usageRaw))
+		}
+		var rep store.UsageReport
+		if err := json.Unmarshal(usageRaw, &rep); err != nil || rep.Range != "24h" {
+			t.Fatalf("GET /_internal/usage payload = %q (err=%v), want range=24h", string(usageRaw), err)
+		}
+
+		evCtx, evCancel := context.WithCancel(context.Background())
+		defer evCancel()
+		evReq, err := http.NewRequestWithContext(evCtx, http.MethodGet, pubBase+"/_internal/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evReq.Header.Set("Authorization", "Bearer "+mgmtSecret)
+		evResp, err := client.Do(evReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if evResp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(evResp.Body)
+			_ = evResp.Body.Close()
+			t.Fatalf("GET /_internal/events status = %d, want 200 (body=%s)", evResp.StatusCode, string(body))
+		}
+		if got := evResp.Header.Get("X-Accel-Buffering"); got != "no" {
+			evCancel()
+			_ = evResp.Body.Close()
+			t.Fatalf("GET /_internal/events X-Accel-Buffering = %q, want no", got)
+		}
+		firstLine, lineErr := bufio.NewReader(evResp.Body).ReadString('\n')
+		evCancel()
+		_ = evResp.Body.Close()
+		if lineErr != nil || !strings.Contains(firstLine, "event: snapshot") {
+			t.Fatalf("GET /_internal/events first line = %q (err=%v), want event: snapshot", firstLine, lineErr)
+		}
+	})
+
+	t.Run("management secret blocked on mutations in safe_mode, v1 endpoints, and query auth", func(t *testing.T) {
+		reloadResp, reloadRaw := doReq(http.MethodPost, pubBase+"/_internal/reload", mgmtSecret, nil)
+		if reloadResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST /_internal/reload in safe_mode = %d, want 403 (body=%s)", reloadResp.StatusCode, string(reloadRaw))
+		}
+
+		v1StatusResp, v1StatusRaw := doReq(http.MethodGet, pubBase+"/v1/tea-ai/status", mgmtSecret, nil)
+		if v1StatusResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GET /v1/tea-ai/status with mgmt secret = %d, want 401 (body=%s)", v1StatusResp.StatusCode, string(v1StatusRaw))
+		}
+
+		chatResp, chatRaw := doReq(http.MethodPost, pubBase+"/v1/chat/completions", mgmtSecret, strings.NewReader(`{"model":"oa/gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+		if chatResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("POST /v1/chat/completions with mgmt secret = %d, want 401 (body=%s)", chatResp.StatusCode, string(chatRaw))
+		}
+
+		queryResp, queryRaw := doReq(http.MethodGet, pubBase+"/_internal/status?key="+mgmtSecret, "", nil)
+		if queryResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GET /_internal/status?key=<mgmt> without Authorization = %d, want 401 (body=%s)", queryResp.StatusCode, string(queryRaw))
+		}
+	})
+
+	t.Run("client key rejected and IP banned on control plane", func(t *testing.T) {
+		// Clear any single failure recorded by the query-param auth rejection check above.
+		resetResp, resetRaw := doReq(http.MethodGet, pubBase+"/_internal/health", mgmtSecret, nil)
+		if resetResp.StatusCode != http.StatusOK {
+			t.Fatalf("reset GET /_internal/health = %d, want 200 (body=%s)", resetResp.StatusCode, string(resetRaw))
+		}
+
+		for i := range 5 {
+			resp, raw := doReq(http.MethodGet, pubBase+"/_internal/status", clientKeySecret, nil)
+			if i < 4 && resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("tea_sk_* attempt %d GET /_internal/status = %d, want 401 (body=%s)", i+1, resp.StatusCode, string(raw))
+			}
+			if i == 4 && (resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "") {
+				t.Fatalf("tea_sk_* 5th attempt GET /_internal/status = %d Retry-After=%q, want 429 with Retry-After (body=%s)", resp.StatusCode, resp.Header.Get("Retry-After"), string(raw))
+			}
+		}
+	})
+}
+
+func TestReloadAndConfigPutRejectWeakOrPrefixedManagementSecretPreservingActiveState(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	const (
+		validSecret  = "valid-managed-secret-2026"
+		weakSecret   = "short-12-chr"
+		wsSecret     = "   "
+		prefixSecret = "tea_sk_aaaaaaaaaaaaaaaa"
+	)
+	env := map[string]string{
+		"TEST_SERVER_MGMT": validSecret,
+		"TEST_WEAK_MGMT":   weakSecret,
+		"TEST_WS_MGMT":     wsSecret,
+		"TEST_PREFIX_MGMT": prefixSecret,
+	}
+	initYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  management_secret: ${TEST_SERVER_MGMT}\n"
+	if err := os.WriteFile(cfgPath, []byte(initYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "0.7.0-test",
+		Getenv:     func(k string) string { return env[k] },
+	})
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+	client := &http.Client{Transport: &http.Transport{}}
+	defer func() {
+		client.CloseIdleConnections()
+		_ = srv.Shutdown(context.Background())
+	}()
+
+	ctrlBase := "http://" + srv.Meta().Addr
+	pubBase := "http://" + srv.ListenAddr()
+
+	getReq, err := http.NewRequest(http.MethodGet, ctrlBase+"/_internal/config", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+	getResp, err := client.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /_internal/config status = %d, want 200", getResp.StatusCode)
+	}
+	etag := getResp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatalf("GET /_internal/config returned empty ETag")
+	}
+
+	assertOriginalMgmtStillValid := func(t *testing.T) {
+		t.Helper()
+		hReq, err := http.NewRequest(http.MethodGet, pubBase+"/_internal/health", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hReq.Header.Set("Authorization", "Bearer "+validSecret)
+		hResp, err := client.Do(hReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hRaw, _ := io.ReadAll(hResp.Body)
+		_ = hResp.Body.Close()
+		if hResp.StatusCode != http.StatusOK {
+			t.Fatalf("original management_secret rejected on GET /_internal/health: status=%d (body=%s)", hResp.StatusCode, string(hRaw))
+		}
+	}
+
+	cases := []struct {
+		name   string
+		envRef string
+		secret string
+	}{
+		{name: "12-char weak secret", envRef: "${TEST_WEAK_MGMT}", secret: weakSecret},
+		{name: "whitespace-only secret", envRef: "${TEST_WS_MGMT}", secret: wsSecret},
+		{name: "client-prefixed secret", envRef: "${TEST_PREFIX_MGMT}", secret: prefixSecret},
+	}
+
+	for _, tc := range cases {
+		t.Run("PUT "+tc.name, func(t *testing.T) {
+			badYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  management_secret: " + tc.envRef + "\n"
+			putReq, err := http.NewRequest(http.MethodPut, ctrlBase+"/_internal/config", strings.NewReader(badYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			putReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+			putReq.Header.Set("If-Match", etag)
+			putResp, err := client.Do(putReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putRaw, _ := io.ReadAll(putResp.Body)
+			_ = putResp.Body.Close()
+			if putResp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("PUT /_internal/config with %s status = %d, want 400 (body=%s)", tc.name, putResp.StatusCode, string(putRaw))
+			}
+			if strings.Contains(string(putRaw), tc.secret) {
+				t.Fatalf("PUT /_internal/config error body echoed secret for %s: %q", tc.name, string(putRaw))
+			}
+			assertOriginalMgmtStillValid(t)
+		})
+	}
+
+	t.Run("reload from disk rejects weak secret preserving active state", func(t *testing.T) {
+		badYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  management_secret: ${TEST_WEAK_MGMT}\n"
+		if err := os.WriteFile(cfgPath, []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reloadReq, err := http.NewRequest(http.MethodPost, ctrlBase+"/_internal/reload", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadReq.Header.Set("Authorization", "Bearer "+srv.Meta().Token)
+		reloadResp, err := client.Do(reloadReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloadRaw, _ := io.ReadAll(reloadResp.Body)
+		_ = reloadResp.Body.Close()
+		if reloadResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /_internal/reload with weak secret status = %d, want 400 (body=%s)", reloadResp.StatusCode, string(reloadRaw))
+		}
+		assertOriginalMgmtStillValid(t)
+	})
+}
+
+func TestControlEventsSSECleanShutdownNoGoroutineLeak(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	const mgmtSecret = "valid-managed-secret-2026"
+	cfgYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  safe_mode: true\n  management_secret: ${TEST_SERVER_MGMT}\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "0.7.0-test",
+		Getenv: func(k string) string {
+			if k == "TEST_SERVER_MGMT" {
+				return mgmtSecret
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartManaged failed: %v", err)
+	}
+
+	client := &http.Client{Transport: &http.Transport{}}
+	shutDown := false
+	defer func() {
+		client.CloseIdleConnections()
+		if !shutDown {
+			_ = srv.Shutdown(context.Background())
+		}
+	}()
+
+	evReq, err := http.NewRequest(http.MethodGet, "http://"+srv.ListenAddr()+"/_internal/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evReq.Header.Set("Authorization", "Bearer "+mgmtSecret)
+	evResp, err := client.Do(evReq)
+	if err != nil {
+		t.Fatalf("GET /_internal/events failed: %v", err)
+	}
+	defer func() { _ = evResp.Body.Close() }()
+	if evResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(evResp.Body)
+		t.Fatalf("GET /_internal/events status = %d, want 200 (body=%s)", evResp.StatusCode, string(body))
+	}
+
+	evReader := bufio.NewReader(evResp.Body)
+	firstLine, err := evReader.ReadString('\n')
+	if err != nil || !strings.Contains(firstLine, "event: snapshot") {
+		t.Fatalf("unexpected first SSE line: %q (err=%v)", firstLine, err)
+	}
+
+	// Close any idle pooled sockets while keeping the active SSE stream open.
+	client.CloseIdleConnections()
+
+	start := time.Now()
+	shutDown = true
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("Shutdown with open /_internal/events SSE took %v, want < 2s", elapsed)
+	}
+	if _, err := io.ReadAll(evReader); err != nil {
+		t.Fatalf("expected /_internal/events stream to reach clean EOF after Shutdown, got err=%v", err)
+	}
+	_ = evResp.Body.Close()
+	client.CloseIdleConnections()
 	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
 		t.Fatal(err)
 	}

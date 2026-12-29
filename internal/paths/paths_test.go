@@ -54,6 +54,30 @@ func TestScrubSensitiveEnvRemovesVaultSecrets(t *testing.T) {
 	}
 }
 
+func TestScrubSensitiveEnvStripsClientManagementSecretOnly(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"TEA_AI_MANAGEMENT_SECRET=client-mgmt-secret-upper",
+		"tea_ai_management_secret=client-mgmt-secret-lower",
+		"TEA_AI_SERVER_MANAGEMENT_SECRET=server-mgmt-secret-keep",
+	}
+	out := paths.ScrubSensitiveEnv(in)
+	joined := strings.Join(out, "\n")
+	for _, forbidden := range []string{
+		"TEA_AI_MANAGEMENT_SECRET=",
+		"tea_ai_management_secret=",
+		"client-mgmt-secret-upper",
+		"client-mgmt-secret-lower",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("ScrubSensitiveEnv leaked %q in %v", forbidden, out)
+		}
+	}
+	if !strings.Contains(joined, "TEA_AI_SERVER_MANAGEMENT_SECRET=server-mgmt-secret-keep") {
+		t.Fatalf("ScrubSensitiveEnv dropped TEA_AI_SERVER_MANAGEMENT_SECRET: %v", out)
+	}
+}
+
 func TestAtomicWriteRejectsSymlinkAndPartialFailure(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "sub", "secret.dat")
