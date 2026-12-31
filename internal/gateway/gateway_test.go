@@ -3301,3 +3301,115 @@ func TestQuotaGuardLastSlotRaceCountTokensExclusionAndWSFailoverError(t *testing
 		t.Fatalf("ws concurrent last-slot race = ok:%d quota:%d, want 1,%d", wsOK, wsQuota, wsConc-1)
 	}
 }
+
+func TestGatewayAuthHintsAndRejectCallback(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	roKey, roSecret, err := st.CreateClientKey(store.CreateKeyInput{Name: "ro", Role: "readonly"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userKey, userSecret, err := st.CreateClientKey(store.CreateKeyInput{
+		Name:          "scoped",
+		Role:          "user",
+		AllowedModels: []string{"openai/*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var rejects []gateway.AuthRejectEvent
+	onReject := func(ev gateway.AuthRejectEvent) {
+		mu.Lock()
+		rejects = append(rejects, ev)
+		mu.Unlock()
+	}
+
+	localCfg := config.DefaultConfig()
+	localHandler := gateway.NewHandler(gateway.Options{
+		Snapshot:     config.NewSnapshot(localCfg),
+		Store:        st,
+		AuthToken:    "local-secret-tok",
+		OnAuthReject: onReject,
+	})
+	defer func() { _ = localHandler.Close() }()
+
+	// 1. Local loopback 401 includes CLI setup hint and emits OnAuthReject without query secrets.
+	req401 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions?key=bad-query-secret-123", strings.NewReader(`{}`))
+	req401.RemoteAddr = "127.0.0.1:54321"
+	req401 = req401.WithContext(foundation.WithRequestID(req401.Context(), "req-local-401"))
+	rec401 := httptest.NewRecorder()
+	localHandler.ServeHTTP(rec401, req401)
+	if rec401.Code != http.StatusUnauthorized || !strings.Contains(rec401.Body.String(), "tea-ai key create") {
+		t.Fatalf("local 401 = %d body=%s, want local hint", rec401.Code, rec401.Body.String())
+	}
+
+	// 2. Readonly key 403 on generation, user key 403 on model_not_allowed & status.
+	reqRO := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-5"}`))
+	reqRO.Header.Set("Authorization", "Bearer "+roSecret)
+	reqRO = reqRO.WithContext(foundation.WithRequestID(reqRO.Context(), "req-ro-403"))
+	recRO := httptest.NewRecorder()
+	localHandler.ServeHTTP(recRO, reqRO)
+	if recRO.Code != http.StatusForbidden {
+		t.Fatalf("readonly generate = %d, want 403", recRO.Code)
+	}
+
+	reqModel := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-chat"}`))
+	reqModel.Header.Set("Authorization", "Bearer "+userSecret)
+	reqModel = reqModel.WithContext(foundation.WithRequestID(reqModel.Context(), "req-model-403"))
+	recModel := httptest.NewRecorder()
+	localHandler.ServeHTTP(recModel, reqModel)
+	if recModel.Code != http.StatusForbidden {
+		t.Fatalf("disallowed model = %d, want 403", recModel.Code)
+	}
+
+	reqStatus := httptest.NewRequest(http.MethodGet, "/v1/tea-ai/status", nil)
+	reqStatus.Header.Set("Authorization", "Bearer "+userSecret)
+	reqStatus = reqStatus.WithContext(foundation.WithRequestID(reqStatus.Context(), "req-status-403"))
+	recStatus := httptest.NewRecorder()
+	localHandler.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusForbidden {
+		t.Fatalf("user status = %d, want 403", recStatus.Code)
+	}
+
+	mu.Lock()
+	got := append([]gateway.AuthRejectEvent(nil), rejects...)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("expected 4 reject events, got %+v", got)
+	}
+	if got[0].RequestID != "req-local-401" || got[0].Path != "/v1/chat/completions" || strings.Contains(got[0].Path, "bad-query-secret-123") {
+		t.Fatalf("unexpected 401 reject event: %+v", got[0])
+	}
+	if got[1].ClientKeyID != roKey.ID || got[1].Reason != "readonly_generate_forbidden" {
+		t.Fatalf("unexpected ro 403 event: %+v", got[1])
+	}
+	if got[2].ClientKeyID != userKey.ID || got[2].Reason != "model_not_allowed" {
+		t.Fatalf("unexpected model 403 event: %+v", got[2])
+	}
+	if got[3].ClientKeyID != userKey.ID || got[3].Reason != "role_status_forbidden" {
+		t.Fatalf("unexpected status 403 event: %+v", got[3])
+	}
+
+	// 3. Remote mode must NOT expose local CLI hint on 401 even for loopback peer (reverse proxy).
+	remoteCfg := config.DefaultConfig()
+	remoteCfg.Server.AllowRemote = true
+	remoteHandler := gateway.NewHandler(gateway.Options{
+		Snapshot: config.NewSnapshot(remoteCfg),
+		Store:    st,
+	})
+	defer func() { _ = remoteHandler.Close() }()
+
+	reqRemote := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	reqRemote.RemoteAddr = "127.0.0.1:54321"
+	recRemote := httptest.NewRecorder()
+	remoteHandler.ServeHTTP(recRemote, reqRemote)
+	if recRemote.Code != http.StatusUnauthorized || strings.Contains(recRemote.Body.String(), "tea-ai key create") {
+		t.Fatalf("remote 401 leaked local hint: code=%d body=%s", recRemote.Code, recRemote.Body.String())
+	}
+}

@@ -89,6 +89,20 @@ func (m *managedLogger) LogGatewayEvent(ev gateway.TelemetryEvent) {
 	}
 }
 
+func (m *managedLogger) LogGatewayReject(ev gateway.AuthRejectEvent) {
+	if m == nil || m.logger == nil {
+		return
+	}
+	m.logger.Warn("gateway request rejected",
+		"request_id", ev.RequestID,
+		"method", ev.Method,
+		"path", ev.Path,
+		"status_code", ev.StatusCode,
+		"reason", ev.Reason,
+		"client_key_id", ev.ClientKeyID,
+	)
+}
+
 // requestIDMiddleware assigns a server-generated X-Request-Id header and
 // context value WITHOUT wrapping http.ResponseWriter so SSE Flusher and
 // WebSocket Hijacker remain natively intact.

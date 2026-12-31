@@ -269,8 +269,27 @@ func validateAuthHeaderMode(id, mode string) error {
 }
 
 func validateProviderEndpoints(id string, p ProviderConfig, hasNoneKey bool) error {
-	for _, trimmed := range p.Endpoints.All() {
-		if err := validateEndpointURL(id, trimmed); err != nil {
+	ep := p.Endpoints
+	entries := []struct {
+		field    string
+		raw      string
+		suffixes []string
+	}{
+		{field: "chat", raw: ep.Chat, suffixes: []string{"/chat/completions"}},
+		{field: "responses", raw: ep.Responses, suffixes: []string{"/responses"}},
+		{field: "anthropic", raw: ep.Anthropic, suffixes: []string{"/messages", "/messages/count_tokens"}},
+		{field: "gemini", raw: ep.Gemini},
+	}
+	for _, entry := range entries {
+		trimmed := strings.TrimSpace(entry.raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := validateEndpointURL(id, trimmed)
+		if err != nil {
+			return err
+		}
+		if err := validateEndpointBasePath(id, entry.field, u, entry.suffixes); err != nil {
 			return err
 		}
 		if hasNoneKey && !IsLoopbackEndpoint(trimmed) && !p.AllowUnauthenticatedRemote {
@@ -284,23 +303,37 @@ func validateProviderEndpoints(id string, p ProviderConfig, hasNoneKey bool) err
 	return nil
 }
 
-func validateEndpointURL(id, raw string) error {
-	if strings.Contains(raw, "@") {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid endpoint URL", id))
-	}
-	if u.User != nil {
-		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
-	}
-	for qk := range u.Query() {
-		if strings.EqualFold(qk, "key") {
-			return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed query credential ?key=", id))
+func validateEndpointBasePath(id, field string, u *url.URL, forbiddenSuffixes []string) error {
+	cleanPath := strings.TrimRight(strings.ToLower(u.Path), "/")
+	for _, suffix := range forbiddenSuffixes {
+		if strings.HasSuffix(cleanPath, suffix) {
+			return foundation.NewError(
+				foundation.ExitUsage,
+				foundation.CategoryConfig,
+				fmt.Sprintf("provider %q endpoints.%s must be a base URL without trailing %q", id, field, suffix),
+			).WithHint(fmt.Sprintf("Pass the base URL (e.g. ending in /v1); tea-ai appends %s automatically.", suffix))
 		}
 	}
 	return nil
+}
+
+func validateEndpointURL(id, raw string) (*url.URL, error) {
+	if strings.Contains(raw, "@") {
+		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, foundation.NewError(foundation.ExitUsage, foundation.CategoryConfig, fmt.Sprintf("provider %q has invalid endpoint URL", id))
+	}
+	if u.User != nil {
+		return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed credentials", id))
+	}
+	for qk := range u.Query() {
+		if strings.EqualFold(qk, "key") {
+			return nil, foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("provider %q endpoint URL must not embed query credential ?key=", id))
+		}
+	}
+	return u, nil
 }
 
 var forbiddenConfigHeaders = map[string]struct{}{

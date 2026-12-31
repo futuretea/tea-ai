@@ -19,7 +19,7 @@
         <option value="management" selected>Local / Management</option>
         <option value="client">Client Key (tea_sk_)</option>
       </select>
-      <input id="token-input" type="password" placeholder="Daemon token or management secret" autocomplete="off" />
+      <input id="token-input" type="password" placeholder="Token from ~/.tea-ai/daemon.json or management_secret" autocomplete="off" />
       <button type="submit">Connect</button>
       <button id="btn-disconnect" type="button" class="secondary">Disconnect</button>
     </form>
@@ -81,7 +81,7 @@
           <button id="btn-config-save" type="button">Save YAML</button>
         </div>
       </div>
-      <textarea id="config-editor" rows="14" spellcheck="false" placeholder="Connect with local daemon token or management secret to view/edit config.yaml"></textarea>
+      <textarea id="config-editor" rows="14" spellcheck="false" placeholder="Connect with local daemon.json token (in allow_remote mode, open /ui/ on the loopback addr in daemon.json) or remote management_secret to view/edit config.yaml"></textarea>
     </section>
   </main>
 

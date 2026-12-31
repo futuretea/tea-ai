@@ -7,13 +7,25 @@ import (
 	"io"
 	"strings"
 
+	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
+const providerKeyHelpUsage = `tea-ai provider key <add|list|remove> <provider> [flags]
+
+Subcommands:
+  add <provider> <key_id>     Add or update a key slot in a provider pool
+  list <provider>             List effective key slots for a provider
+  remove <provider> <key_id>  Remove a key slot and clean up unused vault secret`
+
 func runProviderKey(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if len(args) == 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key <add|list|remove> <provider> ...")
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key <add|list|remove> <provider> ...").
+			WithHint("Run `tea-ai provider key --help` for subcommand details.")
+	}
+	if isHelpArg(args[0]) {
+		return printSubcommandHelp(ioCfg.Stdout, providerKeyHelpUsage, nil, "  printf '%s\\n' \"$BACKUP_KEY\" | tea-ai provider key add deepseek backup --api-key-stdin --weight 2\n  tea-ai provider key list deepseek")
 	}
 	switch args[0] {
 	case "add":
@@ -23,7 +35,8 @@ func runProviderKey(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	case "remove", "rm":
 		return runProviderKeyRemove(ctx, args[1:], jsonMode, ioCfg)
 	default:
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown provider key subcommand %q", args[0]))
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown provider key subcommand %q", args[0])).
+			WithHint("Run `tea-ai provider key --help` to see available subcommands.")
 	}
 }
 
@@ -32,6 +45,7 @@ type providerKeyAddOpts struct {
 	keyID          string
 	apiKeyStdin    bool
 	apiKeyEnv      string
+	apiKeyEnvSet   bool
 	noAuth         bool
 	weight         int
 	prioritySet    bool
@@ -56,20 +70,13 @@ type providerKeyAddOpts struct {
 	tlsFingerprint string
 }
 
-func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
-	if len(args) < 2 || strings.HasPrefix(args[0], "-") || strings.HasPrefix(args[1], "-") {
-		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env VAR|--no-auth] [--weight N] [--priority N] [--proxy-url URL] [--tls-fingerprint P] [--max-concurrency N] [--max-rpm N] [--min-interval-ms MS] [--max-5h-requests N] [--max-rpd N] [--max-day-tokens N]")
-	}
-	opts := providerKeyAddOpts{
-		providerID: strings.ToLower(strings.TrimSpace(args[0])),
-		keyID:      strings.ToLower(strings.TrimSpace(args[1])),
-	}
+func newProviderKeyAddFlagSet(opts *providerKeyAddOpts) *flag.FlagSet {
 	fs := flag.NewFlagSet("provider key add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&opts.apiKeyStdin, "api-key-stdin", false, "read API key from stdin and store encrypted in vault")
-	fs.StringVar(&opts.apiKeyEnv, "api-key-env", "", "reference an environment variable name (stores ${VAR})")
+	fs.StringVar(&opts.apiKeyEnv, "api-key-env", "", "environment variable name without '$' (stores ${ENV_NAME})")
 	fs.BoolVar(&opts.noAuth, "no-auth", false, "configure api_key: none")
-	fs.IntVar(&opts.weight, "weight", 0, "smooth WRR weight (default 1)")
+	fs.IntVar(&opts.weight, "weight", 0, "smooth WRR weight (default 1; used by strategy=weight)")
 	fs.IntVar(&opts.priority, "priority", 0, "override provider priority tier")
 	fs.StringVar(&opts.proxyURL, "proxy-url", "", "override provider proxy_url (or 'direct')")
 	fs.StringVar(&opts.tlsFingerprint, "tls-fingerprint", "", "override provider tls_fingerprint (chrome|firefox|safari|ios|edge|random|none)")
@@ -80,15 +87,40 @@ func parseProviderKeyAddArgs(args []string) (providerKeyAddOpts, error) {
 	fs.IntVar(&opts.max5hRequests, "max-5h-requests", 0, "override provider max_5h_requests (0 disables)")
 	fs.IntVar(&opts.maxRPD, "max-rpd", 0, "override provider max_rpd (0 disables)")
 	fs.Int64Var(&opts.maxDayTokens, "max-day-tokens", 0, "override provider max_day_tokens (0 disables)")
-	if err := fs.Parse(args[2:]); err != nil {
-		return providerKeyAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	return fs
+}
+
+func parseProviderKeyAddArgs(args []string, out io.Writer) (providerKeyAddOpts, bool, error) {
+	const usage = "tea-ai provider key add <provider> <key_id> [--api-key-stdin|--api-key-env <ENV_NAME>|--no-auth] [flags]"
+	const examples = "  printf '%s\\n' \"$BACKUP_KEY\" | tea-ai provider key add deepseek backup --api-key-stdin --weight 2\n  tea-ai provider key add deepseek backup --api-key-env DEEPSEEK_BACKUP_KEY"
+	var opts providerKeyAddOpts
+	fs := newProviderKeyAddFlagSet(&opts)
+	if hasLeadingHelpFlag(args, 2) {
+		return opts, true, printSubcommandHelp(out, usage, fs, examples)
+	}
+	if len(args) < 2 || strings.HasPrefix(args[0], "-") || strings.HasPrefix(args[1], "-") {
+		return opts, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: "+usage)
+	}
+	opts.providerID = strings.ToLower(strings.TrimSpace(args[0]))
+	opts.keyID = strings.ToLower(strings.TrimSpace(args[1]))
+	if shown, err := parseFlagSet(fs, args[2:], usage, examples, out); err != nil || shown {
+		return opts, shown, err
+	}
+	if fs.NArg() > 0 {
+		return opts, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected trailing arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	fs.Visit(func(f *flag.Flag) { markVisitedProviderKeyFlag(&opts, f.Name) })
-	return opts, nil
+	envName, err := validateKeySourceFlags(opts.apiKeyStdin, opts.apiKeyEnvSet, opts.apiKeyEnv, opts.noAuth)
+	if err != nil {
+		return opts, false, err
+	}
+	opts.apiKeyEnv = envName
+	return opts, false, nil
 }
 
 func markVisitedProviderKeyFlag(opts *providerKeyAddOpts, name string) {
 	visited := map[string]*bool{
+		"api-key-env":     &opts.apiKeyEnvSet,
 		"priority":        &opts.prioritySet,
 		"proxy-url":       &opts.proxySet,
 		"tls-fingerprint": &opts.tlsFPSet,
@@ -106,8 +138,8 @@ func markVisitedProviderKeyFlag(opts *providerKeyAddOpts, name string) {
 }
 
 func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
-	opts, err := parseProviderKeyAddArgs(args)
-	if err != nil {
+	opts, shown, err := parseProviderKeyAddArgs(args, ioCfg.Stdout)
+	if err != nil || shown {
 		return err
 	}
 	home, cfgPath, err := resolveHomeAndConfig(ioCfg)
@@ -148,14 +180,17 @@ func runProviderKeyAdd(ctx context.Context, args []string, jsonMode bool, ioCfg 
 	}); err != nil {
 		return err
 	}
+	return emitProviderKeyAddResult(ioCfg, jsonMode, opts, slot.APIKey)
+}
+
+func emitProviderKeyAddResult(ioCfg IO, jsonMode bool, opts providerKeyAddOpts, keyRef string) error {
 	if jsonMode {
-		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{
-			"provider": opts.providerID,
-			"key_id":   opts.keyID,
-			"api_key":  slot.APIKey,
-		})
+		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{"provider": opts.providerID, "key_id": opts.keyID, "api_key": keyRef})
 	}
-	_, err = fmt.Fprintf(ioCfg.Stdout, "Added key %s/%s (%s)\n", opts.providerID, opts.keyID, slot.APIKey)
+	_, err := fmt.Fprintf(ioCfg.Stdout, "Added key %s/%s (%s)\n", opts.providerID, opts.keyID, keyRef)
+	if err == nil && opts.apiKeyEnv != "" && strings.TrimSpace(ioCfg.Getenv(opts.apiKeyEnv)) == "" {
+		_, err = fmt.Fprintf(ioCfg.Stdout, "  note: environment variable %s is not set in this shell; export it before starting or restarting the daemon\n", opts.apiKeyEnv)
+	}
 	return err
 }
 
@@ -194,6 +229,9 @@ func upsertKeySlot(slots []config.KeyAccountConfig, slot config.KeyAccountConfig
 }
 
 func runProviderKeyList(args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai provider key list <provider> [--json]", nil, "  tea-ai provider key list deepseek")
+	}
 	if len(args) != 1 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key list <provider>")
 	}
@@ -224,6 +262,9 @@ func runProviderKeyList(args []string, jsonMode bool, ioCfg IO) error {
 }
 
 func runProviderKeyRemove(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai provider key remove <provider> <key_id> [--json]", nil, "  tea-ai provider key remove deepseek backup")
+	}
 	if len(args) != 2 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider key remove <provider> <key_id>")
 	}
@@ -277,4 +318,80 @@ func removeKeySlot(slots []config.KeyAccountConfig, keyID string) ([]config.KeyA
 		kept = append(kept, k)
 	}
 	return kept, removedRef, found
+}
+
+func runProviderPresets(args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai provider presets [--json]", nil, "  tea-ai provider presets\n  tea-ai provider presets --json")
+	}
+	if len(args) > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
+	presets := config.ListPresets()
+	if jsonMode {
+		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{"presets": presets})
+	}
+	for _, p := range presets {
+		native := strings.Join(catalog.NativeEndpointsFor(p.Endpoints), ",")
+		extra := ""
+		if p.MaxConcurrency > 0 || p.AccountsAtOnce > 0 || p.MinIntervalMs > 0 {
+			extra = fmt.Sprintf(" defaults(max_concurrency=%d,accounts_at_once=%d,min_interval_ms=%d)", p.MaxConcurrency, p.AccountsAtOnce, p.MinIntervalMs)
+		}
+		if _, err := fmt.Fprintf(ioCfg.Stdout, "%-14s %-28s endpoints=%-24s url=%s%s\n", p.ID, p.Name, native, primaryEndpointURL(p.Endpoints), extra); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func formatProviderGuardrails(p config.ProviderConfig) string {
+	var parts []string
+	if p.MaxConcurrency > 0 {
+		parts = append(parts, fmt.Sprintf("max_concurrency=%d", p.MaxConcurrency))
+	}
+	if p.MaxRPM > 0 {
+		parts = append(parts, fmt.Sprintf("max_rpm=%d", p.MaxRPM))
+	}
+	if p.AccountsAtOnce > 0 {
+		parts = append(parts, fmt.Sprintf("accounts_at_once=%d", p.AccountsAtOnce))
+	}
+	if p.MinIntervalMs > 0 {
+		parts = append(parts, fmt.Sprintf("min_interval_ms=%d", p.MinIntervalMs))
+	}
+	if p.Max5hRequests > 0 {
+		parts = append(parts, fmt.Sprintf("max_5h_requests=%d", p.Max5hRequests))
+	}
+	if p.MaxRPD > 0 {
+		parts = append(parts, fmt.Sprintf("max_rpd=%d", p.MaxRPD))
+	}
+	if p.MaxDayTokens > 0 {
+		parts = append(parts, fmt.Sprintf("max_day_tokens=%d", p.MaxDayTokens))
+	}
+	if p.TLSFingerprint != "" {
+		parts = append(parts, "tls_fingerprint="+p.TLSFingerprint)
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatProviderListExtras(preset string, ep config.EndpointsConfig) string {
+	var parts []string
+	if preset != "" {
+		parts = append(parts, "preset="+preset)
+	}
+	if u := primaryEndpointURL(ep); u != "" {
+		parts = append(parts, "url="+u)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " " + strings.Join(parts, " ")
+}
+
+func primaryEndpointURL(ep config.EndpointsConfig) string {
+	for _, u := range []string{ep.Chat, ep.Responses, ep.Anthropic, ep.Gemini} {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

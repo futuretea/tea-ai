@@ -959,3 +959,110 @@ func TestManagedDaemonRequestIDRedactedLogsAutoReloadErrorIPBanAndPrune(t *testi
 		t.Fatalf("lifetime total after daemon startup prune = (%+v, %v), want 777", wt, err)
 	}
 }
+
+func TestDaemonLogsAuthRejectionsWithRequestID(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.yaml")
+	const mgmtSecret = "remote-mgmt-secret-safe-mode-12345"
+
+	cfgYAML := "version: 1\nserver:\n  listen: 127.0.0.1:0\n  allow_remote: true\n  safe_mode: true\n  management_secret: ${TEA_AI_TEST_MGMT_REJECT}\n"
+	if err := paths.AtomicWriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(store.DBPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, userSecret, err := st.CreateClientKey(store.CreateKeyInput{Name: "u1", Role: "user"})
+	if err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	baseline := runtime.NumGoroutine()
+	srv, err := daemon.StartManaged(context.Background(), daemon.ManagedOptions{
+		HomeDir:    home,
+		ConfigPath: cfgPath,
+		Version:    "test-reject-log",
+		Getenv: func(k string) string {
+			if k == "TEA_AI_TEST_MGMT_REJECT" {
+				return mgmtSecret
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartManaged: %v", err)
+	}
+	shutDown := false
+	defer func() {
+		if !shutDown {
+			_ = srv.Shutdown(context.Background())
+		}
+	}()
+
+	client := foundation.DefaultOutboundHTTPClient(5 * time.Second)
+	defer client.CloseIdleConnections()
+	baseURL := "http://" + srv.ListenAddr()
+
+	doReq := func(method, path, auth string, wantStatus int) string {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+path, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", "Bearer "+auth)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s %s status=%d, want %d", method, path, resp.StatusCode, wantStatus)
+		}
+		rid := resp.Header.Get("X-Request-Id")
+		if rid == "" {
+			t.Fatalf("%s %s missing X-Request-Id header", method, path)
+		}
+		return rid
+	}
+
+	const querySecret = "sk-query-should-never-log-999999"
+	ridGW401 := doReq(http.MethodPost, "/v1/chat/completions?key="+querySecret, "", http.StatusUnauthorized)
+	ridGW403 := doReq(http.MethodGet, "/v1/tea-ai/status", userSecret, http.StatusForbidden)
+	ridMgmt401 := doReq(http.MethodGet, "/_internal/status", "wrong-secret-never-log", http.StatusUnauthorized)
+	ridMgmt403 := doReq(http.MethodPost, "/_internal/reload", mgmtSecret, http.StatusForbidden)
+
+	client.CloseIdleConnections()
+	shutDown = true
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := foundation.WaitGoroutineLeak(baseline+2, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	rawLog, err := os.ReadFile(paths.LogPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	for _, want := range []string{
+		ridGW401, ridGW403, ridMgmt401, ridMgmt403,
+		"gateway request rejected",
+		"management auth rejected",
+		"management mutation blocked by safe_mode",
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("daemon.log missing %q:\n%s", want, logText)
+		}
+	}
+	for _, forbidden := range []string{querySecret, userSecret, mgmtSecret, "wrong-secret-never-log"} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("daemon.log leaked secret %q:\n%s", forbidden, logText)
+		}
+	}
+}

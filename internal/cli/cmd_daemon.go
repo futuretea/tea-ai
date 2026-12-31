@@ -14,34 +14,54 @@ import (
 	"github.com/futuretea/tea-ai/internal/vault"
 )
 
+const daemonHelpUsage = `tea-ai daemon <start|stop|restart|reload|status|logs> [flags]
+
+Subcommands:
+  start     Start the background gateway daemon (idempotent if already running)
+  stop      Stop the running daemon cleanly
+  restart   Stop and restart the daemon (required for listen/allow_remote/env changes)
+  reload    Trigger an immediate config.yaml hot-reload
+  status    Show daemon running state, PID, listen address, and version
+  logs      Read or follow redacted JSONL daemon logs`
+
 func runDaemon(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if len(args) == 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai daemon <start|stop|restart|reload|status|logs>")
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai daemon <start|stop|restart|reload|status|logs>").
+			WithHint("Run `tea-ai daemon --help` for subcommand details.")
+	}
+	if isHelpArg(args[0]) {
+		return printSubcommandHelp(ioCfg.Stdout, daemonHelpUsage, nil, "  tea-ai daemon start\n  tea-ai daemon status\n  tea-ai daemon logs --lines 50 --follow")
 	}
 	switch args[0] {
 	case "start":
 		return runDaemonStart(ctx, args[1:], jsonMode, ioCfg)
 	case "stop":
-		return runDaemonStop(ctx, jsonMode, ioCfg)
+		return runDaemonStop(ctx, args[1:], jsonMode, ioCfg)
 	case "restart":
 		return runDaemonRestart(ctx, args[1:], jsonMode, ioCfg)
 	case "reload":
-		return runDaemonReload(ctx, jsonMode, ioCfg)
+		return runDaemonReload(ctx, args[1:], jsonMode, ioCfg)
 	case "status":
-		return runDaemonStatus(ctx, jsonMode, ioCfg)
+		return runDaemonStatus(ctx, args[1:], jsonMode, ioCfg)
 	case "logs":
 		return runDaemonLogs(ctx, args[1:], jsonMode, ioCfg)
 	default:
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown daemon subcommand %q", args[0]))
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown daemon subcommand %q", args[0])).
+			WithHint("Run `tea-ai daemon --help` to see available subcommands.")
 	}
 }
 
 func runDaemonStart(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	const usage = "tea-ai daemon start [--listen <host:port>] [--json]"
+	const examples = "  tea-ai daemon start\n  tea-ai daemon start --listen 127.0.0.1:3435"
 	fs := flag.NewFlagSet("daemon start", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	listenOverride := fs.String("listen", "", "override listen address")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	home, cfgPath, cfg, listenAddr, err := resolveDaemonStartConfig(*listenOverride, ioCfg)
 	if err != nil {
@@ -125,7 +145,13 @@ func prepareDaemonVaultBootstrap(ctx context.Context, home string, cfg *config.C
 	return mode, pass, nil
 }
 
-func runDaemonReload(ctx context.Context, jsonMode bool, ioCfg IO) error {
+func runDaemonReload(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai daemon reload [--json]", nil, "  tea-ai daemon reload")
+	}
+	if len(args) > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
 	home, _, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {
 		return err
@@ -141,7 +167,13 @@ func runDaemonReload(ctx context.Context, jsonMode bool, ioCfg IO) error {
 	return err
 }
 
-func runDaemonStop(ctx context.Context, jsonMode bool, ioCfg IO) error {
+func runDaemonStop(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai daemon stop [--json]", nil, "  tea-ai daemon stop")
+	}
+	if len(args) > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
 	home, _, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {
 		return err
@@ -162,7 +194,15 @@ func runDaemonStop(ctx context.Context, jsonMode bool, ioCfg IO) error {
 }
 
 func runDaemonRestart(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
-	home, _, err := resolveHomeAndConfig(ioCfg)
+	const usage = "tea-ai daemon restart [--listen <host:port>] [--json]"
+	const examples = "  tea-ai daemon restart\n  tea-ai daemon restart --listen 127.0.0.1:3435"
+	fs := flag.NewFlagSet("daemon restart", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	listenOverride := fs.String("listen", "", "override listen address")
+	if shown, err := parseNoArgFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
+	}
+	home, _, _, _, err := resolveDaemonStartConfig(*listenOverride, ioCfg)
 	if err != nil {
 		return err
 	}
@@ -172,7 +212,13 @@ func runDaemonRestart(ctx context.Context, args []string, jsonMode bool, ioCfg I
 	return runDaemonStart(ctx, args, jsonMode, ioCfg)
 }
 
-func runDaemonStatus(ctx context.Context, jsonMode bool, ioCfg IO) error {
+func runDaemonStatus(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai daemon status [--json]", nil, "  tea-ai daemon status\n  tea-ai daemon status --json")
+	}
+	if len(args) > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
 	home, _, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {
 		return err
@@ -200,16 +246,28 @@ func runDaemonStatus(ctx context.Context, jsonMode bool, ioCfg IO) error {
 }
 
 func runCooldown(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
-	if len(args) == 0 || args[0] != "reset" {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai cooldown reset [--provider P] [--key K] [--model M]")
+	const usage = "tea-ai cooldown reset [--provider P] [--key K] [--model M] [--json]"
+	const examples = "  tea-ai cooldown reset\n  tea-ai cooldown reset --provider deepseek"
+	if len(args) == 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: "+usage).
+			WithHint("Run `tea-ai cooldown --help` for usage.")
+	}
+	if isHelpArg(args[0]) {
+		return printSubcommandHelp(ioCfg.Stdout, usage, nil, examples)
+	}
+	if args[0] != "reset" {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: "+usage)
 	}
 	fs := flag.NewFlagSet("cooldown reset", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	provider := fs.String("provider", "", "filter by provider ID")
 	keyID := fs.String("key", "", "filter by key slot ID")
 	model := fs.String("model", "", "filter by upstream model ID")
-	if err := fs.Parse(args[1:]); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args[1:], usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	home, _, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {

@@ -77,9 +77,21 @@ func readPassphraseFile(filePath string) (string, error) {
 	return pass, nil
 }
 
-// CheckBackendConflict fails closed if an encrypted vault file from the opposite
-// backend exists in homeDir, preventing silent dual-vault splits.
+// FilePath returns the encrypted vault file path in homeDir for mode.
+func FilePath(homeDir string, mode StoreMode) string {
+	if mode == ModeEncryptedFile {
+		return filepath.Join(homeDir, encryptedFileVaultFile)
+	}
+	return filepath.Join(homeDir, keychainVaultFile)
+}
+
+// CheckBackendConflict fails closed if homeDir is a symlink or if an encrypted
+// vault file from the opposite backend exists in homeDir, preventing silent
+// dual-vault splits or symlink escapes on read-only vault operations.
 func CheckBackendConflict(homeDir string, mode StoreMode) error {
+	if err := paths.RefuseSymlink(homeDir); err != nil {
+		return foundation.NewError(foundation.ExitSecurity, foundation.CategoryVault, err.Error()).WithCause(err)
+	}
 	otherFile := encryptedFileVaultFile
 	if mode == ModeEncryptedFile {
 		otherFile = keychainVaultFile

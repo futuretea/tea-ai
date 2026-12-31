@@ -58,6 +58,7 @@ type Options struct {
 	FlushInterval time.Duration
 	OnResult      func(providerID, modelID string, res protocol.Result)
 	OnEvent       func(TelemetryEvent)
+	OnAuthReject  func(AuthRejectEvent)
 }
 
 type Handler struct {
@@ -178,7 +179,7 @@ func (h *Handler) Close() error {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	caller, ok := h.authenticate(r)
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid gateway API key")
+		h.writeUnauthorized(w, r)
 		return
 	}
 	h.mux.ServeHTTP(w, r.WithContext(withCaller(r.Context(), caller)))
@@ -284,7 +285,7 @@ func (h *Handler) handleInboundProxy(
 ) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanGenerate() {
-		writeJSONError(w, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints")
+		h.writeAuthReject(w, r, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints", "readonly_generate_forbidden")
 		return
 	}
 	body, status, err := protocol.ReadInboundBody(r)
@@ -299,7 +300,7 @@ func (h *Handler) handleInboundProxy(
 	}
 	modelRef, allowed := resolveModelRefForCaller(caller, rawModel)
 	if !allowed {
-		writeJSONError(w, http.StatusForbidden, "model_not_allowed", "requested model is not permitted for this API key")
+		h.writeAuthReject(w, r, http.StatusForbidden, "model_not_allowed", "requested model is not permitted for this API key", "model_not_allowed")
 		return
 	}
 	cfg := h.currentConfig()

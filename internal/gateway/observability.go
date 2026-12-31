@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/protocol"
 	"github.com/futuretea/tea-ai/internal/store"
 )
@@ -173,10 +174,48 @@ type StatusSnapshot struct {
 	Usage24h       *store.UsageSummary `json:"usage_24h,omitempty"`
 }
 
+// AuthRejectEvent is an allowlisted metadata-only diagnostic event emitted when
+// the gateway rejects a request with 401 or 403 (never contains credentials or query strings).
+type AuthRejectEvent struct {
+	RequestID   string
+	Method      string
+	Path        string
+	StatusCode  int
+	Reason      string
+	ClientKeyID string
+}
+
+func (h *Handler) writeUnauthorized(w http.ResponseWriter, r *http.Request) {
+	msg := "missing or invalid gateway API key"
+	cfg := h.currentConfig()
+	if (cfg == nil || !cfg.Server.AllowRemote) && isRequestLoopback(r) {
+		msg += " (run 'tea-ai key create <name>' to create a tea_sk_* key)"
+	}
+	h.writeAuthReject(w, r, http.StatusUnauthorized, "unauthorized", msg, "invalid_or_missing_api_key")
+}
+
+func (h *Handler) writeAuthReject(w http.ResponseWriter, r *http.Request, status int, errType, message, reason string) {
+	if h.opts.OnAuthReject != nil && r != nil {
+		var clientKeyID string
+		if caller := callerFromContext(r.Context()); caller != nil && caller.Key != nil {
+			clientKeyID = caller.Key.ID
+		}
+		h.opts.OnAuthReject(AuthRejectEvent{
+			RequestID:   foundation.RequestIDFromContext(r.Context()),
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			StatusCode:  status,
+			Reason:      reason,
+			ClientKeyID: clientKeyID,
+		})
+	}
+	writeJSONError(w, status, errType, message)
+}
+
 func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanObserveAll() {
-		writeJSONError(w, http.StatusForbidden, "forbidden", "status endpoint requires admin or readonly role")
+		h.writeAuthReject(w, r, http.StatusForbidden, "forbidden", "status endpoint requires admin or readonly role", "role_status_forbidden")
 		return
 	}
 	h.ServeControlStatus(w, r)
@@ -234,7 +273,7 @@ func (h *Handler) buildStatusSnapshot() StatusSnapshot {
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanObserveAll() {
-		writeJSONError(w, http.StatusForbidden, "forbidden", "events endpoint requires admin or readonly role")
+		h.writeAuthReject(w, r, http.StatusForbidden, "forbidden", "events endpoint requires admin or readonly role", "role_events_forbidden")
 		return
 	}
 	h.ServeControlEvents(w, r)

@@ -196,6 +196,7 @@ func buildManagedGateway(
 		AffinityPath: filepath.Join(prep.homeDir, "affinity.json"),
 		CooldownPath: filepath.Join(prep.homeDir, "cooldowns.json"),
 		OnEvent:      mlog.LogGatewayEvent,
+		OnAuthReject: mlog.LogGatewayReject,
 	})
 }
 

@@ -22,29 +22,31 @@ type daemonLogsOptions struct {
 	follow bool
 }
 
-func parseDaemonLogsFlags(args []string, jsonMode bool) (daemonLogsOptions, error) {
+func parseDaemonLogsFlags(args []string, jsonMode bool, out io.Writer) (daemonLogsOptions, bool, error) {
+	const usage = "tea-ai daemon logs [--lines N] [--follow] [--json]"
+	const examples = "  tea-ai daemon logs --lines 50\n  tea-ai daemon logs --follow"
 	fs := flag.NewFlagSet("daemon logs", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	linesFlag := fs.Int("lines", 50, "number of trailing lines to show (1..2000)")
 	follow := fs.Bool("follow", false, "stream newly appended log lines")
-	if err := fs.Parse(args); err != nil {
-		return daemonLogsOptions{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args, usage, examples, out); err != nil || shown {
+		return daemonLogsOptions{}, shown, err
 	}
 	if fs.NArg() > 0 {
-		return daemonLogsOptions{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
+		return daemonLogsOptions{}, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	if *linesFlag <= 0 || *linesFlag > paths.MaxLogTailLines {
-		return daemonLogsOptions{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("--lines must be between 1 and %d", paths.MaxLogTailLines))
+		return daemonLogsOptions{}, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("--lines must be between 1 and %d", paths.MaxLogTailLines))
 	}
 	if *follow && jsonMode {
-		return daemonLogsOptions{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "cannot combine --follow with --json (JSON mode emits a single snapshot; omit --json to stream JSONL lines)")
+		return daemonLogsOptions{}, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "cannot combine --follow with --json (JSON mode emits a single snapshot; omit --json to stream JSONL lines)")
 	}
-	return daemonLogsOptions{lines: *linesFlag, follow: *follow}, nil
+	return daemonLogsOptions{lines: *linesFlag, follow: *follow}, false, nil
 }
 
 func runDaemonLogs(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
-	opts, err := parseDaemonLogsFlags(args, jsonMode)
-	if err != nil {
+	opts, shown, err := parseDaemonLogsFlags(args, jsonMode, ioCfg.Stdout)
+	if err != nil || shown {
 		return err
 	}
 	home, _, err := resolveHomeAndConfig(ioCfg)

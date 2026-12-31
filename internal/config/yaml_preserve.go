@@ -11,9 +11,9 @@ import (
 
 // marshalPreservingComments updates an existing YAML document in place via
 // yaml.Node so user comments and key ordering are preserved, round-trip
-// verifying the rendered bytes and safely falling back to yaml.Marshal.
+// verifying the rendered bytes and safely falling back to 2-space YAML encoding.
 func marshalPreservingComments(path string, cfg *Config) ([]byte, error) {
-	fallback, err := yaml.Marshal(cfg)
+	fallback, err := encodeYAML2Space(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -21,6 +21,20 @@ func marshalPreservingComments(path string, cfg *Config) ([]byte, error) {
 		return merged, nil
 	}
 	return fallback, nil
+}
+
+func encodeYAML2Space(cfg *Config) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		_ = enc.Close()
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func tryMergeExistingComments(path string, fallback []byte) ([]byte, bool) {

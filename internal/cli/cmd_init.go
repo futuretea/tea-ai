@@ -14,12 +14,14 @@ import (
 )
 
 func runInit(args []string, jsonMode bool, ioCfg IO) error {
+	const usage = "tea-ai init [--listen <host:port>] [--force] [--json]"
+	const examples = "  tea-ai init\n  tea-ai init --listen 127.0.0.1:3435 --force"
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", config.DefaultListenAddr, "loopback listen address")
 	force := fs.Bool("force", false, "overwrite existing config.yaml")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseNoArgFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
 	}
 	if !daemon.IsLoopbackListenAddr(*listen) {
 		return foundation.NewError(foundation.ExitSecurity, foundation.CategorySecurity, fmt.Sprintf("listen address %q must be loopback unless server.allow_remote is enabled", *listen))
@@ -56,7 +58,7 @@ func emitInitResult(w io.Writer, jsonMode bool, home, cfgPath string, created bo
 		})
 	}
 	if created {
-		_, err := fmt.Fprintf(w, "Initialized tea-ai config at %s\n", cfgPath)
+		_, err := fmt.Fprintf(w, "Initialized tea-ai config at %s\n\nNext steps:\n  1. Add a provider:  tea-ai provider add deepseek   (or list presets: tea-ai provider presets)\n  2. Start gateway:   tea-ai daemon start\n  3. Create API key:  tea-ai key create my-app\n", cfgPath)
 		return err
 	}
 	_, err := fmt.Fprintf(w, "tea-ai config already exists at %s\n", cfgPath)

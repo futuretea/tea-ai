@@ -326,6 +326,14 @@ func (s *Server) authorizeManagementWithCaps(w http.ResponseWriter, r *http.Requ
 	if hasMgmt && subtle.ConstantTimeCompare(sum[:], mgmtHash[:]) == 1 {
 		tracker.RecordSuccess(banKey)
 		if isMutation && effectiveSafe {
+			if s.logger != nil {
+				s.logger.Warn("management mutation blocked by safe_mode",
+					"ip", banKey,
+					"method", r.Method,
+					"path", r.URL.Path,
+					"request_id", foundation.RequestIDFromContext(r.Context()),
+				)
+			}
 			writeStatusJSON(w, http.StatusForbidden, map[string]string{"error": "safe_mode_active: remote management mutations are disabled"})
 			return false, false
 		}
@@ -348,6 +356,14 @@ func (s *Server) rejectMgmtAuth(w http.ResponseWriter, r *http.Request, tracker 
 		w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
 		writeStatusJSON(w, http.StatusTooManyRequests, map[string]string{"error": "management auth temporarily banned due to repeated failures"})
 		return
+	}
+	if s.logger != nil {
+		s.logger.Warn("management auth rejected",
+			"ip", ip,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"request_id", foundation.RequestIDFromContext(r.Context()),
+		)
 	}
 	writeStatusJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 }

@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -15,6 +18,8 @@ import (
 	"github.com/futuretea/tea-ai/internal/redact"
 	"github.com/futuretea/tea-ai/internal/vault"
 )
+
+var envVarNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // IO bundles standard streams and environment hooks so CLI commands are cleanly testable.
 type IO struct {
@@ -94,6 +99,7 @@ func commandTable() map[string]commandHandler {
 		"top":      runTop,
 		"models":   runModels,
 		"doctor":   runDoctor,
+		"vault":    runVault,
 	}
 }
 
@@ -115,6 +121,106 @@ func dispatch(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error
 func isHelpArg(s string) bool    { return s == "-h" || s == "--help" || s == "help" }
 func isVersionArg(s string) bool { return s == "-v" || s == "--version" || s == "version" }
 
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLeadingHelpFlag(args []string, posCount int) bool {
+	limit := min(len(args), posCount)
+	for _, a := range args[:limit] {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func printSubcommandHelp(w io.Writer, usage string, fs *flag.FlagSet, examples string) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Usage:\n  %s\n", strings.TrimSpace(usage))
+	if fs != nil {
+		hasFlags := false
+		fs.VisitAll(func(*flag.Flag) { hasFlags = true })
+		if hasFlags {
+			b.WriteString("\nFlags:\n")
+			var fb bytes.Buffer
+			fs.SetOutput(&fb)
+			fs.PrintDefaults()
+			fs.SetOutput(io.Discard)
+			b.WriteString(fb.String())
+		}
+	}
+	if trimmed := strings.TrimSpace(examples); trimmed != "" {
+		fmt.Fprintf(&b, "\nExamples:\n%s\n", trimmed)
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func parseFlagSet(fs *flag.FlagSet, args []string, usage, examples string, out io.Writer) (bool, error) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return true, printSubcommandHelp(out, usage, fs, examples)
+		}
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error()).
+			WithHint(fmt.Sprintf("Run `tea-ai %s --help` for usage.", fs.Name()))
+	}
+	return false, nil
+}
+
+func parseNoArgFlagSet(fs *flag.FlagSet, args []string, usage, examples string, out io.Writer) (bool, error) {
+	shown, err := parseFlagSet(fs, args, usage, examples, out)
+	if err != nil || shown {
+		return shown, err
+	}
+	if fs.NArg() > 0 {
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
+	}
+	return false, nil
+}
+
+func handleNoArgHelp(args []string, usage, examples string, out io.Writer) (bool, error) {
+	if hasHelpFlag(args) {
+		return true, printSubcommandHelp(out, usage, nil, examples)
+	}
+	if len(args) > 0 {
+		return false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
+	return false, nil
+}
+
+func validateKeySourceFlags(apiKeyStdin, apiKeyEnvSet bool, apiKeyEnv string, noAuth bool) (string, error) {
+	chosen := 0
+	for _, v := range []bool{apiKeyStdin, apiKeyEnvSet, noAuth} {
+		if v {
+			chosen++
+		}
+	}
+	if chosen > 1 {
+		return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "specify at most one of --api-key-stdin, --api-key-env, or --no-auth")
+	}
+	if !apiKeyEnvSet {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(apiKeyEnv)
+	if !envVarNameRe.MatchString(trimmed) {
+		return "", foundation.NewError(
+			foundation.ExitUsage,
+			foundation.CategoryUsage,
+			"invalid --api-key-env value: pass an environment variable name (e.g. DEEPSEEK_API_KEY), not $VAR or a raw API key",
+		).WithHint("Pass the variable name without '$' (e.g. --api-key-env DEEPSEEK_API_KEY), or pipe the secret via --api-key-stdin.")
+	}
+	return trimmed, nil
+}
+
 func printVersion(w io.Writer, version string, jsonMode bool) error {
 	if jsonMode {
 		return foundation.WriteJSON(w, map[string]string{"version": version})
@@ -130,22 +236,25 @@ Usage:
   tea-ai <command> [flags]
 
 Commands:
-  init        Initialize $TEA_AI_HOME/config.yaml
-  provider    Manage API key providers & key pools (add, list, remove, test, key)
+  init        Initialize $TEA_AI_HOME/config.yaml (default ~/.tea-ai/config.yaml)
+  provider    Manage API key providers & key pools (add, list, presets, remove, test, key)
   group       Manage strategy route groups (add, list, show, remove)
-  key         Manage shared client API keys & budgets (create, list, revoke, limit)
-  usage       Query or prune local SQLite usage ledger (usage [--range], usage prune)
+  key         Manage client API keys & budgets (create, list, revoke, limit)
+  usage       Query or prune local SQLite usage ledger (usage [--range] [--key], usage prune)
   cooldown    Manage runtime cooldown state (reset)
   serve       Run the gateway in the foreground
   daemon      Manage background daemon (start, stop, restart, reload, status, logs)
-  top         Live terminal dashboard for status, cooldowns, and telemetry events
+  top         Live terminal dashboard for status, cooldowns, and local request events
   models      List or refresh unified /v1/models catalog
   doctor      Verify home directory, config, vault, and daemon health
+  vault       Manage encrypted vault secrets (status, set, list, remove)
   version     Print tea-ai version
 
 Global flags:
   --json      Emit pure JSON to stdout (errors as structured JSON to stderr)
   -h, --help  Show help
+
+Run 'tea-ai <command> --help' for subcommand flags and examples.
 `)
 	return err
 }

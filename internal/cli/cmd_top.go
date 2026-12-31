@@ -22,11 +22,13 @@ import (
 const maxTopPayloadBytes = 4 << 20
 
 func runTop(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	const usage = "tea-ai top [--once] [--json]"
+	const examples = "  tea-ai top\n  tea-ai top --once --json"
 	fs := flag.NewFlagSet("top", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	once := fs.Bool("once", false, "render a single snapshot and exit")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
 	}
 	if fs.NArg() > 0 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))

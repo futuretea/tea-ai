@@ -9,13 +9,13 @@ import (
 // ProviderPreset defines built-in endpoint, auth header, and out-of-the-box
 // anti-ban guardrail defaults for a well-known API key provider or Coding Plan.
 type ProviderPreset struct {
-	ID             string
-	Name           string
-	AuthHeader     string
-	Endpoints      EndpointsConfig
-	MaxConcurrency int
-	AccountsAtOnce int
-	MinIntervalMs  int
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	AuthHeader     string          `json:"auth_header,omitempty"`
+	Endpoints      EndpointsConfig `json:"endpoints"`
+	MaxConcurrency int             `json:"max_concurrency,omitempty"`
+	AccountsAtOnce int             `json:"accounts_at_once,omitempty"`
+	MinIntervalMs  int             `json:"min_interval_ms,omitempty"`
 }
 
 var builtinPresets = []ProviderPreset{

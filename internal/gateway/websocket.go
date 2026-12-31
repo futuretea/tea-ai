@@ -19,7 +19,7 @@ const wsFirstFrameTimeout = 60 * time.Second
 func (h *Handler) handleResponsesWebSocket(w http.ResponseWriter, r *http.Request) {
 	caller := callerFromContext(r.Context())
 	if !caller.CanGenerate() {
-		writeJSONError(w, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints")
+		h.writeAuthReject(w, r, http.StatusForbidden, "forbidden", "readonly key cannot invoke generation endpoints", "readonly_generate_forbidden")
 		return
 	}
 	if !protocol.IsWebSocketUpgrade(r) {

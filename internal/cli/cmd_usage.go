@@ -20,13 +20,18 @@ func runUsage(_ context.Context, args []string, jsonMode bool, ioCfg IO) error {
 }
 
 func runUsageQuery(args []string, jsonMode bool, ioCfg IO) error {
+	const usage = "tea-ai usage [--range 1h|24h|7d|30d|all] [--key <key_id>] [--limit N] [--json]\n  tea-ai usage prune [--older-than <N>d] [--dry-run] [--json]"
+	const examples = "  tea-ai usage --range 24h\n  tea-ai usage --range 7d --key key_123456\n  tea-ai usage prune --older-than 90d --dry-run"
 	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	rng := fs.String("range", "24h", "time range (1h|24h|7d|30d|all)")
 	keyID := fs.String("key", "", "filter by client key ID")
 	limit := fs.Int("limit", 20, "maximum recent records to display")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	st, err := openStoreForCLI(ioCfg)
 	if err != nil {
@@ -64,15 +69,14 @@ func runUsageQuery(args []string, jsonMode bool, ioCfg IO) error {
 }
 
 func runUsagePrune(args []string, jsonMode bool, ioCfg IO) error {
+	const usage = "tea-ai usage prune [--older-than <N>d] [--dry-run] [--json]"
+	const examples = "  tea-ai usage prune --older-than 90d --dry-run\n  tea-ai usage prune --older-than 60d"
 	fs := flag.NewFlagSet("usage prune", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	olderThan := fs.String("older-than", "", "delete records older than <N>d (minimum 35d; defaults to server.usage_retention_days)")
 	dryRun := fs.Bool("dry-run", false, "report matching rows and archived totals without deleting")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
-	}
-	if fs.NArg() > 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
+	if shown, err := parseNoArgFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
 	}
 
 	days, skipped, err := resolvePruneRetentionDays(*olderThan, ioCfg)

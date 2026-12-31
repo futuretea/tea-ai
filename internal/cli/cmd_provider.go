@@ -5,26 +5,39 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
-
-	"golang.org/x/term"
 
 	"github.com/futuretea/tea-ai/internal/catalog"
 	"github.com/futuretea/tea-ai/internal/config"
 	"github.com/futuretea/tea-ai/internal/foundation"
 )
 
+const providerHelpUsage = `tea-ai provider <add|list|presets|remove|test|key> [flags]
+
+Subcommands:
+  add <id>      Add or update a provider and its primary API key reference
+  list          List configured providers, endpoints, and key references
+  presets       List built-in provider presets and default guardrails
+  remove <id>   Remove a provider and clean up unused vault secrets
+  test <id>     Probe provider connectivity and model discovery
+  key           Manage multi-key pools (add, list, remove)`
+
 func runProvider(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
 	if len(args) == 0 {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider <add|list|remove|test|key> [flags]")
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider <add|list|presets|remove|test|key> [flags]").
+			WithHint("Run `tea-ai provider --help` for subcommand details.")
+	}
+	if isHelpArg(args[0]) {
+		return printSubcommandHelp(ioCfg.Stdout, providerHelpUsage, nil, "  tea-ai provider presets\n  tea-ai provider add deepseek --api-key-stdin\n  tea-ai provider list")
 	}
 	switch args[0] {
 	case "add":
 		return runProviderAdd(ctx, args[1:], jsonMode, ioCfg)
 	case "list":
-		return runProviderList(jsonMode, ioCfg)
+		return runProviderList(args[1:], jsonMode, ioCfg)
+	case "presets":
+		return runProviderPresets(args[1:], jsonMode, ioCfg)
 	case "remove", "rm":
 		return runProviderRemove(ctx, args[1:], jsonMode, ioCfg)
 	case "test":
@@ -32,7 +45,8 @@ func runProvider(ctx context.Context, args []string, jsonMode bool, ioCfg IO) er
 	case "key":
 		return runProviderKey(ctx, args[1:], jsonMode, ioCfg)
 	default:
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown provider subcommand %q", args[0]))
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unknown provider subcommand %q", args[0])).
+			WithHint("Run `tea-ai provider --help` to see available subcommands.")
 	}
 }
 
@@ -41,6 +55,7 @@ type providerAddOpts struct {
 	preset                     string
 	apiKeyStdin                bool
 	apiKeyEnv                  string
+	apiKeyEnvSet               bool
 	noAuth                     bool
 	allowUnauthenticatedRemote bool
 	passthroughSet             bool
@@ -62,16 +77,12 @@ type providerAddOpts struct {
 	geminiURL                  string
 }
 
-func parseProviderAddArgs(args []string) (providerAddOpts, error) {
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return providerAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider add <id> [--preset <p>] [--api-key-stdin|--api-key-env VAR|--no-auth]")
-	}
-	opts := providerAddOpts{id: strings.ToLower(strings.TrimSpace(args[0]))}
+func newProviderAddFlagSet(opts *providerAddOpts) *flag.FlagSet {
 	fs := flag.NewFlagSet("provider add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opts.preset, "preset", "", "built-in preset ID (defaults to provider id if known)")
+	fs.StringVar(&opts.preset, "preset", "", "built-in preset ID (defaults to provider id if known; see 'tea-ai provider presets')")
 	fs.BoolVar(&opts.apiKeyStdin, "api-key-stdin", false, "read API key from stdin and store encrypted in vault")
-	fs.StringVar(&opts.apiKeyEnv, "api-key-env", "", "reference an environment variable name (stores ${VAR})")
+	fs.StringVar(&opts.apiKeyEnv, "api-key-env", "", "environment variable name without '$' (stores ${ENV_NAME})")
 	fs.BoolVar(&opts.noAuth, "no-auth", false, "configure api_key: none (for local loopback or explicitly authorized remote endpoints)")
 	fs.BoolVar(&opts.allowUnauthenticatedRemote, "allow-unauthenticated-remote", false, "explicitly allow api_key: none with non-loopback endpoint")
 	fs.BoolVar(&opts.passthroughOnly, "passthrough-only", false, "enforce native passthrough only (auto-enabled for local aggregator proxies)")
@@ -86,29 +97,56 @@ func parseProviderAddArgs(args []string) (providerAddOpts, error) {
 	fs.IntVar(&opts.maxRPD, "max-rpd", 0, "max upstream requests per key per UTC day (0=unlimited)")
 	fs.Int64Var(&opts.maxDayTokens, "max-day-tokens", 0, "max upstream tokens per key per UTC day (0=unlimited)")
 	fs.StringVar(&opts.authHeader, "auth-header", "", "override auth header mode (bearer|x-api-key|x-goog-api-key)")
-	fs.StringVar(&opts.chatURL, "chat-url", "", "OpenAI Chat Completions base URL")
-	fs.StringVar(&opts.responsesURL, "responses-url", "", "OpenAI Responses base URL")
-	fs.StringVar(&opts.anthropicURL, "anthropic-url", "", "Anthropic Messages base URL")
-	fs.StringVar(&opts.geminiURL, "gemini-url", "", "Gemini base URL")
-	if err := fs.Parse(args[1:]); err != nil {
-		return providerAddOpts{}, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	fs.StringVar(&opts.chatURL, "chat-url", "", "OpenAI Chat Completions base URL (e.g. https://host/v1, without /chat/completions)")
+	fs.StringVar(&opts.responsesURL, "responses-url", "", "OpenAI Responses base URL (e.g. https://host/v1, without /responses)")
+	fs.StringVar(&opts.anthropicURL, "anthropic-url", "", "Anthropic Messages base URL (e.g. https://host, without /messages)")
+	fs.StringVar(&opts.geminiURL, "gemini-url", "", "Gemini base URL (e.g. https://host/v1beta)")
+	return fs
+}
+
+func parseProviderAddArgs(args []string, out io.Writer) (providerAddOpts, bool, error) {
+	const usage = "tea-ai provider add <id> [--preset <p>] [--api-key-stdin|--api-key-env <ENV_NAME>|--no-auth] [flags]"
+	const examples = "  printf '%s\\n' \"$DEEPSEEK_API_KEY\" | tea-ai provider add deepseek --api-key-stdin\n  tea-ai provider add deepseek --api-key-env DEEPSEEK_API_KEY\n  tea-ai provider add relay --chat-url https://relay.example.com/v1 --api-key-stdin"
+	var opts providerAddOpts
+	fs := newProviderAddFlagSet(&opts)
+	if hasLeadingHelpFlag(args, 1) {
+		return opts, true, printSubcommandHelp(out, usage, fs, examples)
 	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return opts, false, foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: "+usage)
+	}
+	opts.id = strings.ToLower(strings.TrimSpace(args[0]))
+	if shown, err := parseNoArgFlagSet(fs, args[1:], usage, examples, out); err != nil || shown {
+		return opts, shown, err
+	}
+	return finalizeProviderAddOpts(fs, opts)
+}
+
+func finalizeProviderAddOpts(fs *flag.FlagSet, opts providerAddOpts) (providerAddOpts, bool, error) {
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "passthrough-only" {
 			opts.passthroughSet = true
 		}
+		if f.Name == "api-key-env" {
+			opts.apiKeyEnvSet = true
+		}
 	})
+	envName, err := validateKeySourceFlags(opts.apiKeyStdin, opts.apiKeyEnvSet, opts.apiKeyEnv, opts.noAuth)
+	if err != nil {
+		return opts, false, err
+	}
+	opts.apiKeyEnv = envName
 	if opts.preset == "" {
 		if _, ok := config.LookupPreset(opts.id); ok {
 			opts.preset = opts.id
 		}
 	}
-	return opts, nil
+	return opts, false, nil
 }
 
 func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
-	opts, err := parseProviderAddArgs(args)
-	if err != nil {
+	opts, shown, err := parseProviderAddArgs(args, ioCfg.Stdout)
+	if err != nil || shown {
 		return err
 	}
 	home, cfgPath, err := resolveHomeAndConfig(ioCfg)
@@ -138,14 +176,14 @@ func runProviderAdd(ctx context.Context, args []string, jsonMode bool, ioCfg IO)
 	}); err != nil {
 		return err
 	}
-	return emitProviderAddResult(ioCfg.Stdout, jsonMode, opts.id, cfgPath, p, autoPassthrough)
+	return emitProviderAddResult(ioCfg, jsonMode, opts.id, opts.apiKeyEnv, cfgPath, p, autoPassthrough)
 }
 
-func emitProviderAddResult(w io.Writer, jsonMode bool, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
+func emitProviderAddResult(ioCfg IO, jsonMode bool, id, envName, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
 	if jsonMode {
-		return emitProviderAddJSON(w, id, cfgPath, p, autoPassthrough)
+		return emitProviderAddJSON(ioCfg.Stdout, id, cfgPath, p, autoPassthrough)
 	}
-	return emitProviderAddText(w, id, cfgPath, p, autoPassthrough)
+	return emitProviderAddText(ioCfg, id, envName, cfgPath, p, autoPassthrough)
 }
 
 func emitProviderAddJSON(w io.Writer, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
@@ -175,26 +213,29 @@ func emitProviderAddJSON(w io.Writer, id, cfgPath string, p config.ProviderConfi
 	return foundation.WriteJSON(w, out)
 }
 
-func emitProviderAddText(w io.Writer, id, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
-	if _, err := fmt.Fprintf(w, "Added provider %s (%s) to %s\n", id, p.APIKey, cfgPath); err != nil {
+func emitProviderAddText(ioCfg IO, id, envName, cfgPath string, p config.ProviderConfig, autoPassthrough bool) error {
+	presetInfo := ""
+	if p.Preset != "" {
+		presetInfo = fmt.Sprintf(", preset=%s", p.Preset)
+	}
+	if _, err := fmt.Fprintf(ioCfg.Stdout, "Added provider %s (%s%s) to %s\n", id, p.APIKey, presetInfo, cfgPath); err != nil {
 		return err
 	}
 	if autoPassthrough {
-		if _, err := fmt.Fprintln(w, "  guardrail: auto-enabled passthrough_only: true for local aggregator proxy (override with --passthrough-only=false)"); err != nil {
+		if _, err := fmt.Fprintln(ioCfg.Stdout, "  guardrail: auto-enabled passthrough_only: true for local aggregator proxy (override with --passthrough-only=false)"); err != nil {
 			return err
 		}
 	}
-	if hasAnyProviderGuardrail(p) {
-		_, err := fmt.Fprintf(w, "  guardrail: max_concurrency=%d max_rpm=%d accounts_at_once=%d min_interval_ms=%d max_5h=%d max_rpd=%d max_day_tokens=%d tls=%s\n",
-			p.MaxConcurrency, p.MaxRPM, p.AccountsAtOnce, p.MinIntervalMs, p.Max5hRequests, p.MaxRPD, p.MaxDayTokens, p.TLSFingerprint)
+	if summary := formatProviderGuardrails(p); summary != "" {
+		if _, err := fmt.Fprintf(ioCfg.Stdout, "  guardrail: %s\n", summary); err != nil {
+			return err
+		}
+	}
+	if envName != "" && strings.TrimSpace(ioCfg.Getenv(envName)) == "" {
+		_, err := fmt.Fprintf(ioCfg.Stdout, "  note: environment variable %s is not set in this shell; export it before starting or restarting the daemon\n", envName)
 		return err
 	}
 	return nil
-}
-
-func hasAnyProviderGuardrail(p config.ProviderConfig) bool {
-	return p.MaxConcurrency > 0 || p.MaxRPM > 0 || p.AccountsAtOnce > 0 || p.MinIntervalMs > 0 ||
-		p.Max5hRequests > 0 || p.MaxRPD > 0 || p.MaxDayTokens > 0 || p.TLSFingerprint != ""
 }
 
 func buildProviderConfig(opts providerAddOpts, keyRef string) (config.ProviderConfig, bool) {
@@ -216,39 +257,10 @@ func buildProviderConfig(opts providerAddOpts, keyRef string) (config.ProviderCo
 	return eff, autoPassthrough
 }
 
-func readSecretKey(fromStdin bool, ioCfg IO) (string, error) {
-	if fromStdin {
-		raw, err := io.ReadAll(io.LimitReader(ioCfg.Stdin, 16*1024))
-		if err != nil {
-			return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("read api key from stdin: %v", err))
-		}
-		secret := strings.TrimSpace(string(raw))
-		if secret == "" {
-			return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "stdin API key is empty")
-		}
-		return secret, nil
+func runProviderList(args []string, jsonMode bool, ioCfg IO) error {
+	if shown, err := handleNoArgHelp(args, "tea-ai provider list [--json]", "  tea-ai provider list\n  tea-ai provider list --json", ioCfg.Stdout); err != nil || shown {
+		return err
 	}
-	if f, ok := ioCfg.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		_, _ = fmt.Fprint(ioCfg.Stderr, "API key: ")
-		raw, err := term.ReadPassword(int(f.Fd()))
-		_, _ = fmt.Fprintln(ioCfg.Stderr)
-		if err != nil {
-			return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("read hidden API key: %v", err))
-		}
-		secret := strings.TrimSpace(string(raw))
-		if secret == "" {
-			return "", foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "API key must not be empty")
-		}
-		return secret, nil
-	}
-	return "", foundation.NewError(
-		foundation.ExitUsage,
-		foundation.CategoryUsage,
-		"non-interactive mode requires --api-key-stdin, --api-key-env <VAR>, or --no-auth",
-	)
-}
-
-func runProviderList(jsonMode bool, ioCfg IO) error {
 	_, cfgPath, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {
 		return err
@@ -257,39 +269,45 @@ func runProviderList(jsonMode bool, ioCfg IO) error {
 	if err != nil {
 		return err
 	}
-	type row struct {
-		ID        string   `json:"id"`
-		Preset    string   `json:"preset,omitempty"`
-		Enabled   bool     `json:"enabled"`
-		APIKeyRef string   `json:"api_key"`
-		Native    []string `json:"native_endpoints"`
-	}
+	return emitProviderList(ioCfg.Stdout, jsonMode, buildProviderListRows(cfg))
+}
+
+type providerListRow struct {
+	ID        string                 `json:"id"`
+	Preset    string                 `json:"preset,omitempty"`
+	Enabled   bool                   `json:"enabled"`
+	APIKeyRef string                 `json:"api_key"`
+	Native    []string               `json:"native_endpoints"`
+	Endpoints config.EndpointsConfig `json:"endpoints"`
+}
+
+func buildProviderListRows(cfg *config.Config) []providerListRow {
 	ids := make([]string, 0, len(cfg.Providers))
 	for id := range cfg.Providers {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	rows := make([]row, 0, len(ids))
+	rows := make([]providerListRow, 0, len(ids))
 	for _, id := range ids {
 		p := cfg.Providers[id].Effective()
-		rows = append(rows, row{
-			ID:        id,
-			Preset:    p.Preset,
-			Enabled:   p.IsEnabled(),
-			APIKeyRef: p.APIKey,
-			Native:    catalog.NativeEndpointsFor(p.Endpoints),
+		rows = append(rows, providerListRow{
+			ID: id, Preset: p.Preset, Enabled: p.IsEnabled(), APIKeyRef: p.APIKey,
+			Native: catalog.NativeEndpointsFor(p.Endpoints), Endpoints: p.Endpoints,
 		})
 	}
+	return rows
+}
+
+func emitProviderList(w io.Writer, jsonMode bool, rows []providerListRow) error {
 	if jsonMode {
-		return foundation.WriteJSON(ioCfg.Stdout, map[string]any{"providers": rows})
+		return foundation.WriteJSON(w, map[string]any{"providers": rows})
 	}
 	if len(rows) == 0 {
-		_, err = fmt.Fprintln(ioCfg.Stdout, "No providers configured.")
+		_, err := fmt.Fprintln(w, "No providers configured.")
 		return err
 	}
 	for _, r := range rows {
-		_, err = fmt.Fprintf(ioCfg.Stdout, "%-16s enabled=%-5v key=%-24s endpoints=%s\n", r.ID, r.Enabled, r.APIKeyRef, strings.Join(r.Native, ","))
-		if err != nil {
+		if _, err := fmt.Fprintf(w, "%-16s enabled=%-5v key=%-24s endpoints=%s%s\n", r.ID, r.Enabled, r.APIKeyRef, strings.Join(r.Native, ","), formatProviderListExtras(r.Preset, r.Endpoints)); err != nil {
 			return err
 		}
 	}
@@ -297,6 +315,9 @@ func runProviderList(jsonMode bool, ioCfg IO) error {
 }
 
 func runProviderRemove(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai provider remove <id> [--json]", nil, "  tea-ai provider remove deepseek")
+	}
 	if len(args) != 1 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider remove <id>")
 	}
@@ -332,6 +353,9 @@ func runProviderRemove(ctx context.Context, args []string, jsonMode bool, ioCfg 
 }
 
 func runProviderTest(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai provider test <id> [--json]", nil, "  tea-ai provider test deepseek")
+	}
 	if len(args) != 1 {
 		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, "usage: tea-ai provider test <id>")
 	}

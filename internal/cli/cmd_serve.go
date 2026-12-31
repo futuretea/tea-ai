@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,11 +18,16 @@ import (
 )
 
 func runServe(ctx context.Context, args []string, ioCfg IO) error {
+	const usage = "tea-ai serve [--listen <host:port>]"
+	const examples = "  tea-ai serve\n  tea-ai serve --listen 127.0.0.1:3435"
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	listenOverride := fs.String("listen", "", "override listen address")
-	if err := fs.Parse(args); err != nil {
-		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, err.Error())
+	if shown, err := parseFlagSet(fs, args, usage, examples, ioCfg.Stdout); err != nil || shown {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	home, cfgPath, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {

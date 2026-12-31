@@ -728,7 +728,7 @@ groups:
 		}
 	}
 
-	// Clean Scenario A config produces zero warnings.
+	// Clean Scenario A config produces env_var_unset when MGMT_SECRET is unset, and zero warnings when set.
 	cleanYAML := `version: 1
 server:
   listen: 127.0.0.1:3435
@@ -756,6 +756,37 @@ groups:
 	out.Reset()
 	errBuf.Reset()
 	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+	if code != foundation.ExitOK {
+		t.Fatalf("unset-env doctor --json exited %d stderr=%q", code, errBuf.String())
+	}
+	var unsetRep struct {
+		ServerMode string `json:"server_mode"`
+		SafeMode   bool   `json:"safe_mode"`
+		VaultMode  string `json:"vault_mode"`
+		Warnings   []struct {
+			Code string `json:"code"`
+		} `json:"warnings"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &unsetRep); err != nil {
+		t.Fatal(err)
+	}
+	if unsetRep.ServerMode != "remote" || unsetRep.SafeMode || unsetRep.VaultMode == "" || len(unsetRep.Warnings) != 1 || unsetRep.Warnings[0].Code != "env_var_unset" {
+		t.Fatalf("expected single env_var_unset warning + server/vault metadata, got: %+v", unsetRep)
+	}
+
+	cleanGetenv := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home
+		case "MGMT_SECRET":
+			return "test-mgmt-secret-value-123456"
+		default:
+			return ""
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: cleanGetenv})
 	if code != foundation.ExitOK {
 		t.Fatalf("clean doctor --json exited %d stderr=%q", code, errBuf.String())
 	}
@@ -1270,5 +1301,254 @@ func TestCLIUsagePruneDryRunDisabledAndLegacyQueryCompat(t *testing.T) {
 	}
 	if !strings.Contains(string(rawLog), "daemon startup failed") || !strings.Contains(string(rawLog), "[REDACTED]") || strings.Contains(string(rawLog), leaked) {
 		t.Fatalf("pre-lock startup log missing redaction or entry: %s", string(rawLog))
+	}
+}
+
+func TestCLISubcommandHelpVaultPresetsAndDiagnostics(t *testing.T) {
+	home := t.TempDir()
+	passFile := filepath.Join(t.TempDir(), "vault.pass")
+	if err := os.WriteFile(passFile, []byte("test-passphrase-for-cli-123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return home
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		case "TEA_AI_VAULT_PASSPHRASE_FILE":
+			return passFile
+		default:
+			return ""
+		}
+	}
+
+	// 1. Every top-level and nested subcommand supports --help with ExitOK and Usage text.
+	helpCmds := [][]string{
+		{"--help"}, {"init", "--help"},
+		{"provider", "--help"}, {"provider", "add", "--help"}, {"provider", "list", "--help"},
+		{"provider", "presets", "--help"}, {"provider", "remove", "--help"}, {"provider", "test", "--help"},
+		{"provider", "key", "--help"}, {"provider", "key", "add", "--help"}, {"provider", "key", "list", "--help"}, {"provider", "key", "remove", "--help"},
+		{"group", "--help"}, {"group", "add", "--help"}, {"group", "list", "--help"}, {"group", "show", "--help"}, {"group", "remove", "--help"},
+		{"key", "--help"}, {"key", "create", "--help"}, {"key", "list", "--help"}, {"key", "revoke", "--help"}, {"key", "limit", "--help"},
+		{"usage", "--help"}, {"usage", "prune", "--help"},
+		{"cooldown", "--help"}, {"cooldown", "reset", "--help"},
+		{"serve", "--help"},
+		{"daemon", "--help"}, {"daemon", "start", "--help"}, {"daemon", "stop", "--help"}, {"daemon", "restart", "--help"},
+		{"daemon", "reload", "--help"}, {"daemon", "status", "--help"}, {"daemon", "logs", "--help"},
+		{"top", "--help"}, {"models", "--help"}, {"doctor", "--help"},
+		{"vault", "--help"}, {"vault", "status", "--help"}, {"vault", "set", "--help"}, {"vault", "list", "--help"}, {"vault", "remove", "--help"},
+	}
+	for _, argv := range helpCmds {
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), argv, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+		if code != foundation.ExitOK || !strings.Contains(out.String(), "Usage:") || errBuf.Len() != 0 {
+			t.Fatalf("%v: code=%d stdout=%q stderr=%q", argv, code, out.String(), errBuf.String())
+		}
+	}
+
+	// 2. init prints Next steps and writes 2-space YAML.
+	var out, errBuf bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"init"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("init failed: %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Next steps:") {
+		t.Fatalf("init text missing Next steps: %s", out.String())
+	}
+
+	// 3. --api-key-env rejects $VAR, raw keys, empty strings, and mutually exclusive flags without echoing input.
+	for _, bad := range [][]string{
+		{"provider", "add", "deepseek", "--api-key-env", "$DEEPSEEK_API_KEY"},
+		{"provider", "add", "deepseek", "--api-key-env", "sk-live-secret-never-echo-999"},
+		{"provider", "add", "deepseek", "--api-key-env", ""},
+		{"provider", "add", "deepseek", "--api-key-stdin", "--no-auth"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code := cli.Run(context.Background(), bad, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv})
+		if code != foundation.ExitUsage {
+			t.Fatalf("%v: code=%d, want ExitUsage; stderr=%s", bad, code, errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "sk-live-secret-never-echo-999") {
+			t.Fatalf("stderr echoed raw secret: %s", errBuf.String())
+		}
+	}
+
+	// 4. provider presets, provider add (clean guardrail + unset env note), provider list (url + preset).
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "presets"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK || !strings.Contains(out.String(), "kimi-code") {
+		t.Fatalf("provider presets failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "add", "kimi-code", "--api-key-env", "UNSET_KIMI_KEY"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("provider add kimi-code failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "preset=kimi-code") || !strings.Contains(out.String(), "note: environment variable UNSET_KIMI_KEY") || strings.Contains(out.String(), "max_rpm=0") || strings.Contains(out.String(), "tls=") {
+		t.Fatalf("provider add text formatting unexpected:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "list"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK || !strings.Contains(out.String(), "url=https://api.kimi.com/coding/v1") {
+		t.Fatalf("provider list missing URL: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 5. key list text mode shows allowed models, aliases, and non-zero limits.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"key", "create", "dev", "--allow-model", "group/*", "--alias", "fast=group/coding", "--day-usd", "5.0", "--max-concurrency", "2"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("key create failed: code=%d err=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"key", "list"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("key list failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "models=group/*") || !strings.Contains(out.String(), "aliases=1") || !strings.Contains(out.String(), "conc=2") || !strings.Contains(out.String(), "day_usd=$5.00") {
+		t.Fatalf("key list text missing policy summary:\n%s", out.String())
+	}
+
+	// 6. vault status/list/set/remove round-trip without leaking secret or creating empty vault file.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "list", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK || !strings.Contains(out.String(), `"secrets": []`) {
+		t.Fatalf("empty vault list failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if _, statErr := os.Lstat(filepath.Join(home, "credentials.enc")); !os.IsNotExist(statErr) {
+		t.Fatalf("vault list should not create credentials.enc on empty home")
+	}
+
+	const mgmtVal = "super-secret-mgmt-value-0123456789"
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "set", "server/management", "--stdin"}, cli.IO{Stdin: strings.NewReader(mgmtVal + "\n"), Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("vault set failed: code=%d err=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), mgmtVal) || strings.Contains(errBuf.String(), mgmtVal) {
+		t.Fatalf("vault set leaked secret value")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "status", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK || !strings.Contains(out.String(), `"secret_count": 1`) {
+		t.Fatalf("vault status failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "remove", "server/management"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("vault remove failed: code=%d err=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "set", "../escape", "--stdin"}, cli.IO{Stdin: strings.NewReader("x\n"), Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitUsage {
+		t.Fatalf("vault set invalid id = %d, want ExitUsage", code)
+	}
+
+	// 7. models text mode prints trailing Note when an enabled provider has 0 listed models.
+	if err := cli.Run(context.Background(), []string{"provider", "add", "empty-local", "--chat-url", "http://127.0.0.1:1/v1", "--no-auth"}, cli.IO{Stdout: io.Discard, Stderr: io.Discard, Getenv: getenv}); err != foundation.ExitOK {
+		t.Fatalf("add empty-local provider failed: %d", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"models"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK || !strings.Contains(out.String(), "empty-local") || !strings.Contains(out.String(), "returned 0 models") {
+		t.Fatalf("models text missing empty-provider note: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 8. Regression checks: snake_case JSON keys, flag value '-h', uninitialized vault readiness, daemon restart pre-validation, symlinked home refusal.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "presets", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("provider presets --json failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"auth_header"`) || !strings.Contains(out.String(), `"max_concurrency"`) || strings.Contains(out.String(), `"AuthHeader"`) || strings.Contains(out.String(), `"Chat"`) {
+		t.Fatalf("provider presets --json should use snake_case keys:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "list", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitOK {
+		t.Fatalf("provider list --json failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"chat":`) || strings.Contains(out.String(), `"Chat":`) {
+		t.Fatalf("provider list --json endpoints should use snake_case keys:\n%s", out.String())
+	}
+
+	// Flag value '-h' must not be misread as --help.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"provider", "add", "deepseek", "--api-key-env", "-h"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitUsage {
+		t.Fatalf("provider add --api-key-env -h = %d (out=%q err=%q), want ExitUsage", code, out.String(), errBuf.String())
+	}
+
+	// Uninitialized encrypted-file vault without passphrase must report readable=false + error note.
+	freshHome := t.TempDir()
+	noPassEnv := func(k string) string {
+		switch k {
+		case "TEA_AI_HOME":
+			return freshHome
+		case "TEA_AI_CREDENTIAL_STORE":
+			return "encrypted-file"
+		default:
+			return ""
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"vault", "status", "--json"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: noPassEnv}); code != foundation.ExitOK {
+		t.Fatalf("vault status without passphrase exited %d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"readable": false`) || !strings.Contains(out.String(), `"error":`) {
+		t.Fatalf("expected readable=false + error note when passphrase missing:\n%s", out.String())
+	}
+
+	// daemon restart rejects unknown flag / unauthorized non-loopback listen before touching daemon.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"daemon", "restart", "--bogus-flag"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitUsage {
+		t.Fatalf("daemon restart --bogus-flag = %d, want ExitUsage", code)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"daemon", "restart", "--listen", "0.0.0.0:3435"}, cli.IO{Stdout: &out, Stderr: &errBuf, Getenv: getenv}); code != foundation.ExitSecurity {
+		t.Fatalf("daemon restart non-loopback without allow_remote = %d, want ExitSecurity", code)
+	}
+
+	// Symlinked TEA_AI_HOME must be refused with ExitSecurity by all vault subcommands.
+	if runtime.GOOS != "windows" {
+		targetDir := t.TempDir()
+		linkHome := filepath.Join(t.TempDir(), "symlink-home")
+		if err := os.Symlink(targetDir, linkHome); err != nil {
+			t.Fatal(err)
+		}
+		linkEnv := func(k string) string {
+			switch k {
+			case "TEA_AI_HOME":
+				return linkHome
+			case "TEA_AI_CREDENTIAL_STORE":
+				return "encrypted-file"
+			case "TEA_AI_VAULT_PASSPHRASE_FILE":
+				return passFile
+			default:
+				return ""
+			}
+		}
+		for _, argv := range [][]string{
+			{"vault", "status"},
+			{"vault", "list"},
+			{"vault", "set", "server/management", "--stdin"},
+			{"vault", "remove", "server/management"},
+		} {
+			out.Reset()
+			errBuf.Reset()
+			code := cli.Run(context.Background(), argv, cli.IO{
+				Stdin: strings.NewReader("secret-never-stored\n"), Stdout: &out, Stderr: &errBuf, Getenv: linkEnv,
+			})
+			if code != foundation.ExitSecurity {
+				t.Fatalf("symlinked home %v = %d (out=%q err=%q), want ExitSecurity", argv, code, out.String(), errBuf.String())
+			}
+		}
 	}
 }

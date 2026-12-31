@@ -1049,3 +1049,50 @@ func TestServerLogLevelAndTriStateUsageRetentionConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveFileUsesTwoSpaceIndentAndRejectsActionPathSuffixes(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := config.SaveFile(cfgPath, config.DefaultConfig()); err != nil {
+		t.Fatalf("SaveFile default config: %v", err)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\n  listen: ") || strings.Contains(string(raw), "\n    listen: ") {
+		t.Fatalf("expected 2-space YAML indentation, got:\n%s", string(raw))
+	}
+
+	// Reject full action path suffixes on base URL endpoint fields.
+	badCases := []struct {
+		name string
+		ep   config.EndpointsConfig
+	}{
+		{"chat-suffix", config.EndpointsConfig{Chat: "https://relay.example.com/v1/chat/completions"}},
+		{"chat-suffix-slash", config.EndpointsConfig{Chat: "https://relay.example.com/v1/Chat/Completions/"}},
+		{"responses-suffix", config.EndpointsConfig{Responses: "https://relay.example.com/v1/responses"}},
+		{"anthropic-messages", config.EndpointsConfig{Anthropic: "https://api.anthropic.com/v1/messages"}},
+		{"anthropic-count", config.EndpointsConfig{Anthropic: "https://api.anthropic.com/v1/messages/count_tokens/"}},
+	}
+	for _, tc := range badCases {
+		err := config.ValidateProvider("relay", config.ProviderConfig{APIKey: "${RELAY_KEY}", Endpoints: tc.ep})
+		if err == nil || foundation.ExitCode(err) != foundation.ExitUsage {
+			t.Fatalf("%s: expected ExitUsage, got err=%v code=%d", tc.name, err, foundation.ExitCode(err))
+		}
+	}
+
+	// Accept valid base URLs across all 4 protocol fields.
+	good := config.ProviderConfig{
+		APIKey: "${RELAY_KEY}",
+		Endpoints: config.EndpointsConfig{
+			Chat:      "https://relay.example.com/v1",
+			Responses: "https://relay.example.com/v1",
+			Anthropic: "https://api.anthropic.com/v1",
+			Gemini:    "https://generativelanguage.googleapis.com/v1beta",
+		},
+	}
+	if err := config.ValidateProvider("relay", good); err != nil {
+		t.Fatalf("expected valid base URLs to pass, got %v", err)
+	}
+}

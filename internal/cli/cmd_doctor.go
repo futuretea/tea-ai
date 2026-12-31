@@ -12,7 +12,6 @@ import (
 	"github.com/futuretea/tea-ai/internal/daemon"
 	"github.com/futuretea/tea-ai/internal/foundation"
 	"github.com/futuretea/tea-ai/internal/paths"
-	"github.com/futuretea/tea-ai/internal/vault"
 )
 
 type doctorWarning struct {
@@ -27,14 +26,25 @@ type doctorReport struct {
 	ConfigPath    string          `json:"config_path"`
 	ConfigExists  bool            `json:"config_exists"`
 	ProviderCount int             `json:"provider_count"`
+	ServerMode    string          `json:"server_mode,omitempty"`
+	SafeMode      bool            `json:"safe_mode"`
 	VaultOK       bool            `json:"vault_ok"`
+	VaultMode     string          `json:"vault_mode,omitempty"`
+	VaultPath     string          `json:"vault_path,omitempty"`
+	VaultExists   bool            `json:"vault_exists"`
 	DaemonRunning bool            `json:"daemon_running"`
 	DaemonAddr    string          `json:"daemon_addr,omitempty"`
 	DaemonPID     int             `json:"daemon_pid,omitempty"`
 	Warnings      []doctorWarning `json:"warnings,omitempty"`
 }
 
-func runDoctor(ctx context.Context, _ []string, jsonMode bool, ioCfg IO) error {
+func runDoctor(ctx context.Context, args []string, jsonMode bool, ioCfg IO) error {
+	if hasHelpFlag(args) {
+		return printSubcommandHelp(ioCfg.Stdout, "tea-ai doctor [--json]", nil, "  tea-ai doctor\n  tea-ai doctor --json")
+	}
+	if len(args) > 0 {
+		return foundation.NewError(foundation.ExitUsage, foundation.CategoryUsage, fmt.Sprintf("unexpected arguments: %s", strings.Join(args, " ")))
+	}
 	home, cfgPath, err := resolveHomeAndConfig(ioCfg)
 	if err != nil {
 		return err
@@ -53,13 +63,13 @@ func runDoctor(ctx context.Context, _ []string, jsonMode bool, ioCfg IO) error {
 }
 
 func populateConfigAndVaultHealth(ctx context.Context, home, cfgPath string, ioCfg IO, report *doctorReport) error {
-	mode, err := vault.ResolveMode(ioCfg.Getenv)
+	mode, vaultPath, vaultExists, err := inspectVaultFile(home, ioCfg)
 	if err != nil {
 		return err
 	}
-	if err := vault.CheckBackendConflict(home, mode); err != nil {
-		return err
-	}
+	report.VaultMode = string(mode)
+	report.VaultPath = vaultPath
+	report.VaultExists = vaultExists
 	cfg, exists, err := inspectConfig(cfgPath)
 	if err != nil {
 		return err
@@ -69,17 +79,73 @@ func populateConfigAndVaultHealth(ctx context.Context, home, cfgPath string, ioC
 		return nil
 	}
 	report.ProviderCount = len(cfg.Providers)
-	report.Warnings = collectDoctorWarnings(cfg)
+	report.ServerMode = "local"
+	if cfg.Server.AllowRemote {
+		report.ServerMode = "remote"
+	}
+	report.SafeMode = cfg.Server.SafeMode || (cfg.Server.AllowRemote && strings.TrimSpace(cfg.Server.ManagementSecret) == "")
+	report.Warnings = collectDoctorWarnings(cfg, ioCfg.Getenv)
 	resolver := newSecretResolver(home, "", ioCfg)
 	return resolver.EnsureReady(ctx, cfg)
 }
 
-func collectDoctorWarnings(cfg *config.Config) []doctorWarning {
+func collectDoctorWarnings(cfg *config.Config, getenv func(string) string) []doctorWarning {
 	var out []doctorWarning
 	out = append(out, checkServerDoctorWarnings(cfg)...)
 	out = append(out, checkProviderDoctorWarnings(cfg)...)
 	out = append(out, checkGroupDoctorWarnings(cfg)...)
+	out = append(out, checkUnsetEnvDoctorWarnings(cfg, getenv)...)
 	return out
+}
+
+func checkUnsetEnvDoctorWarnings(cfg *config.Config, getenv func(string) string) []doctorWarning {
+	if cfg == nil || getenv == nil {
+		return nil
+	}
+	var out []doctorWarning
+	if ref, err := config.ParseKeyRef(cfg.Server.ManagementSecret); err == nil && ref.Kind == config.KeyRefEnv && strings.TrimSpace(getenv(ref.Name)) == "" {
+		out = append(out, unsetEnvWarning("server", "server.management_secret", ref.Name))
+	}
+	ids := make([]string, 0, len(cfg.Providers))
+	for id := range cfg.Providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		out = append(out, checkProviderUnsetEnvWarnings(id, cfg.Providers[id], getenv)...)
+	}
+	return out
+}
+
+func checkProviderUnsetEnvWarnings(id string, p config.ProviderConfig, getenv func(string) string) []doctorWarning {
+	if !p.IsEnabled() {
+		return nil
+	}
+	var out []doctorWarning
+	seen := make(map[string]struct{})
+	for _, k := range p.EffectiveKeys() {
+		ref, err := config.ParseKeyRef(k.APIKey)
+		if err != nil || ref.Kind != config.KeyRefEnv {
+			continue
+		}
+		if _, dup := seen[ref.Name]; dup {
+			continue
+		}
+		seen[ref.Name] = struct{}{}
+		if strings.TrimSpace(getenv(ref.Name)) == "" {
+			out = append(out, unsetEnvWarning("providers."+id, fmt.Sprintf("provider %q", id), ref.Name))
+		}
+	}
+	return out
+}
+
+func unsetEnvWarning(scope, owner, envName string) doctorWarning {
+	return doctorWarning{
+		Code:    "env_var_unset",
+		Scope:   scope,
+		Message: fmt.Sprintf("environment variable %s referenced by %s is not set in current environment", envName, owner),
+		Hint:    "Export this variable before running 'tea-ai daemon start'/'restart' (ignore if injected via systemd EnvironmentFile).",
+	}
 }
 
 func checkServerDoctorWarnings(cfg *config.Config) []doctorWarning {
@@ -274,10 +340,15 @@ func renderDoctorReport(ioCfg IO, jsonMode bool, report doctorReport) error {
 	if jsonMode {
 		return foundation.WriteJSON(ioCfg.Stdout, report)
 	}
+	serverLine := ""
+	if report.ServerMode != "" {
+		serverLine = fmt.Sprintf("server: mode=%s safe_mode=%v\n", report.ServerMode, report.SafeMode)
+	}
 	_, err := fmt.Fprintf(
 		ioCfg.Stdout,
-		"home: %s\nconfig: %s (exists=%v, providers=%d)\nvault: ok\ndaemon: running=%v %s\n",
-		report.HomeDir, report.ConfigPath, report.ConfigExists, report.ProviderCount, report.DaemonRunning, report.DaemonAddr,
+		"home: %s\nconfig: %s (exists=%v, providers=%d)\n%svault: ok (mode=%s, path=%s, exists=%v)\ndaemon: running=%v %s\n",
+		report.HomeDir, report.ConfigPath, report.ConfigExists, report.ProviderCount, serverLine,
+		report.VaultMode, report.VaultPath, report.VaultExists, report.DaemonRunning, report.DaemonAddr,
 	)
 	if err != nil {
 		return err

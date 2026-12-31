@@ -85,10 +85,10 @@ type RouteGroupConfig struct {
 }
 
 type EndpointsConfig struct {
-	Chat      string `yaml:"chat,omitempty"`
-	Responses string `yaml:"responses,omitempty"`
-	Anthropic string `yaml:"anthropic,omitempty"`
-	Gemini    string `yaml:"gemini,omitempty"`
+	Chat      string `yaml:"chat,omitempty" json:"chat,omitempty"`
+	Responses string `yaml:"responses,omitempty" json:"responses,omitempty"`
+	Anthropic string `yaml:"anthropic,omitempty" json:"anthropic,omitempty"`
+	Gemini    string `yaml:"gemini,omitempty" json:"gemini,omitempty"`
 }
 
 type ModelPricingOverride struct {
