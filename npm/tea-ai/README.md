@@ -4,6 +4,8 @@ Lightweight, zero-CGO single-binary LLM API gateway (OpenAI Chat / Responses, An
 
 ## Installation
 
+Requires **Node.js >= 22.18.0**.
+
 ```bash
 npm install -g @futuretea/tea-ai
 ```
@@ -27,7 +29,9 @@ tea-ai daemon start
 tea-ai key create my-app              # mints a tea_sk_* key (shown once)
 ```
 
-Point any OpenAI-compatible SDK (`baseURL: "http://127.0.0.1:3435/v1"`) or Anthropic SDK (`baseURL: "http://127.0.0.1:3435"`) at the gateway with your `tea_sk_*` key and model `<provider>/<model>` (e.g. `deepseek/deepseek-chat`). Run `tea-ai <command> --help` for full CLI flags.
+Point any OpenAI-compatible SDK (`baseURL: "http://127.0.0.1:3435/v1"`), Anthropic SDK (`baseURL: "http://127.0.0.1:3435"`), or Gemini client (`http://127.0.0.1:3435` for official SDKs, or `http://127.0.0.1:3435/v1beta` for versioned-base clients) at the gateway with your `tea_sk_*` key and model `<provider>/<model>` (e.g. `deepseek/deepseek-chat`).
+
+On headless Linux servers/containers without an OS keychain, use `--api-key-env <ENV_NAME>` or set `TEA_AI_CREDENTIAL_STORE=encrypted-file` with a `0600` `TEA_AI_VAULT_PASSPHRASE_FILE`. Run `tea-ai <command> --help` for full CLI flags, or see the [full documentation](https://github.com/futuretea/tea-ai#readme).
 
 ## Optional `@futuretea/tea` Extension Hook
 
