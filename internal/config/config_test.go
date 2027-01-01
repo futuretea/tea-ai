@@ -912,6 +912,12 @@ providers:
 	if !config.LooksLikeLocalAggregator("cpa", config.ProviderConfig{Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:8317/v1"}}) {
 		t.Fatalf("LooksLikeLocalAggregator should detect cpa loopback proxy")
 	}
+	if !config.LooksLikeLocalAggregator("local-sub", config.ProviderConfig{Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:3425/v1"}}) {
+		t.Fatalf("LooksLikeLocalAggregator should detect magpie default loopback port 3425")
+	}
+	if config.LooksLikeLocalAggregator("local-llm", config.ProviderConfig{Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:11434/v1"}}) {
+		t.Fatalf("LooksLikeLocalAggregator must not misclassify single-endpoint non-aggregator loopback port")
+	}
 	if config.LooksLikeLocalAggregator("kimi-code", config.ProviderConfig{Preset: "kimi-code", Endpoints: config.EndpointsConfig{Chat: "http://127.0.0.1:8317/v1"}}) {
 		t.Fatalf("LooksLikeLocalAggregator must ignore built-in preset providers")
 	}

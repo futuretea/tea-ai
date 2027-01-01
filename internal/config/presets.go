@@ -202,7 +202,7 @@ func LooksLikeLocalAggregator(id string, p ProviderConfig) bool {
 		hasLoopback = true
 		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil {
 			switch u.Port() {
-			case "8317", "8318", "4000", "4096":
+			case "3425", "8317", "8318", "4000", "4096":
 				return true
 			}
 		}

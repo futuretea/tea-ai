@@ -111,6 +111,8 @@ curl -s http://127.0.0.1:3435/v1/chat/completions \
 # 若对非 loopback 上游使用 --no-auth，必须显式附带 --allow-unauthenticated-remote。
 tea-ai provider presets
 tea-ai provider add <id> [--preset P] [--chat-url BASE_URL] [--passthrough-only] [--proxy-url URL] [--tls-fingerprint chrome] [--max-concurrency N] [--max-rpm N] [--accounts-at-once N] [--min-interval-ms MS] [--max-5h-requests N] [--max-rpd N] [--max-day-tokens N] [--api-key-stdin|--api-key-env ENV_NAME|--no-auth]
+# 示例：对接本机 Magpie（默认 127.0.0.1:3425，自动启用 passthrough_only: true）
+tea-ai provider add magpie --chat-url http://127.0.0.1:3425/v1 --responses-url http://127.0.0.1:3425/v1 --anthropic-url http://127.0.0.1:3425 --gemini-url http://127.0.0.1:3425/v1beta --no-auth
 tea-ai provider list
 tea-ai provider test <id>
 tea-ai provider key add <provider> <key-id> --api-key-stdin [--weight N] [--priority N] [--proxy-url URL] [--tls-fingerprint chrome] [--max-concurrency N] [--max-rpm N] [--min-interval-ms MS] [--max-5h-requests N] [--max-rpd N] [--max-day-tokens N]
